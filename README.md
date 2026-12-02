@@ -172,9 +172,13 @@ Narrowest fix first:
 1. inline `# pragma: allowlist secret` (or `# gitleaks:allow`) on the line —
    honored by `secretgate scan`, **not** by the hooks: text on its way to the
    model (a fetched page, a tool result) could carry a forged pragma
-2. `secretgate allow <value>` — stored as SHA-256, never in clear. `secretgate
-   allow -` reads the value from stdin instead, so it stays out of your shell
-   history and of `ps`
+2. `secretgate allow` — prompts for the value without echoing it; stored as
+   SHA-256, never in clear. `secretgate allow -` reads it from stdin, and
+   `secretgate allow <value>` still takes it as an argument (it then lands in
+   your shell history and in `ps`). For a value an agent was shown as a
+   placeholder, `secretgate allow --placeholder SECRETGATE_…` looks it up in
+   the local vault: the agent can propose that one without ever handling the
+   value. Never paste the value into the agent's chat or a `!` command
 3. `secretgate allow --path 'tests/fixtures/**'`
 4. `secretgate allow --rule <rule-id>` (last resort)
 5. one-off prompt bypass: include `[allow-secret]` in the prompt. On OpenCode
@@ -343,10 +347,10 @@ secretgate uninstall  (same flags — removes exactly what install added)
 secretgate status     doctor: wiring, engines, vault health, limitations
 secretgate scan       <file|dir|-> [--json] [--exclude <glob>] [--no-gitleaks]   exit 1 on findings
 secretgate pipe       stdin -> stdout, secrets redacted
-secretgate allow      <value> | --rule <id> | --path <glob>
+secretgate allow      [<value> | - | --placeholder SECRETGATE_…] | --rule <id> | --path <glob>   no value: hidden prompt
 secretgate trust      [--revoke]   let the hooks honor this repo's .secretgate.json allowlist
 secretgate scope      [check <path…>]   show the project scope / exit 1 if a path is outside it
-secretgate vault      list | clear
+secretgate vault      list | clear   (clear is irreversible: placeholders already written can no longer be restored)
 secretgate verifier   [status] | fetch | on [--threshold f1|f05|f2] | off   the experimental ML verifier (docs/verifier.md)
 secretgate disable    [--minutes N | --forever | --session] [--project] [--session <id>] [--scope]
 secretgate enable     [--project] [--session [id]] [--all]

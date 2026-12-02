@@ -41,7 +41,9 @@ import { covers, repositoryRoot } from "./paths.js";
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
 import { redactText } from "./redact.js";
+import { readHiddenLine } from "./secret-prompt.js";
 import { commandLine, hookProgram, hookRuntime, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation, selfInvocation } from "./self.js";
+import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
 import { Vault, defaultVaultHome } from "./vault/vault.js";
 import { VERSION } from "./version.js";
 
@@ -49,6 +51,9 @@ export interface Io {
   stdout: (s: string) => void;
   stderr: (s: string) => void;
   stdin?: () => Promise<string>;
+  /** Hidden one-line prompt on the user's terminal; `undefined` when there is
+   *  no terminal or the user cancels. Defaults to process.stdin. */
+  readHidden?: (prompt: string) => Promise<string | undefined>;
 }
 
 const USAGE = `secretgate ${VERSION} — local secrets firewall for coding agents
@@ -62,7 +67,7 @@ Commands:
   status      Doctor: what is wired, versions, vault health, known limitations
   scan        Scan a file, directory or stdin (-) for secrets; exit 1 on findings (--no-gitleaks: JS engine only)
   pipe        Read stdin, write it back with secrets redacted to placeholders
-  allow       Allowlist a value (hashed; \`allow -\` reads it from stdin), a rule id (--rule) or a path glob (--path)
+  allow       Allowlist a value (hashed; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_…\` takes it from the vault), a rule id (--rule) or a path glob (--path)
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path…>\` exits 1 if a path is outside it
   vault       Manage the placeholder vault (list | clear) — never prints secrets
@@ -337,7 +342,7 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
           : `[len ${finding.secret.length}, entropy ${finding.entropy.toFixed(2)}, sha256 ${hashPrefix(finding.secret)}]`;
       io.stdout(`${path}:${finding.line + 1}  ${finding.ruleId}  ${detail}\n`);
     }
-    io.stdout(`secretgate: ${hits.length} finding(s). Allow a value with \`secretgate allow <value>\`.\n`);
+    io.stdout(`secretgate: ${hits.length} finding(s). Allow a value with \`secretgate allow\` (prompts for it, hidden) or \`secretgate allow -\` (stdin).\n`);
   }
   return hits.length > 0 ? 1 : 0;
 }
@@ -370,11 +375,22 @@ async function cmdAllow(args: string[], io: Io): Promise<number> {
       io.stdout(`secretgate: path glob '${args[1]}' allowlisted\n`);
       return 0;
     }
-    // `allow -` takes the value on stdin: an argument shows up in the shell
-    // history and in `ps` for every other user of the machine.
-    const value = args[0] === "-" ? (await readIoStdin(io)).replace(/\r?\n$/, "") : args[0];
+    if (args[0] === "--placeholder") return allowPlaceholder(args[1], io);
+    // `allow -` takes the value on stdin, and a bare `allow` asks for it on the
+    // terminal without echoing it: an argument shows up in the shell history,
+    // in `ps` for every other user of the machine, and in an agent's tool call.
+    const value =
+      args[0] === "-"
+        ? (await readIoStdin(io)).replace(/\r?\n$/, "")
+        : args.length === 0
+          ? await (io.readHidden ?? ((prompt) => readHiddenLine(prompt, process.stdin, (s) => process.stderr.write(s))))(
+              "Value to allowlist (input hidden, Enter to confirm): ",
+            )
+          : args[0];
     if (!value || value.startsWith("--")) {
-      io.stderr("allow: expected <value>, - (the value on stdin), --rule <id> or --path <glob>\n");
+      io.stderr(
+        `allow: expected <value>, - (the value on stdin), --placeholder <${PLACEHOLDER_PREFIX}…>, --rule <id> or --path <glob>${args.length === 0 ? "; run a bare `allow` in a terminal to type the value hidden" : ""}\n`,
+      );
       return 2;
     }
     writeAllow({ sha256: [sha256(value)] });
@@ -385,6 +401,27 @@ async function cmdAllow(args: string[], io: Io): Promise<number> {
     io.stderr(`allow: ${err.message}\n`);
     return 2;
   }
+}
+
+// `allow --placeholder SECRETGATE_…`: allowlist the value behind a placeholder
+// the agent was shown, looked up in the local vault. The value itself never
+// appears in argv or in the agent's tool call. The argument is never echoed:
+// a shell restore may have replaced the placeholder with the real value.
+function allowPlaceholder(placeholder: string | undefined, io: Io): number {
+  if (!placeholder || !new RegExp(`^${PLACEHOLDER_PREFIX}[0-9a-f]{12,16}$`).test(placeholder)) {
+    io.stderr(`allow --placeholder: expected a placeholder such as ${PLACEHOLDER_PREFIX}0123456789ab\n`);
+    return 2;
+  }
+  const value = new Vault().secretFor(placeholder);
+  if (value === undefined) {
+    io.stderr(
+      `allow --placeholder: ${placeholder} is not in the vault (${defaultVaultHome()}) — it was cleared, or the placeholder comes from another machine\n`,
+    );
+    return 2;
+  }
+  writeAllow({ sha256: [sha256(value)] });
+  io.stdout(`secretgate: the value behind ${placeholder} is allowlisted (stored as sha256 ${sha256(value).slice(0, 12)}…, never in clear)\n`);
+  return 0;
 }
 
 // `secretgate trust` — let the hooks honor this repository's allowlist. Scoped

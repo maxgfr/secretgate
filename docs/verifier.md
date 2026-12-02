@@ -113,7 +113,8 @@ did in a hook, set `SECRETGATE_DEBUG=verifier`: each hook writes one line to
 stderr with counts, times and, for each accepted candidate, its line, the rule
 that proposed it and P — never a value.
 
-To silence it for one value, `secretgate allow <value>` works as for a rule.
+To silence it for one value, `secretgate allow --placeholder SECRETGATE_…` (or
+`secretgate allow`, which prompts for the value) works as for a rule.
 `secretgate allow --rule <rule id>` reaches the verifier too: a rule you
 disabled proposes no candidate to it (a value only that rule proposes is not
 judged; one another rule also proposes still is, under that rule). `secretgate

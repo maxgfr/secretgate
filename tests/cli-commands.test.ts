@@ -209,6 +209,56 @@ describe("secretgate allow + vault", () => {
     expect(await run(["allow", "-"], empty.io)).toBe(2);
   });
 
+  it("bare allow asks for the value on the terminal, hidden, and never echoes it", async () => {
+    const prompts: string[] = [];
+    const r = capture();
+    const io = {
+      ...r.io,
+      readHidden: (prompt: string) => {
+        prompts.push(prompt);
+        return Promise.resolve<string | undefined>(FAKE.awsKeyId);
+      },
+    };
+    expect(await run(["allow"], io)).toBe(0);
+    expect(prompts).toHaveLength(1);
+    expect(r.text()).not.toContain(FAKE.awsKeyId);
+    expect(await run(["scan", "-"], capture(`key: ${FAKE.awsKeyId}`).io)).toBe(0);
+  });
+
+  it("bare allow with no terminal (or a cancelled prompt) writes nothing and exits 2", async () => {
+    const r = capture();
+    expect(await run(["allow"], { ...r.io, readHidden: () => Promise.resolve(undefined) })).toBe(2);
+    expect(r.errText()).toMatch(/expected <value>/);
+    expect(existsSync(join(home, "allowlist.json"))).toBe(false);
+  });
+
+  it("allow --placeholder allowlists the value behind a vault placeholder, never printing it", async () => {
+    const pipeRun = capture(`t=${FAKE.githubPat}`);
+    await run(["pipe"], pipeRun.io);
+    const placeholder = pipeRun.text().match(/SECRETGATE_[0-9a-f]{12,16}/)?.[0];
+    expect(placeholder).toBeDefined();
+    const r = capture();
+    expect(await run(["allow", "--placeholder", placeholder!], r.io)).toBe(0);
+    expect(r.text()).toContain(placeholder!);
+    expect(r.text()).not.toContain(FAKE.githubPat);
+    expect(readFileSync(join(home, "allowlist.json"), "utf8")).not.toContain(FAKE.githubPat);
+    expect(await run(["scan", "-"], capture(`${FAKE.githubPat}`).io)).toBe(0);
+  });
+
+  it.each([[[]], [["SECRETGATE_xyz"]], [["not-a-placeholder"]]])("allow --placeholder refuses a malformed argument %j without echoing it", async (rest) => {
+    const r = capture();
+    expect(await run(["allow", "--placeholder", ...rest], r.io)).toBe(2);
+    for (const arg of rest) expect(r.errText()).not.toContain(arg);
+    expect(existsSync(join(home, "allowlist.json"))).toBe(false);
+  });
+
+  it("allow --placeholder refuses a placeholder the vault does not hold", async () => {
+    const r = capture();
+    expect(await run(["allow", "--placeholder", "SECRETGATE_0123456789ab"], r.io)).toBe(2);
+    expect(r.errText()).toMatch(/not in the vault/);
+    expect(existsSync(join(home, "allowlist.json"))).toBe(false);
+  });
+
   it("vault list shows placeholders and rules but never secrets; vault clear wipes", async () => {
     const pipeRun = capture(`t=${FAKE.githubPat}`);
     await run(["pipe"], pipeRun.io);

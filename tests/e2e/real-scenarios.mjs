@@ -164,6 +164,19 @@ scenario("config: allow - reads the value from stdin", (sb) => {
   check(out.code === 0, "the stdin value was not allowlisted");
 });
 
+scenario("config: allow --placeholder takes the value from the vault; a bare allow off a terminal never hangs", (sb) => {
+  const piped = cli(sb, ["pipe"], { input: `TOKEN=${FAKE}\n` });
+  const placeholder = piped.stdout.match(/SECRETGATE_[0-9a-f]{12,16}/)?.[0];
+  check(placeholder !== undefined, `pipe produced no placeholder: ${piped.stdout}`);
+  const bare = cli(sb, ["allow"], { timeout: 10_000 });
+  check(bare.code === 2, `bare allow off a terminal: exit ${bare.code}`);
+  const r = cli(sb, ["allow", "--placeholder", placeholder]);
+  check(r.code === 0, `exit ${r.code}: ${r.stderr}`);
+  check(!r.stdout.includes(FAKE) && !r.stderr.includes(FAKE), "allow --placeholder printed the value");
+  const out = cli(sb, ["scan", "-", "--no-gitleaks"], { input: `TOKEN=${FAKE}\n` });
+  check(out.code === 0, "the placeholder's value was not allowlisted");
+});
+
 scenario("status: a non-string deny rule does not crash it", (sb) => {
   mkdirSync(join(sb.home, ".claude"), { recursive: true });
   writeFileSync(join(sb.home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: [42, "Read(x)"] } }));
