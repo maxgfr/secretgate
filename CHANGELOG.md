@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+## [1.10.1](https://github.com/maxgfr/secretgate/compare/v1.10.0...v1.10.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **allow:** allowlist a value without it ever reaching argv or an agent's tool call ([#26](https://github.com/maxgfr/secretgate/issues/26)) ([e1875cb](https://github.com/maxgfr/secretgate/commit/e1875cbb65c75e2a269e9041d50913e661b9d3db))
+
 # [1.10.0](https://github.com/maxgfr/secretgate/compare/v1.9.0...v1.10.0) (2026-11-27)
 
 
