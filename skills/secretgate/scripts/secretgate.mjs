@@ -17135,8 +17135,47 @@ function uninstallOpencode({ configDir }) {
   return { path: target, changed };
 }
 
+// src/secret-prompt.ts
+function readHiddenLine(prompt, input, write) {
+  if (!input.isTTY || typeof input.setRawMode !== "function") return Promise.resolve(void 0);
+  const setRawMode = input.setRawMode.bind(input);
+  return new Promise((resolve9) => {
+    let value = "";
+    const finish = (result) => {
+      input.off("data", onData);
+      setRawMode(false);
+      input.pause();
+      write("\n");
+      resolve9(result);
+    };
+    const onData = (chunk) => {
+      for (const ch of String(chunk)) {
+        if (ch === "\r" || ch === "\n") return finish(value);
+        if (ch === "") return finish(void 0);
+        if (ch === "\x1B") break;
+        if (ch === "") {
+          if (value === "") return finish(void 0);
+          continue;
+        }
+        if (ch === "\x7F" || ch === "\b") {
+          value = [...value].slice(0, -1).join("");
+          continue;
+        }
+        if (ch < " ") continue;
+        value += ch;
+      }
+    };
+    write(prompt);
+    input.setEncoding?.("utf8");
+    setRawMode(true);
+    input.on("data", onData);
+    input.resume();
+  });
+}
+
 // src/cli.ts
 init_self();
+init_placeholder();
 init_vault();
 
 // src/version.ts
@@ -17154,7 +17193,7 @@ Commands:
   status      Doctor: what is wired, versions, vault health, known limitations
   scan        Scan a file, directory or stdin (-) for secrets; exit 1 on findings (--no-gitleaks: JS engine only)
   pipe        Read stdin, write it back with secrets redacted to placeholders
-  allow       Allowlist a value (hashed; \`allow -\` reads it from stdin), a rule id (--rule) or a path glob (--path)
+  allow       Allowlist a value (hashed; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_\u2026\` takes it from the vault), a rule id (--rule) or a path glob (--path)
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path\u2026>\` exits 1 if a path is outside it
   vault       Manage the placeholder vault (list | clear) \u2014 never prints secrets
@@ -17389,7 +17428,7 @@ async function cmdScan(args, io) {
       io.stdout(`${path}:${finding2.line + 1}  ${finding2.ruleId}  ${detail}
 `);
     }
-    io.stdout(`secretgate: ${hits.length} finding(s). Allow a value with \`secretgate allow <value>\`.
+    io.stdout(`secretgate: ${hits.length} finding(s). Allow a value with \`secretgate allow\` (prompts for it, hidden) or \`secretgate allow -\` (stdin).
 `);
   }
   return hits.length > 0 ? 1 : 0;
@@ -17422,9 +17461,15 @@ async function cmdAllow(args, io) {
 `);
       return 0;
     }
-    const value = args[0] === "-" ? (await readIoStdin(io)).replace(/\r?\n$/, "") : args[0];
+    if (args[0] === "--placeholder") return allowPlaceholder(args[1], io);
+    const value = args[0] === "-" ? (await readIoStdin(io)).replace(/\r?\n$/, "") : args.length === 0 ? await (io.readHidden ?? ((prompt) => readHiddenLine(prompt, process.stdin, (s) => process.stderr.write(s))))(
+      "Value to allowlist (input hidden, Enter to confirm): "
+    ) : args[0];
     if (!value || value.startsWith("--")) {
-      io.stderr("allow: expected <value>, - (the value on stdin), --rule <id> or --path <glob>\n");
+      io.stderr(
+        `allow: expected <value>, - (the value on stdin), --placeholder <${PLACEHOLDER_PREFIX}\u2026>, --rule <id> or --path <glob>${args.length === 0 ? "; run a bare `allow` in a terminal to type the value hidden" : ""}
+`
+      );
       return 2;
     }
     writeAllow({ sha256: [sha256(value)] });
@@ -17437,6 +17482,25 @@ async function cmdAllow(args, io) {
 `);
     return 2;
   }
+}
+function allowPlaceholder(placeholder, io) {
+  if (!placeholder || !new RegExp(`^${PLACEHOLDER_PREFIX}[0-9a-f]{12,16}$`).test(placeholder)) {
+    io.stderr(`allow --placeholder: expected a placeholder such as ${PLACEHOLDER_PREFIX}0123456789ab
+`);
+    return 2;
+  }
+  const value = new Vault().secretFor(placeholder);
+  if (value === void 0) {
+    io.stderr(
+      `allow --placeholder: ${placeholder} is not in the vault (${defaultVaultHome()}) \u2014 it was cleared, or the placeholder comes from another machine
+`
+    );
+    return 2;
+  }
+  writeAllow({ sha256: [sha256(value)] });
+  io.stdout(`secretgate: the value behind ${placeholder} is allowlisted (stored as sha256 ${sha256(value).slice(0, 12)}\u2026, never in clear)
+`);
+  return 0;
 }
 async function cmdTrust(args, io) {
   const revoke = args.includes("--revoke");

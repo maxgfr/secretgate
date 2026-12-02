@@ -14,14 +14,30 @@ e.g. `secretgate status`, `secretgate init`. Otherwise run the bundle shown belo
 absolute path. Both take the same arguments. No npm installation or API key is
 required.
 
+Two rules hold throughout:
+
+- **Never handle a secret value.** Do not read, echo, copy or put one in a
+  command, a file or a reply. Refer to it by its `SECRETGATE_…` placeholder,
+  its env-var name or its rule id. When a value must reach a command, the user
+  types it in their own terminal (see Exceptions).
+- **Changes to the user's setup are the user's decision.** `init`, `install`,
+  `uninstall`, `allow`, `trust`, `disable` and `vault clear` change persistent
+  state. Before running one, give the exact command and what it changes, and
+  run it only on the user's explicit yes, or let them run it. Read-only
+  commands (`status`, `scan`, `scope`, `vault list`, `verifier status`) need no
+  approval.
+
 ## Install or update
 
 When asked to install or protect the user's agent:
 
 1. Run `node scripts/secretgate.mjs status` to inspect the current installation.
-2. Run `node scripts/secretgate.mjs init` to detect installed agents, install the
-   bundled hooks/plugin and check their adapters. Use `init --all` when the user
-   requests all three; individual flags are `--claude-code`, `--codex`, `--opencode`.
+2. Propose `node scripts/secretgate.mjs init`, saying what it changes: hooks
+   (or a plugin) in each detected agent's settings, and a pinned copy under
+   `~/.secretgate/bin/`. Run it once the user says yes. It detects installed
+   agents, installs the bundled hooks/plugin and checks their adapters. Use
+   `init --all` when the user requests all three; individual flags are
+   `--claude-code`, `--codex`, `--opencode`.
 3. Read every agent's result. Report failures individually. Installation is
    complete when the requested integrations pass their local checks.
 4. Tell the user to restart the affected agent sessions. Existing sessions do
@@ -71,9 +87,20 @@ redacts appear as `verifier:s6-secrets` in `secretgate vault list`.
 ## Exceptions and pauses
 
 Prefer a targeted exception: inline `# pragma: allowlist secret` or
-`gitleaks:allow` (honored by `scan`, not by the hooks), then `allow <value>`
-(stored as SHA-256; `allow -` takes the value on stdin, out of shell history), then `allow --path <glob>`. Disable a whole rule with
-`allow --rule <id>` only when appropriate. Projects can add exceptions in
+`gitleaks:allow` (honored by `scan`, not by the hooks), then a value exception
+(stored as SHA-256), then `allow --path <glob>`. Disable a whole rule with
+`allow --rule <id>` only when appropriate.
+
+A value exception never goes through you with the value in it:
+
+- For a value you were shown as a placeholder, propose
+  `allow --placeholder SECRETGATE_…`: the CLI takes the value from the local
+  vault, so it never appears in your command.
+- Otherwise ask the user to run `secretgate allow` in their own terminal. It
+  prompts for the value without echoing it (`allow -` reads it from stdin).
+  Never run `allow <value>` yourself, and never ask the user to paste the
+  value into the conversation or into a `!` command: both put it in the
+  model's context. Projects can add exceptions in
 `.secretgate.json`; `scan` always honors them, the hooks only after the user
 runs `trust` in that repository (again after each edit). OpenCode uses its
 project directory, including when its server starts elsewhere.
@@ -111,7 +138,7 @@ From a terminal, use the narrowest requested scope:
   `--scope` (also lift the project scope) are explicit options; see `--help`.
 - `enable` reverses the current pause; `enable --all` clears every pause.
 
-When you run `disable`, `allow`, `trust` or `uninstall` yourself, Claude Code
+When you run `disable`, `allow`, `trust`, `uninstall` or `vault clear` yourself, Claude Code
 asks the user to approve; Codex and OpenCode refuse. That is intended: turning
 the firewall off is the user's decision. Do not work around it. Ask the user
 to approve, to type `/secretgate off`, or to run the command themselves.
@@ -119,6 +146,14 @@ to approve, to type `/secretgate off`, or to run the command themselves.
 State lives under `~/.secretgate/` (or `SECRETGATE_HOME`), never in a repository's
 configuration. Restore, `scan` and `pipe` keep working while protection is paused.
 Report the effective scope and expiry after changing a pause.
+
+## The vault
+
+`vault list` shows placeholders, rule ids and sources, never a value.
+`vault clear` cannot be undone: it discards every placeholder-to-secret
+mapping, so placeholders already in files, prompts or history can never be
+restored afterwards. Run it only when the user asks for it, after telling them
+that, and on their explicit yes.
 
 ## Project scope
 
@@ -173,5 +208,5 @@ to Fable 5.1. Distinguish these checks in reports.
   output as sensitive; it is not evidence of a model request.
 
 `uninstall --<agent>` removes owned wiring and preserves unrelated settings and
-the vault. Legacy Claude deny rules without ownership records are retained,
+the vault. Run it only on the user's explicit request, as for `init`. Legacy Claude deny rules without ownership records are retained,
 because their original owner cannot be determined safely.
