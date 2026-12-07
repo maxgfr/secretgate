@@ -12,13 +12,16 @@ and macOS CI keep the sandbox. Installed agent configuration is unchanged.
 | Agent | Version | Checks |
 | --- | --- | --- |
 | Claude Code | 2.1.263 | Prompt interception, native Read/Write round trip, MCP output, a failed command whose output stops the turn, outgoing model requests |
-| Codex CLI | 0.153.4 | Prompt interception, shell/apply_patch round trip, MCP output, outgoing model requests, symlinked config trust |
+| Codex CLI | 0.174.0 (previously 0.153.4) | Prompt interception, shell/apply_patch round trip, MCP output, outgoing model requests, symlinked config trust, scoped read refusal and session-only skill pause |
 | OpenCode | 2.1.0 | Prompt rewrite, read/write round trip, MCP output, restored arguments remasked in outgoing history (OpenCode 1 is not supported) |
 
 The deterministic tests use a loopback model endpoint and synthetic tokens.
 They assert that outgoing requests contain no raw fixture token, that the next
 request contains a placeholder, and that writes restore the value on disk.
 They do not require an authenticated model account.
+
+Codex CLI 0.174.0 was verified again on macOS after the encrypted-vault
+integration: all five live scenarios passed with a fresh, isolated Codex home.
 
 An additional authenticated Claude Code run using `claude-fable-5-1` passed the
 three service scenarios in `tests/e2e/claude-code.sh`. A separate Fable 5.1 review

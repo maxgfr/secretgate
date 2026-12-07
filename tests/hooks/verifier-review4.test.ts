@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
 import { assetDir } from "../../src/verifier/assets.js";
 import { setJobRunner } from "../../src/verifier/child.js";
@@ -151,8 +151,12 @@ describe("2. object keys are never judged or rewritten", () => {
 });
 
 describe("3. one deadline for everything the verifier causes after its child", () => {
-  // The deadline is read on a clock the test drives, never on the machine's:
-  // a loaded machine cannot make this pass or fail.
+  // Drive the event clock AND freeze the scanner's clock. The second pass
+  // has its own scan budget, which includes the encrypted vault write; under
+  // coverage a loaded runner can otherwise exhaust it even while the fake
+  // event clock says there is time left. Real timings are tested separately.
+  beforeEach(() => vi.spyOn(performance, "now").mockReturnValue(0));
+  afterEach(() => vi.restoreAllMocks());
   const PW = ["Qm7", "xR2", "pL9", "vN4", "kT8"].join("");
   const texts = [`token: ${FAKE.githubPat}\n`, ...Array.from({ length: 5 }, (_, i) => `DB_PASS_${i}=${PW}${i}\n`)];
   const input = JSON.stringify({

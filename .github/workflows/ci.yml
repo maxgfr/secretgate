@@ -9,6 +9,7 @@ jobs:
   build-test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         node-version: [20, 24]
         os: [ubuntu-latest, macos-latest]
@@ -145,7 +146,7 @@ jobs:
         run: |
           case "${{ matrix.agent }}" in
             claude-code) npm install -g @anthropic-ai/claude-code@2.1.263 ;;
-            codex) npm install -g @openai/codex@0.153.4 ;;
+            codex) npm install -g @openai/codex@0.174.0 ;;
             opencode) npm install -g @opencode/cli@2.1.0 ;;
           esac
       - name: Inspect real model-bound requests against loopback provider
