@@ -162,7 +162,7 @@ describe("redactText", () => {
       ).toEqual([]);
       expect(restorePlaceholders(once.text, vault).text, JSON.stringify(text)).toBe(restorePlaceholders(text, vault).text);
     }
-  });
+  }, 30_000); // 4,000 cases each decrypt the vault, including on Node 20 with coverage.
 
   // If the rounds ever run out with something left, the text is not clean and
   // must not be returned as if it were: the caller fails closed.
