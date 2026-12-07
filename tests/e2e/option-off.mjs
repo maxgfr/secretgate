@@ -23,6 +23,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { decrypt } from "pqbox";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const baseRef = process.argv.includes("--base") ? process.argv[process.argv.indexOf("--base") + 1] : "origin/main";
@@ -65,6 +66,22 @@ const envOf = (w) => {
   return env;
 };
 
+// Compare the logical vault contents, not the randomized encrypted bytes.
+function readVault(w) {
+  const vault = JSON.parse(readFileSync(join(w.state, "vault.json"), "utf8"));
+  if (vault.version === 1) return vault;
+  const keyPath = join(w.state, "vault.key");
+  if ((statSync(keyPath).mode & 0o777) !== 0o600) throw new Error("vault key must be private");
+  const key = readFileSync(keyPath);
+  try {
+    return JSON.parse(
+      new TextDecoder().decode(decrypt(key, Buffer.from(vault.ciphertext, "base64"), { aad: new TextEncoder().encode("secretgate/v2/vault") })),
+    );
+  } finally {
+    key.fill(0);
+  }
+}
+
 // What a run leaves behind: every file under the world, the vault's
 // timestamps aside, the world's own paths written as <W>.
 function snapshot(w) {
@@ -74,7 +91,8 @@ function snapshot(w) {
       const full = join(dir, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.isFile()) {
-        let text = readFileSync(full, "utf8").replaceAll(w.base, "<W>");
+        if (e.name === "vault.key" && dir === w.state) continue; // validated by readVault
+        let text = (e.name === "vault.json" ? JSON.stringify(readVault(w), null, 2) : readFileSync(full, "utf8")).replaceAll(w.base, "<W>");
         if (e.name === "vault.json") text = text.replace(/"firstSeen": "[^"]*"/g, '"firstSeen": "<T>"');
         if (e.name.endsWith(".json") && /disabled|sessions/.test(e.name))
           text = text.replace(/"(?:until|at|since|seen|lastSeen|updated)": "[^"]*"/g, '"$1": "<T>"');
@@ -149,7 +167,7 @@ function hostSequence(side, agent) {
   for (const [event, input0] of CLAUDE(w)) {
     let input = input0;
     if (input === "PLACEHOLDER_WRITE") {
-      const vault = JSON.parse(readFileSync(join(w.state, "vault.json"), "utf8"));
+      const vault = readVault(w);
       const placeholder = Object.keys(vault.entries)[0];
       input = ev(w, {
         tool_name: agent === "codex" ? "apply_patch" : "Write",

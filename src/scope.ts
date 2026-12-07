@@ -207,7 +207,18 @@ export function accessViolation(scope: ScopeConfig, path: string, cwd: string, k
 // secretgate's own state: switches, allowlists, trust, the vault and the pinned
 // hook bundle. Listed file by file so an unrelated file that happens to sit in
 // SECRETGATE_HOME is not treated as policy.
-const STATE_ENTRIES = ["config.json", "allowlist.json", "disabled.json", "sessions.json", "trusted.json", "vault.json", "salt", "bin", "stopped-sessions"];
+const STATE_ENTRIES = [
+  "config.json",
+  "allowlist.json",
+  "disabled.json",
+  "sessions.json",
+  "trusted.json",
+  "vault.json",
+  "vault.key",
+  "salt",
+  "bin",
+  "stopped-sessions",
+];
 
 /** Is `abs` one of secretgate's own state files (under SECRETGATE_HOME)? */
 export function isSecretgateState(abs: string): boolean {

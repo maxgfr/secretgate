@@ -1,3 +1,4 @@
+import { Vault } from "../../src/vault/vault.js";
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,8 +40,8 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     const tokens = Array.from({ length: 12 }, (_, n) => token(n + 1));
     const runs = await Promise.all(tokens.map((t) => runBundle(["pipe"], `TOKEN=${t}\n`)));
     for (const r of runs) expect(r.code).toBe(0);
-    const vault = JSON.parse(readFileSync(join(home, ".secretgate", "vault.json"), "utf8"));
-    const stored = Object.values(vault.entries as Record<string, { secret: string }>).map((e) => e.secret);
+    const vault = new Vault(join(home, ".secretgate"));
+    const stored = vault.list().map((e) => vault.secretFor(e.placeholder));
     for (const t of tokens) expect(stored).toContain(t);
   });
 

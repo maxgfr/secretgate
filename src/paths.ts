@@ -163,9 +163,10 @@ export function sensitivePathMatch(path: string, allowlist?: UserAllowlist, cwd 
   // as `tests/**`.
   const resolvedForms = [absolute, real, relative(cwd, absolute).replaceAll("\\", "/"), relative(canonical(cwd), real).replaceAll("\\", "/")];
   if (resolvedForms.some((p) => !p.split("/").includes("..") && isAllowedPath(p, allowlist))) return undefined;
-  // The vault maps every placeholder back to its secret, in clear.
+  // The vault maps every placeholder back to its secret; protect both the vault and key.
   const vaultHome = defaultVaultHome();
-  if (covers(join(vaultHome, "vault.json"), real) || covers(join(vaultHome, "salt"), real)) return "secretgate vault";
+  if (covers(join(vaultHome, "vault.json"), real) || covers(join(vaultHome, "salt"), real) || covers(join(vaultHome, "vault.key"), real))
+    return "secretgate vault";
   // Test fixtures (`tests/fixtures/server.key`, `testdata/.env`) are fake by
   // design and are exactly what a security fix has to read. They are not
   // denied; their content still goes through output redaction, so a real

@@ -85,7 +85,32 @@ describe("Vault", () => {
     const vault = new Vault(home);
     vault.recordSecret("tok-value", "github-pat", "prompt");
     const raw = readFileSync(join(home, "vault.json"), "utf8");
-    expect(() => JSON.parse(raw)).not.toThrow();
+    expect(JSON.parse(raw)).toMatchObject({ version: 2 });
+    expect(raw).not.toContain("tok-value");
+    expect(statSync(join(home, "vault.key")).mode & 0o777).toBe(0o600);
+  });
+
+  it("reads and migrates an old vault without changing existing placeholders", () => {
+    const placeholder = placeholderFor("old-value", "old-salt");
+    writeFileSync(join(home, "salt"), "old-salt");
+    writeFileSync(
+      join(home, "vault.json"),
+      JSON.stringify({ version: 1, entries: { [placeholder]: { secret: "old-value", ruleId: "test", firstSeen: "", sources: ["fixture"] } } }),
+    );
+    const vault = new Vault(home);
+    expect(vault.secretFor(placeholder)).toBe("old-value");
+    expect(vault.recordSecret("old-value", "test", "fixture")).toBe(placeholder);
+    expect(readFileSync(join(home, "vault.json"), "utf8")).not.toContain("old-value");
+    expect(new Vault(home).secretFor(placeholder)).toBe("old-value");
+  });
+
+  it("does not replace an encrypted vault when the key is missing", () => {
+    const vault = new Vault(home);
+    vault.recordSecret("old-value", "test", "fixture");
+    const raw = readFileSync(join(home, "vault.json"), "utf8");
+    rmSync(join(home, "vault.key"));
+    expect(() => vault.recordSecret("new-value", "test", "fixture")).toThrow();
+    expect(readFileSync(join(home, "vault.json"), "utf8")).toBe(raw);
   });
 
   it("sets a corrupt vault aside before starting a fresh one", () => {

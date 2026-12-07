@@ -77,7 +77,7 @@ anything per-use.
   second engine and reports what it adds (`--no-gitleaks`, or `"hybrid": "off"`
   in `~/.secretgate/config.json`, to skip it). Hooks always use the JS engine only.
 - **Redact-and-restore**: each secret maps to a stable `SECRETGATE_<hmac>`
-  placeholder (per-install salt, vault at `~/.secretgate/vault.json`, 0600).
+  placeholder (per-install salt, PQBox-encrypted vault at `~/.secretgate/vault.json`, 0600; its separate local `vault.key` is also 0600. This protects a copied vault, not someone who can read both files. Keep both files for recovery. Legacy plaintext is migrated on the next recorded secret).
   The model only ever sees placeholders; consistent across sessions, restored
   on Write/Edit. Restoring inside Bash commands is **off by default** — a
   prompt-injected `curl $PLACEHOLDER` must not exfiltrate the real value.

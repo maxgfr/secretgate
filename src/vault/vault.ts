@@ -1,14 +1,17 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, webcrypto } from "node:crypto";
+import { decrypt, encrypt } from "pqbox";
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
 import { placeholderFor } from "./placeholder.js";
 
-// The vault holds placeholder -> secret mappings in ~/.secretgate/vault.json.
-// Secrets it stores were already on the user's disk in cleartext (.env files,
-// pasted prompts) — the vault adds no new exposure, but it is still created
-// 0700/0600 and its listing API never returns the secret values.
+// The vault is encrypted with PQBox XChaCha20-Poly1305 under a random local
+// key. Separate 0600 files protect a copied vault, not a compromised account.
+// Node 18 does not expose Web Crypto globally by default.
+if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", { value: webcrypto });
+
+const VAULT_AAD = new TextEncoder().encode("secretgate/v2/vault");
 
 export interface VaultEntry {
   secret: string;
@@ -107,22 +110,62 @@ export class Vault {
     return this.saltValue;
   }
 
-  // A missing vault is an empty one. An unreadable or malformed one is too —
-  // a corrupt vault must never break a hook — but it is reported, so the next
-  // write can set it aside instead of silently replacing every mapping in it.
-  private read(): { file: VaultFile; corrupt: boolean } {
+  // Key creation happens only under the writer lock, and never when opening
+  // an encrypted vault. Losing the key must not silently reset the mappings.
+  private key(create: boolean): Uint8Array {
+    const path = join(this.home, "vault.key");
+    try {
+      const key = readFileSync(path);
+      if (key.length !== 32) throw new Error("invalid vault key");
+      return key;
+    } catch (err) {
+      if (!create || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      const key = randomBytes(32);
+      writeFileAtomic(path, key, 0o600);
+      return key;
+    }
+  }
+
+  private write(file: VaultFile): void {
+    const key = this.key(true);
+    try {
+      const encrypted = encrypt(key, new TextEncoder().encode(JSON.stringify(file)), { aad: VAULT_AAD });
+      writeFileAtomic(this.vaultPath, JSON.stringify({ version: 2, ciphertext: Buffer.from(encrypted).toString("base64") }), 0o600);
+    } finally {
+      key.fill(0);
+    }
+  }
+
+  // Legacy plaintext is read without changing placeholders. Its next locked
+  // write migrates atomically. A failed authentication is never treated as an
+  // empty vault, so a wrong/missing key cannot destroy existing mappings.
+  private read(): { file: VaultFile; corrupt: boolean; legacy?: boolean } {
     let raw: string;
     try {
       raw = readFileSync(this.vaultPath, "utf8");
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       return { file: { version: 1, entries: {} }, corrupt: false };
     }
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(raw) as VaultFile;
-      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") return { file: parsed, corrupt: false };
+      parsed = JSON.parse(raw);
     } catch {
-      // fall through
+      return { file: { version: 1, entries: {} }, corrupt: true };
     }
+    if (parsed && typeof parsed === "object" && "version" in parsed && parsed.version === 2 && "ciphertext" in parsed) {
+      if (typeof parsed.ciphertext !== "string") throw new Error("invalid encrypted vault");
+      const key = this.key(false);
+      try {
+        const decoded = JSON.parse(new TextDecoder().decode(decrypt(key, Buffer.from(parsed.ciphertext, "base64"), { aad: VAULT_AAD }))) as VaultFile;
+        if (decoded.version !== 1 || !decoded.entries || typeof decoded.entries !== "object") throw new Error("invalid encrypted vault");
+        return { file: decoded, corrupt: false };
+      } finally {
+        key.fill(0);
+      }
+    }
+    const legacy = parsed as VaultFile | null;
+    if (legacy?.version === 1 && legacy.entries && typeof legacy.entries === "object") return { file: legacy, corrupt: false, legacy: true };
     return { file: { version: 1, entries: {} }, corrupt: true };
   }
 
@@ -147,8 +190,8 @@ export class Vault {
     this.ensureHome();
     return withLock(`${this.vaultPath}.lock`, () => {
       const salt = this.salt();
-      const { file, corrupt } = this.read();
-      let dirty = false;
+      const { file, corrupt, legacy } = this.read();
+      let dirty = Boolean(legacy);
       const placeholders = items.map(({ secret, ruleId, source }) => {
         // Collision handling: lengthen the placeholder until it's free or ours.
         let placeholder = "";
@@ -171,7 +214,7 @@ export class Vault {
       });
       if (dirty) {
         if (corrupt) this.setAside();
-        writeFileAtomic(this.vaultPath, JSON.stringify(file, null, 2), 0o600);
+        this.write(file);
       }
       return placeholders;
     });
@@ -199,6 +242,9 @@ export class Vault {
 
   clear(): void {
     this.ensureHome();
-    withLock(`${this.vaultPath}.lock`, () => writeFileAtomic(this.vaultPath, JSON.stringify({ version: 1, entries: {} }, null, 2), 0o600));
+    withLock(`${this.vaultPath}.lock`, () => {
+      this.read();
+      this.write({ version: 1, entries: {} });
+    });
   }
 }

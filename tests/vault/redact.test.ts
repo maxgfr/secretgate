@@ -265,7 +265,7 @@ describe("restorePlaceholders next to hex characters", () => {
     vault.recordSecret("seed-value-1", "x", "t");
     const salt = readFileSync(join(home, "salt"), "utf8");
     const short = placeholderFor(FAKE.githubPat, salt, 12);
-    const file = JSON.parse(readFileSync(join(home, "vault.json"), "utf8"));
+    const file = { version: 1, entries: {} as Record<string, { secret: string; ruleId: string; firstSeen: string; sources: string[] }> };
     file.entries[short] = { secret: "occupant", ruleId: "x", firstSeen: "", sources: [] };
     writeFileSync(join(home, "vault.json"), JSON.stringify(file));
     const long = vault.recordSecret(FAKE.githubPat, "x", "t");

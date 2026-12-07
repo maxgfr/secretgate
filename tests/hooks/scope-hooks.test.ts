@@ -260,6 +260,7 @@ describe("audit regressions — sensitive paths", () => {
 
   it("the secretgate vault itself is sensitive", async () => {
     expect(decision((await handleClaudeCode("pre-tool-use", pre("Read", { file_path: join(home, "vault.json") }))).stdout)).toBe("deny");
+    expect(decision((await handleClaudeCode("pre-tool-use", pre("Read", { file_path: join(home, "vault.key") }))).stdout)).toBe("deny");
   });
 });
 

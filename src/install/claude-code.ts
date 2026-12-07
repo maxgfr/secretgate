@@ -31,6 +31,7 @@ export const CC_DENY_RULES = [
   "Read(**/.pgpass)",
   "Read(**/.pypirc)",
   "Read(~/.secretgate/vault.json)",
+  "Read(~/.secretgate/vault.key)",
 ];
 
 // Rules older versions installed and `init` now removes (they blocked fixtures).

@@ -20,6 +20,7 @@ export default defineConfig({
   target: "node18",
   platform: "node",
   bundle: true,
+  noExternal: ["pqbox"],
   clean: false,
   minify: false,
   splitting: false,

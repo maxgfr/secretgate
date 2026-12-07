@@ -2,7 +2,7 @@
 // Portable, install-free check of the shipped bundles, including Node 18/Windows.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22,6 +22,12 @@ try {
   const scanned = spawnSync(process.execPath, [bundle, "scan", "-", "--json"], { env, input: fake, encoding: "utf8" });
   assert.equal(scanned.status, 1);
   assert(!scanned.stdout.includes(fake));
+  const piped = spawnSync(process.execPath, [bundle, "pipe"], { env, input: "TOKEN=" + fake, encoding: "utf8" });
+  assert.equal(piped.status, 0);
+  assert(!piped.stdout.includes(fake));
+  const vault = readFileSync(join(env.SECRETGATE_HOME, "vault.json"), "utf8");
+  assert.equal(JSON.parse(vault).version, 2);
+  assert(!vault.includes(fake));
   const output = execFileSync(process.execPath, [bundle, "init", "--all"], { env, cwd: temp, encoding: "utf8" });
   assert(output.includes("local checks passed"));
   const plugin = await import(pathToFileURL(resolve("skills/secretgate/scripts/secretgate-opencode.mjs")));
