@@ -1,9 +1,20 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { rewriteFileAtomic } from "../fs-atomic.js";
-import { currentContext, findBun, type Invocation, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation, selfForm, selfInvocation } from "../self.js";
+import { basename, join, resolve } from "node:path";
+import { rewriteFileAtomic, writeFileAtomic } from "../fs-atomic.js";
+import {
+  currentContext,
+  findBun,
+  type Invocation,
+  pinSelf,
+  pinnedBinaryPath,
+  pinnedBundlePath,
+  runningInvocation,
+  selfForm,
+  selfInvocation,
+  trustedExecutable,
+} from "../self.js";
 import { defaultVaultHome } from "../vault/vault.js";
 
 export type Shell = "zsh" | "bash";
@@ -45,19 +56,21 @@ function words(text: string): string[] | undefined {
   let quoted = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
-    if (/[;|&<>$`()*?[\]{}~!#\r\n]/.test(ch)) return undefined;
+
     if (ch === "\\" && quoted !== "'") {
       const next = text[++i];
-      if (!next || /[;|&<>$`()*?[\]{}~!#\r\n]/.test(next)) return undefined;
-      word += quoted === '"' && next !== '"' && next !== "\\" ? "\\" + next : next;
+      if (!next) return undefined;
+      word += quoted === '"' && !/["\\$`]/.test(next) ? "\\" + next : next;
       active = true;
     } else if (quoted) {
       if (ch === quoted) quoted = "";
+      else if (quoted === '"' && /[$`]/.test(ch)) return undefined;
       else word += ch;
     } else if (ch === "'" || ch === '"') {
       quoted = ch;
       active = true;
-    } else if (/\s/.test(ch)) {
+    } else if (/[;|&<>$`()*?[\]{}~!#\r\n]/.test(ch)) return undefined;
+    else if (/\s/.test(ch)) {
       if (active) result.push(word);
       word = "";
       active = false;
@@ -79,15 +92,21 @@ export function aliasWords(shell: Shell, alias: string): string | undefined {
   if (!argv?.length) return undefined;
   const assignments = argv.findIndex((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
   if (assignments < 0) return undefined;
-  if (assignments > 0) argv.unshift("env");
-  return argv.map(quote).join(" ");
+  return [...argv.slice(0, assignments).flatMap((assignment) => ["--env", assignment]), "--", ...argv.slice(assignments)].map(quote).join(" ");
 }
 
 export function shellInit(shell: Shell): string {
   // Generate from the program that actually answered shell-init. In
   // particular, do not let an older pinned binary override a fresh bundle.
-  const inv = prefix(selfForm(currentContext().modulePath) === "dev" ? shellInvocation(selfInvocation()) : runningInvocation());
-  const run = inv + " run --";
+  const form = selfForm(currentContext().modulePath);
+  const invocation = form === "dev" ? shellInvocation(selfInvocation()) : runningInvocation();
+  if (form === "bundle") {
+    const runtime = trustedExecutable(invocation.file);
+    if (!runtime) throw new Error("untrusted shell runtime");
+    invocation.file = runtime;
+  }
+  const inv = prefix(invocation);
+  const run = inv + " run";
   const capture = shell === "zsh" ? `  _sg_target=\${aliases[$1]-}\n` : '  _sg_target=$(alias "$1" 2>/dev/null) || _sg_target=""\n';
   const functionCheck = shell === "zsh" ? "(( $+functions[$1] ))" : 'declare -F "$1" >/dev/null';
   return (
@@ -97,7 +116,7 @@ export function shellInit(shell: Shell): string {
     capture +
     '  if [ -z "$_sg_target" ]; then\n' +
     `    ${functionCheck} && return 0\n` +
-    "    _sg_words=$1\n" +
+    "    _sg_words='-- '$1\n" +
     "  else\n" +
     `    if ! _sg_words=$(${inv} shell-alias ${shell} "$_sg_target"); then\n` +
     '      printf "secretgate: complex alias for %s left unchanged; paste firewall not wired for it\\n" "$1" >&2\n' +
@@ -136,7 +155,10 @@ function readRc(path: string): string {
   try {
     return readFileSync(path).toString("latin1");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("dangling rc symlink; repair the target before installing");
+      return "";
+    }
     throw err;
   }
 }
@@ -151,18 +173,21 @@ export function installShell(shell: Shell, path: string): boolean {
   const rest = withoutBlock(original);
   const pinned = pinSelf();
   const form = selfForm(currentContext().modulePath);
-  const bun = findBun();
-  const candidates = form === "dev" ? invocations(pinned) : form === "bundle" && bun ? [{ file: bun, args: pinned.args }, pinned] : [pinned];
+  const bun = process.versions.bun ? trustedExecutable(process.execPath) : findBun();
+  const candidates =
+    form === "dev" ? invocations(pinned).filter((inv) => inv !== pinned) : form === "bundle" ? (bun ? [{ file: bun, args: pinned.args }] : []) : [pinned];
   const inv = candidates.find((candidate) => {
-    const result = spawnSync(candidate.file, [...candidate.args, "shell-init", "zsh"], { encoding: "utf8", timeout: 5000 });
+    const runtime = trustedExecutable(candidate.file);
+    if (!runtime) return false;
+    const result = spawnSync(runtime, [...candidate.args, "shell-init", "zsh"], { encoding: "utf8", timeout: 5000 });
     return (
       result.status === 0 &&
       result.stdout.includes("_secretgate_wrap() {") &&
       result.stdout.includes("_secretgate_wrap claude") &&
-      result.stdout.includes("run --")
+      result.stdout.includes("run")
     );
   });
-  if (!inv) throw new Error("no secretgate program supports shell-init");
+  if (!inv) throw new Error("no Bun-capable secretgate program supports shell-init");
   const separator = rest && !rest.endsWith("\n");
   const next =
     rest +
@@ -177,9 +202,9 @@ export function installShell(shell: Shell, path: string): boolean {
     ')"\n' +
     END +
     "\n";
-  if (next === original) return false;
-  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
-  return true;
+  recordRc(path, true);
+  if (next !== original) rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+  return next !== original;
 }
 
 export function uninstallShell(path: string): boolean {
@@ -187,5 +212,23 @@ export function uninstallShell(path: string): boolean {
   const next = withoutBlock(original);
   if (next === original) return false;
   rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+  recordRc(path, false);
   return true;
+}
+
+const rcState = () => join(defaultVaultHome(), "shell-rc.json");
+export function installedRcPaths(): string[] {
+  try {
+    const data: unknown = JSON.parse(readFileSync(rcState(), "utf8"));
+    return Array.isArray(data) ? data.filter((p): p is string => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function recordRc(path: string, installed: boolean): void {
+  const paths = new Set(installedRcPaths());
+  if (installed) paths.add(resolve(path));
+  else paths.delete(resolve(path));
+  mkdirSync(defaultVaultHome(), { recursive: true, mode: 0o700 });
+  writeFileAtomic(rcState(), JSON.stringify([...paths]), 0o600);
 }

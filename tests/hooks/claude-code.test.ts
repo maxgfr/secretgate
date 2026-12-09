@@ -25,7 +25,16 @@ afterEach(() => {
 
 const promptEvent = (prompt: string) => JSON.stringify({ session_id: "s1", hook_event_name: "UserPromptSubmit", cwd: "/tmp", prompt });
 
-const pendingPath = (session = "s1") => join(home, "pending", createHash("sha256").update(session).digest("hex") + ".json");
+const pendingPath = (session = "s1") => {
+  const id = process.env.SECRETGATE_RUN_ID;
+  return join(
+    home,
+    "pending",
+    createHash("sha256")
+      .update(id && /^[a-f0-9]{32}$/.test(id) ? id + "\0" + session : session)
+      .digest("hex") + ".json",
+  );
+};
 
 const preToolEvent = (tool_name: string, tool_input: unknown) =>
   JSON.stringify({ session_id: "s1", hook_event_name: "PreToolUse", cwd: "/tmp", tool_name, tool_input });
@@ -70,13 +79,13 @@ describe("UserPromptSubmit", () => {
       vi.stubEnv("SECRETGATE_RUN_ID", id);
       await handle("user-prompt-submit", JSON.stringify({ prompt: FAKE.githubPat }));
       expect(existsSync(path)).toBe(false);
-      rmSync(pendingPath());
+      rmSync(pendingPath(), { force: true });
       mkdirSync(pendingPath());
       await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
       expect(existsSync(path)).toBe(false);
       rmSync(pendingPath(), { recursive: true });
       const result = await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
-      expect(result.stdout).toContain("Sending this masked version automatically");
+      expect(result.stdout).toContain("Resending this masked version automatically");
       expect(readFileSync(path, "utf8")).toMatch(new RegExp(`^\\d{13} ${createHash("sha256").update("s1").digest("hex")}$`));
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(statSync(join(home, "run")).mode & 0o777).toBe(0o700);
@@ -792,17 +801,26 @@ it("does not echo a credential in a sensitive mention", async () => {
   expect(JSON.parse(output.stdout).decision).toBe("block");
   expect(output.stdout).not.toContain(FAKE.githubPat);
 });
-it("rescans pending prompts under the current allowlist", async () => {
+it("never saves an allowlisted AWS secret in a pending copy, even before the allowance is removed", async () => {
+  const awsSecret = "wJalrXUtnFEMI" + "/K7MDENG/" + "bPxRfiCYzQ9kT4mB2x";
   const allowlist = join(home, "allowlist.json");
-  writeFileSync(allowlist, JSON.stringify({ sha256: [createHash("sha256").update(FAKE.githubPat).digest("hex")] }));
-  const blocked = await handleClaudeCode("user-prompt-submit", promptEvent(`deploy with ${FAKE.githubPat} please, and ${FAKE.awsKeyId}`));
+  writeFileSync(allowlist, JSON.stringify({ sha256: [createHash("sha256").update(awsSecret).digest("hex")] }));
+  const blocked = await handleClaudeCode("user-prompt-submit", promptEvent(`${FAKE.awsKeyId},${awsSecret}`));
   expect(JSON.parse(blocked.stdout).decision).toBe("block");
-  expect(readFileSync(pendingPath(), "utf8")).toContain(FAKE.githubPat);
+  const pending = readFileSync(pendingPath(), "utf8");
+  expect(pending).not.toContain(awsSecret);
+  expect(pending).not.toContain(FAKE.awsKeyId);
   rmSync(allowlist);
   const output = await handleClaudeCode("user-prompt-submit", promptEvent("go"));
-  expect(output.stdout).not.toContain(FAKE.githubPat);
+  expect(output.stdout).not.toContain(awsSecret);
   expect(output.stdout).not.toContain(FAKE.awsKeyId);
-  expect(JSON.parse(output.stdout).hookSpecificOutput.additionalContext).toMatch(/deploy with SECRETGATE_[a-f0-9]+ please/);
+  expect(JSON.parse(output.stdout).hookSpecificOutput.additionalContext).toMatch(/SECRETGATE_[a-f0-9]+,SECRETGATE_[a-f0-9]+/);
+});
+it("masks contextual credentials reused in sensitive mentions", async () => {
+  const output = await handleClaudeCode("user-prompt-submit", promptEvent(`api_key=${FAKE.genericSecret} @./.env.${FAKE.genericSecret}`));
+  expect(JSON.parse(output.stdout).decision).toBe("block");
+  expect(output.stdout).not.toContain(FAKE.genericSecret);
+  expect(output.stdout).toContain("SECRETGATE_");
 });
 it.each(["pending", "run"])("requires approval for writes to %s state", async (dir) => {
   const path = join(home, dir, "record");
@@ -814,7 +832,16 @@ it.each(["pending", "run"])("requires approval for writes to %s state", async (d
     expect(JSON.parse(output.stdout).hookSpecificOutput.permissionDecision).toBe("ask");
   }
 });
-it.each(["secretgate", "/tmp/bin/secretgate", "node /tmp/secretgate.mjs", "bun /tmp/secretgate.mjs"])("enforces policy through %s run", async (inv) => {
+it.each([
+  "secretgate",
+  "/tmp/bin/secretgate",
+  "node /tmp/secretgate.mjs",
+  "bun /tmp/secretgate.mjs",
+  "node --no-warnings /tmp/secretgate.mjs",
+  "pnpm exec secretgate",
+  "npx secretgate",
+  "bunx secretgate",
+])("enforces policy through %s run", async (inv) => {
   for (const [cmd, decision] of [
     ["cat .env", "deny"],
     ["secretgate disable", "ask"],
@@ -843,9 +870,31 @@ it("offers manual resend for a restored multiline Claude composer but not the cl
     expect(result.stdout).toContain("Type `go`");
     expect(existsSync(join(home, "run"))).toBe(false);
     const codex = await handleCodex("user-prompt-submit", prompt);
-    expect(codex.stdout).toContain("Sending this masked version automatically");
+    expect(codex.stdout).toContain("Resending this masked version automatically");
     expect(existsSync(join(home, "run"))).toBe(true);
   } finally {
     vi.unstubAllEnvs();
+  }
+});
+
+it("uses the complete prompt when rendering a scope-denial reason", async () => {
+  writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ scope: { deny: [".env.*"] } }));
+  const output = await handleClaudeCode(
+    "user-prompt-submit",
+    JSON.stringify({ cwd: home, session_id: "s1", prompt: `api_key=${FAKE.genericSecret} @./.env.${FAKE.genericSecret}` }),
+  );
+  expect(JSON.parse(output.stdout).reason).toContain("scope");
+  expect(output.stdout).not.toContain(FAKE.genericSecret);
+});
+
+it("protects the recorded custom shell rc on Claude and Codex", async () => {
+  const rc = join(home, "custom rc");
+  writeFileSync(join(home, "shell-rc.json"), JSON.stringify([rc]));
+  for (const [handle, decision] of [
+    [handleClaudeCode, "ask"],
+    [handleCodex, "deny"],
+  ] as const) {
+    const result = await handle("pre-tool-use", preToolEvent("Write", { file_path: rc, content: "test" }));
+    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe(decision);
   }
 });

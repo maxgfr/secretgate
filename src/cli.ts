@@ -37,14 +37,24 @@ import {
 } from "./install/claude-code.js";
 import { CODEX_HOOK_COUNT, codexHome, codexWiringStatus, installCodex, uninstallCodex } from "./install/codex.js";
 import { SettingsLinkError, SettingsParseError } from "./install/json-merge.js";
-import { covers, repositoryRoot } from "./paths.js";
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
 import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
 import { runWrapped } from "./run/run.js";
 import { redactText } from "./redact.js";
 import { readHiddenLine } from "./secret-prompt.js";
-import { commandLine, hookProgram, hookRuntime, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation, selfInvocation } from "./self.js";
+import {
+  findTrustedExecutable,
+  commandLine,
+  hookProgram,
+  hookRuntime,
+  pinSelf,
+  pinnedBinaryPath,
+  pinnedBundlePath,
+  runningInvocation,
+  selfInvocation,
+  trustedExecutable,
+} from "./self.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
 import { Vault, defaultVaultHome } from "./vault/vault.js";
 import { VERSION } from "./version.js";
@@ -786,14 +796,13 @@ function wireShell(flags: AgentFlags, io: Io): boolean {
   const path = flags.rc ?? rcPath(shell);
   try {
     const changed = installShell(shell, path);
-    const profile = join(homedir(), ".bash_profile");
-    if (
-      shell === "bash" &&
-      !flags.rc &&
-      existsSync(profile) &&
-      !/(?:^|[;\s])(?:source|\.)[ \t]+[^\n#]*\.bashrc/m.test(readFileSync(profile, "utf8").replace(/#.*$/gm, ""))
-    ) {
-      io.stderr("secretgate: ~/.bash_profile does not source ~/.bashrc; source it to load the paste firewall in login shells.\n");
+    if (shell === "bash" && !flags.rc) {
+      const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join(homedir(), name)).find(existsSync);
+      if (!profile || !/(?:^|[;\s])(?:source|\.)[ \t]+[^\n#]*\.bashrc/m.test(readFileSync(profile, "utf8").replace(/#.*$/gm, ""))) {
+        io.stderr(
+          `secretgate: ${profile ?? "No Bash login startup file"} does not source ~/.bashrc; the paste firewall is not active for login shells. Add: [ -f ~/.bashrc ] && . ~/.bashrc\n`,
+        );
+      }
     }
     io.stdout(`shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers.\n`);
     return true;
@@ -848,17 +857,7 @@ interface InstallOutcome {
 // run from the home directory, there is no project to exclude — the user's
 // own `~/.local/bin` is theirs). Nothing found: the version is unknown.
 function trustedClaude(): string | undefined {
-  const names = process.platform === "win32" ? ["claude.exe"] : ["claude"];
-  const project = repositoryRoot(process.cwd()) ?? process.cwd();
-  const inProject = (dir: string): boolean => !covers(project, homedir()) && covers(project, dir);
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!isAbsolute(dir) || /[\\/]node_modules[\\/]\.bin[\\/]?$/.test(dir) || inProject(dir)) continue;
-    for (const name of names) {
-      const file = join(dir, name);
-      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-    }
-  }
-  return undefined;
+  return findTrustedExecutable(process.platform === "win32" ? "claude.exe" : "claude");
 }
 
 // The Claude Code on this machine, as `claude --version` prints it ("2.1.323
@@ -960,7 +959,9 @@ function detectAgents(): AgentFlags {
 // Run the wired program (binary or bundle) as a hook, exactly as the agent will.
 function spawnHook(agent: "claude-code" | "codex", event: string, payload: unknown, env: NodeJS.ProcessEnv): string {
   const self = selfInvocation();
-  return execFileSync(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
+  const runtime = trustedExecutable(self.file);
+  if (!runtime) throw new Error("untrusted hook runtime");
+  return execFileSync(runtime, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
 }
 
 // End-to-end self-test: spawn the EXACT wired program with a synthetic event and
@@ -1174,7 +1175,9 @@ function verifyOpencodeBundle(io: Io): boolean {
     copyFileSync(plugin, verificationModule);
     const env = { ...process.env, SECRETGATE_HOME: scratch, SECRETGATE_DISABLE: "0" };
     const self = runningInvocation();
-    execFileSync(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15000 });
+    const runtime = trustedExecutable(self.file);
+    if (!runtime) throw new Error("untrusted verification runtime");
+    execFileSync(runtime, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15000 });
     io.stdout("  ✓ opencode: installed plugin passes prompt, MCP and patch-restore checks.\n");
     return true;
   } catch {

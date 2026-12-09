@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/adapters/opencode-plugin.ts
-import { fileURLToPath } from "url";
+import { fileURLToPath as fileURLToPath2 } from "url";
 
 // src/config.ts
 import { createHash as createHash2 } from "crypto";
@@ -1796,11 +1796,15 @@ function unwrap(words) {
     while (k < words.length && (ASSIGNMENT.test(words[k].text) || KEYWORDS.has(words[k].text))) k++;
     if (k >= words.length) return { index: k, cwdWord };
     const name = basename(words[k].text);
-    const verb = name === "secretgate" || name === "secretgate.mjs" ? k + 1 : /^(?:node|nodejs|bun)$/.test(name) && basename(words[k + 1]?.text ?? "") === "secretgate.mjs" ? k + 2 : -1;
-    if (verb >= 0 && words[verb]?.text === "run") {
-      k = verb + 1;
+    const self = secretgateArgs(
+      words.map((w) => w.text),
+      k
+    );
+    if (!self.dynamic && self.index !== void 0 && words[self.index]?.text === "run") {
+      k = self.index + 1;
+      while (words[k]?.text === "--env") k += 2;
       if (words[k]?.text === "--") k++;
-      continue;
+      return { index: k, cwdWord, child: true };
     }
     const spec = WRAPPERS[name];
     if (!spec) return { index: k, cwdWord };
@@ -2019,7 +2023,7 @@ function analyzeCommand(sc, cwds, ctx, depth) {
     return void 0;
   }
   if (k >= sc.words.length) return void 0;
-  if (here !== cwds) {
+  if (here !== cwds || unwrapped.child) {
     analyzeCommand({ ...sc, words: sc.words.slice(k), redirects: [] }, here, ctx, depth);
     return void 0;
   }
@@ -2427,31 +2431,31 @@ function secretgateInvocation(argv) {
   const words = argv.map((text) => ({ text, glob: false, brace: false }));
   const { index, script } = unwrap(words);
   if (script !== void 0) return analyzeShell(script, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
+  const self = secretgateArgs(argv, index);
+  if (self.call !== void 0) return analyzeShell(self.call, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
+  if (self.index === void 0) return void 0;
+  const verb = argv[self.index];
+  const next = argv.slice(self.index + 1).find((arg) => !arg.startsWith("-"));
+  return (verb === "vault" || verb === "verifier") && next ? `${verb} ${next}` : self.dynamic ? `?${verb}` : verb;
+}
+function secretgateArgs(argv, index) {
   const skipFlags = (j2) => {
     while (j2 < argv.length && argv[j2].startsWith("-")) j2++;
     return j2;
   };
-  const sub = (j2) => {
-    const k = skipFlags(j2);
-    const verb = argv[k];
-    if (verb === void 0) return void 0;
-    const next = argv[skipFlags(k + 1)];
-    return (verb === "vault" || verb === "verifier") && next ? `${verb} ${next}` : verb;
-  };
   const first = argv[index];
-  if (first === void 0) return void 0;
+  if (first === void 0) return {};
   const name = basename(first);
   if (first.includes(DYN)) {
-    const verb = sub(index + 1);
-    return verb ? `?${verb}` : void 0;
+    return argv[skipFlags(index + 1)] ? { index: skipFlags(index + 1), dynamic: true } : {};
   }
   const isSelf = (w) => w !== void 0 && (/^secretgate(?:@.*)?$/.test(w) || basename(w) === "secretgate.mjs");
-  if (name === "secretgate" || name === "secretgate.mjs") return sub(index + 1);
+  if (name === "secretgate" || name === "secretgate.mjs") return { index: skipFlags(index + 1) };
   if (JS_RUNTIMES.test(name)) {
     const j2 = skipFlags(index + 1);
-    if (argv[j2] !== void 0 && basename(argv[j2]) === "secretgate.mjs") return sub(j2 + 1);
+    if (argv[j2] !== void 0 && basename(argv[j2]) === "secretgate.mjs") return { index: skipFlags(j2 + 1) };
   }
-  if (!PACKAGE_MANAGERS.test(name)) return void 0;
+  if (!PACKAGE_MANAGERS.test(name)) return {};
   let j = index + 1;
   let call2;
   const skipOptions = () => {
@@ -2470,8 +2474,8 @@ function secretgateInvocation(argv) {
     skipOptions();
   }
   if (argv[j] === "--") j++;
-  if (call2 !== void 0) return analyzeShell(call2, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
-  return isSelf(argv[j]) ? sub(j + 1) : void 0;
+  if (call2 !== void 0) return { call: call2 };
+  return isSelf(argv[j]) ? { index: skipFlags(j + 1) } : {};
 }
 
 // src/vault/vault.ts
@@ -2745,9 +2749,9 @@ function call(f) {
     if (e instanceof PqboxError)
       throw e;
     const msg = e instanceof Error ? e.message : String(e);
-    const sep3 = msg.indexOf(": ");
-    const code = sep3 > 0 ? msg.slice(0, sep3) : "Internal";
-    throw new PqboxError(code, sep3 > 0 ? msg.slice(sep3 + 2) : msg);
+    const sep4 = msg.indexOf(": ");
+    const code = sep4 > 0 ? msg.slice(0, sep4) : "Internal";
+    throw new PqboxError(code, sep4 > 0 ? msg.slice(sep4 + 2) : msg);
   }
 }
 var utf8 = new TextEncoder();
@@ -3582,23 +3586,46 @@ function describeDisable(state) {
 }
 
 // src/hooks/policy.ts
-import { basename as basename4, relative as relative3, resolve as resolve5 } from "path";
+import { basename as basename6, relative as relative4, resolve as resolve7 } from "path";
+
+// src/install/shell.ts
+import { spawnSync } from "child_process";
+import { existsSync as existsSync3, lstatSync as lstatSync2, mkdirSync as mkdirSync5, readFileSync as readFileSync5 } from "fs";
+import { homedir as homedir6 } from "os";
+import { basename as basename4, join as join7, resolve as resolve5 } from "path";
+
+// src/self.ts
+import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync4, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
+import { homedir as homedir5 } from "os";
+import { basename as basename3, delimiter, dirname as dirname4, isAbsolute as isAbsolute3, join as join6, relative as relative2, resolve as resolve4, sep as sep2 } from "path";
+import { fileURLToPath } from "url";
+
+// src/install/shell.ts
+var rcState = () => join7(defaultVaultHome(), "shell-rc.json");
+function installedRcPaths() {
+  try {
+    const data = JSON.parse(readFileSync5(rcState(), "utf8"));
+    return Array.isArray(data) ? data.filter((p) => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 // src/scope.ts
-import { homedir as homedir5, tmpdir } from "os";
-import { basename as basename3, dirname as dirname4, isAbsolute as isAbsolute3, join as join6, relative as relative2, resolve as resolve4, sep as sep2 } from "path";
-var isOutside = (rel) => rel === ".." || rel.startsWith(`..${sep2}`) || rel.startsWith("../") || isAbsolute3(rel);
+import { homedir as homedir7, tmpdir } from "os";
+import { basename as basename5, dirname as dirname5, isAbsolute as isAbsolute4, join as join8, relative as relative3, resolve as resolve6, sep as sep3 } from "path";
+var isOutside = (rel) => rel === ".." || rel.startsWith(`..${sep3}`) || rel.startsWith("../") || isAbsolute4(rel);
 var toPosix = (p) => p.replaceAll("\\", "/");
 function absolute(path, cwd) {
-  return canonical(resolve4(cwd, expandHome(path)));
+  return canonical(resolve6(cwd, expandHome(path)));
 }
 function relToRoot(scope, abs) {
-  const rel = relative2(scope.root, abs);
+  const rel = relative3(scope.root, abs);
   if (rel === "") return "";
   if (!isOutside(rel)) return toPosix(rel);
   if (!CASE_INSENSITIVE_FS) return void 0;
-  const root = resolve4(scope.root).split(sep2).filter(Boolean);
-  const parts = resolve4(abs).split(sep2).filter(Boolean);
+  const root = resolve6(scope.root).split(sep3).filter(Boolean);
+  const parts = resolve6(abs).split(sep3).filter(Boolean);
   if (parts.length < root.length || !root.every((seg, i) => fold(seg) === fold(parts[i]))) return void 0;
   return parts.slice(root.length).join("/");
 }
@@ -3705,7 +3732,7 @@ function treeViolation(scope, dir) {
 }
 function accessViolation(scope, path, cwd, kind) {
   const abs = absolute(path, cwd);
-  if ((kind === "read" || kind === "list") && fold(basename3(abs)) === ".secretgate.json") return void 0;
+  if ((kind === "read" || kind === "list") && fold(basename5(abs)) === ".secretgate.json") return void 0;
   const out = pathOutOfScope(scope, path, cwd);
   if (kind === "read" || kind === "write") return out;
   if (kind === "list") {
@@ -3729,29 +3756,31 @@ var STATE_ENTRIES = [
   "salt",
   "bin",
   "stopped-sessions",
+  "shell-rc.json",
   "pending",
   "run"
 ];
 function isSecretgateState(abs) {
   const home = defaultVaultHome();
-  return STATE_ENTRIES.some((entry) => covers(join6(home, entry), abs));
+  return STATE_ENTRIES.some((entry) => covers(join8(home, entry), abs));
 }
 var agentRoots;
 function agentConfigRoots() {
-  const home = homedir5();
+  const home = homedir7();
   const key = [home, process.env.CODEX_HOME, process.env.XDG_CONFIG_HOME, process.env.OPENCODE_CONFIG_DIR].join("\0");
   if (agentRoots?.key !== key) {
-    const roots = [process.env.CODEX_HOME ?? join6(home, ".codex"), join6(process.env.XDG_CONFIG_HOME ?? join6(home, ".config"), "opencode")];
+    const roots = [process.env.CODEX_HOME ?? join8(home, ".codex"), join8(process.env.XDG_CONFIG_HOME ?? join8(home, ".config"), "opencode")];
     if (process.env.OPENCODE_CONFIG_DIR) roots.push(process.env.OPENCODE_CONFIG_DIR);
     agentRoots = { key, roots };
   }
   return agentRoots.roots;
 }
 function isPolicyFile(abs, projectRoot) {
-  const name = fold(basename3(abs));
+  if (installedRcPaths().some((path) => canonical(path) === canonical(abs))) return true;
+  const name = fold(basename5(abs));
   if (name === ".secretgate.json" || name === "opencode.json" || name === "opencode.jsonc") return true;
-  if (fold(basename3(dirname4(abs))) === ".claude" && /^settings(?:\.[\w-]+)?\.json$/.test(name)) return true;
-  const roots = projectRoot ? [...agentConfigRoots(), join6(projectRoot, ".codex"), join6(projectRoot, ".opencode")] : agentConfigRoots();
+  if (fold(basename5(dirname5(abs))) === ".claude" && /^settings(?:\.[\w-]+)?\.json$/.test(name)) return true;
+  const roots = projectRoot ? [...agentConfigRoots(), join8(projectRoot, ".codex"), join8(projectRoot, ".opencode")] : agentConfigRoots();
   return isSecretgateState(abs) || roots.some((root) => covers(root, abs));
 }
 function isControlFile(scope, path, cwd) {
@@ -3794,13 +3823,13 @@ function mayModify(ref) {
 function searchAdvice(scope, refused) {
   const refusedRel = relToRoot(scope, canonical(refused));
   const targets = [...new Set((scope.allow ?? []).map((g) => staticSegments(g).join("/")).filter((p) => p.length > 0 && p !== refusedRel))];
-  const usable = targets.filter((t) => isDirectory(join6(scope.root, t)) && !treeViolation(scope, join6(scope.root, t)));
+  const usable = targets.filter((t) => isDirectory(join8(scope.root, t)) && !treeViolation(scope, join8(scope.root, t)));
   if (usable.length > 0)
     return ` \u2014 point it at an in-scope directory explicitly (e.g. ${usable.slice(0, 3).map((t) => `${t}/`).join(", ")})`;
   return " \u2014 narrow it to files or subdirectories that are entirely in scope";
 }
 function shellViolation(scope, cwd, workdir, analysis) {
-  const base = workdir ? resolve4(cwd, expandHome(workdir)) : cwd;
+  const base = workdir ? resolve6(cwd, expandHome(workdir)) : cwd;
   if (workdir) {
     const v = accessViolation(scope, base, cwd, "list");
     if (v) return `working directory ${v}`;
@@ -3824,7 +3853,7 @@ function refViolation(scope, ref, cwd) {
   const strict = scope.bash === "strict";
   let kind;
   if (ref.kind === "exec") {
-    if (/^secretgate(?:-opencode)?\.mjs$/.test(basename3(ref.path))) return void 0;
+    if (/^secretgate(?:-opencode)?\.mjs$/.test(basename5(ref.path))) return void 0;
     if (!strict)
       return scope.deny?.some((g) => globMatchesPath(g, relToRoot(scope, absolute(ref.path, cwd)), absolute(ref.path, cwd))) ? pathOutOfScope(scope, ref.path, cwd) : void 0;
     kind = "read";
@@ -3838,14 +3867,14 @@ function refViolation(scope, ref, cwd) {
   return v;
 }
 function searchRootOf(call2, cwd) {
-  const root = resolve4(cwd, expandHome(call2.searchRoot ?? "."));
+  const root = resolve6(cwd, expandHome(call2.searchRoot ?? "."));
   const pattern = call2.pattern ? expandHome(call2.pattern) : "";
   if (!/[*?[{]/.test(pattern) || !pattern.slice(0, pattern.search(/[*?[{]/)).includes("/")) return root;
-  return resolve4(root, globStaticDir(pattern) || "/");
+  return resolve6(root, globStaticDir(pattern) || "/");
 }
 function toolCallScopeViolation(scopes, call2, cwd, analysis) {
   if (scopes.length === 0) return void 0;
-  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve4(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
+  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve6(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
   for (const scope of scopes) {
     const v = oneScope(scope, call2, cwd, shell);
     if (v) return `secretgate scope (${scope.file}): ${v}.`;
@@ -3881,7 +3910,7 @@ function oneScope(scope, call2, cwd, shell) {
       return call2.command === void 0 || !shell ? void 0 : shellViolation(scope, cwd, call2.workdir, shell);
     default:
       for (const p of call2.paths) {
-        const abs = resolve4(cwd, expandHome(p));
+        const abs = resolve6(cwd, expandHome(p));
         if (!exists(abs)) continue;
         const v = accessViolation(scope, p, cwd, isDirectory(abs) ? "list" : "read");
         if (v) return v;
@@ -3912,7 +3941,7 @@ function findPathOfLine(line, cwd) {
   for (const cut of cuts.sort((a, b) => b - a)) {
     const candidate = trimmed.slice(0, cut).trim();
     if (!candidate) continue;
-    const abs = resolve4(cwd, expandHome(candidate));
+    const abs = resolve6(cwd, expandHome(candidate));
     if (exists(abs)) return abs;
   }
   return void 0;
@@ -3925,7 +3954,7 @@ function filterTree(scopes, lines, cwd) {
   const head = lines.findIndex((l) => l.trim() !== "");
   if (head === -1) return void 0;
   const rootText = lines[head].trim().replace(/^[-*]\s+/, "");
-  if (!isAbsolute3(rootText) || !isDirectory(rootText)) return void 0;
+  if (!isAbsolute4(rootText) || !isDirectory(rootText)) return void 0;
   const kept = lines.slice(0, head + 1);
   const stack = [{ indent: lines[head].search(/\S/), path: rootText }];
   let dropBelow;
@@ -3939,7 +3968,7 @@ function filterTree(scopes, lines, cwd) {
     dropBelow = void 0;
     while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
     const name = line.trim().replace(/^[-*]\s+/, "").replace(/\/$/, "");
-    const path = isAbsolute3(name) ? name : join6(stack[stack.length - 1].path, name);
+    const path = isAbsolute4(name) ? name : join8(stack[stack.length - 1].path, name);
     if (exists(path) && entryOutOfScope(scopes, path, cwd)) {
       dropBelow = indent;
       continue;
@@ -4013,7 +4042,7 @@ function filterValue(scopes, value, cwd) {
     let changed = false;
     const next = [];
     for (const item of value) {
-      const whole = typeof item === "string" ? resolve4(cwd, expandHome(item)) : void 0;
+      const whole = typeof item === "string" ? resolve6(cwd, expandHome(item)) : void 0;
       const out = whole !== void 0 && exists(whole) ? entryOutOfScope(scopes, whole, cwd) : typeof item === "string" && lineOutOfScope(scopes, item, cwd) === true;
       if (out) {
         changed = true;
@@ -4043,7 +4072,7 @@ function promptMentions(prompt, cwd) {
   for (const m of prompt.matchAll(/(?:^|[\s(])@("[^"]+"|[^\s,;)'"`]+)/g)) {
     const raw = m[1].replace(/^"|"$/g, "").replace(/[.:]+$/, "");
     const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
-    const abs = resolve4(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
+    const abs = resolve6(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
     if (!explicit && !exists(abs)) continue;
     if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
     out.push({ raw, abs });
@@ -4064,7 +4093,7 @@ function promptScopeViolation(scopes, prompt, cwd) {
 // src/hooks/policy.ts
 function touchesOnly(call2, file, cwd) {
   if (call2.kind !== "read" && call2.kind !== "write" && call2.kind !== "patch") return false;
-  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve5(cwd, expandHome(p))) === canonical(file));
+  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve7(cwd, expandHome(p))) === canonical(file));
 }
 var GUARDED = /* @__PURE__ */ new Set(["disable", "allow", "uninstall", "trust", "vault clear", "verifier on", "verifier off", "verifier fetch"]);
 function tamperReason(call2, cwd, analysis) {
@@ -4083,14 +4112,14 @@ function tamperReason(call2, cwd, analysis) {
   }
   if (call2.kind === "write" || call2.kind === "patch") {
     for (const p of call2.paths)
-      if (isPolicyFile(canonical(resolve5(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
+      if (isPolicyFile(canonical(resolve7(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
   }
   return void 0;
 }
 function patternLooksSensitive(pattern, root, allowlist, cwd) {
-  const name = basename4(pattern);
+  const name = basename6(pattern);
   for (const probe of [name.replace(/[*?]/g, ""), name.replace(/[*?]/g, "x")]) {
-    if (probe && sensitivePathMatch(resolve5(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
+    if (probe && sensitivePathMatch(resolve7(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
   }
   return void 0;
 }
@@ -4121,14 +4150,14 @@ function sensitiveReason(call2, cfg, cwd, analysis) {
       if (hit.tooMany)
         return `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}). Narrow it to a subdirectory, or exclude what it does not need.`;
       if (hit.below)
-        return `secretgate: this command reads everything under '${hit.raw}', including '${relative3(base, hit.below) || hit.below}', which looks sensitive. Its content must not enter the model \u2014 narrow the command, or exclude that file.`;
+        return `secretgate: this command reads everything under '${hit.raw}', including '${relative4(base, hit.below) || hit.below}', which looks sensitive. Its content must not enter the model \u2014 narrow the command, or exclude that file.`;
       return `secretgate: this command reads '${hit.raw}', which looks sensitive. Its content must not enter the model.`;
     }
     default:
       return void 0;
   }
 }
-var shellCwd = (call2, cwd) => call2.workdir ? resolve5(cwd, expandHome(call2.workdir)) : cwd;
+var shellCwd = (call2, cwd) => call2.workdir ? resolve7(cwd, expandHome(call2.workdir)) : cwd;
 function preToolPolicy(call2, cfg, cwd, opts) {
   return withPathCache(() => {
     if (cfg.error && !touchesOnly(call2, cfg.error.file, cwd)) {
@@ -9022,6 +9051,43 @@ var RedactionUnsettledError = class extends Error {
     this.name = "RedactionUnsettledError";
   }
 };
+function expandCopies(text, detected, seeds = detected, budget = () => {
+}) {
+  const unique = /* @__PURE__ */ new Map();
+  for (const f of seeds) {
+    for (const secret of [f.secret, f.secret.replace(/[.,;:!?]+$/, "")]) {
+      if (secret.length >= 6 && !unique.has(secret)) unique.set(secret, { ...f, secret });
+    }
+  }
+  if (!unique.size) return [...detected];
+  const ordered = [...detected].sort((a, b) => a.start - b.start);
+  const excluded = [...ordered, ...Array.from(text.matchAll(PLACEHOLDER_RE), (m) => ({ start: m.index, end: m.index + m[0].length }))].sort(
+    (a, b) => a.start - b.start
+  );
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(
+    "(?<![A-Za-z0-9_+/=-])(?:" + [...unique.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join("|") + ")(?![A-Za-z0-9_+/=-])",
+    "g"
+  );
+  const added = [];
+  let i = 0;
+  let line = 0;
+  let newline = text.indexOf("\n");
+  for (const match of text.matchAll(pattern)) {
+    budget();
+    const start = match.index;
+    const end = start + match[0].length;
+    while (excluded[i] && excluded[i].end <= start) i++;
+    if (excluded[i] && excluded[i].start < end) continue;
+    while (newline >= 0 && newline < start) {
+      line++;
+      newline = text.indexOf("\n", newline + 1);
+    }
+    added.push({ ...unique.get(match[0]), start, end, line, match: match[0] });
+  }
+  budget();
+  return [...ordered, ...added].sort((a, b) => a.start - b.start);
+}
 function redactText(text, vault, source, cfg = {}, extra) {
   let deadline = cfg.deadlineMs !== void 0 ? performance.now() + cfg.deadlineMs : void 0;
   const scanNow = (t) => scan(t, { ...cfg, pragmas: cfg.pragmas ?? false, ...deadline !== void 0 ? { deadlineMs: deadline - performance.now() } : {} });
@@ -9040,41 +9106,9 @@ function redactText(text, vault, source, cfg = {}, extra) {
     for (const x of [...added].sort((a, b) => a.start - b.start)) if (disjoint.every((d) => x.start >= d.end || x.end <= d.start)) disjoint.push(x);
     if (disjoint.length > 0) findings = [...ruleFindings, ...disjoint].sort((a, b) => a.start - b.start);
   }
-  const expand = (t, detected) => {
-    if (!detected.length) return detected;
-    const ordered = [...detected].sort((a, b) => a.start - b.start);
-    const candidates = [];
-    const unique = new Map(detected.map((f) => [f.secret, f]));
-    const budget = () => {
-      if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
-    };
-    for (const f of unique.values()) {
-      if (f.secret.length < 8) continue;
-      let i = 0;
-      for (let at = t.indexOf(f.secret); at >= 0; at = t.indexOf(f.secret, at + 1)) {
-        budget();
-        const end = at + f.secret.length;
-        while (i < ordered.length && ordered[i].end <= at) i++;
-        if (ordered[i] && ordered[i].start < end) continue;
-        candidates.push({ ...f, start: at, end, match: f.secret });
-      }
-      budget();
-    }
-    candidates.sort((a, b) => a.start - b.start || b.end - a.end);
-    const added = [];
-    let line = 0;
-    let newline = t.indexOf("\n");
-    for (const f of candidates) {
-      budget();
-      if (added.length && added[added.length - 1].end > f.start) continue;
-      while (newline >= 0 && newline < f.start) {
-        line++;
-        newline = t.indexOf("\n", newline + 1);
-      }
-      added.push({ ...f, line });
-    }
-    return [...ordered, ...added].sort((a, b) => a.start - b.start);
-  };
+  const expand = (t, detected) => expandCopies(t, detected, detected, () => {
+    if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
+  });
   findings = expand(text, findings);
   if (findings.length === 0) return { text, findings, replaced: [] };
   const replaced = [];
@@ -9096,6 +9130,13 @@ function redactText(text, vault, source, cfg = {}, extra) {
   }
   if (found.length > 0) throw new RedactionUnsettledError();
   return { text: current, findings, replaced };
+}
+function redactReason(prompt, reason, vault, deadlineMs) {
+  const whole = redactText(prompt, vault, "prompt:reason", { deadlineMs });
+  const rendered = redactText(reason, vault, "prompt:reason", { deadlineMs }, (text, found) => expandCopies(text, found, whole.findings)).text;
+  if (whole.findings.some((f) => rendered.includes(f.secret)))
+    return "secretgate: scope or sensitive-path block; prompt blocked or attachment was removed (credential-bearing details withheld)";
+  return rendered;
 }
 var MAX_NESTING = 4;
 function restorePlaceholders(text, vault) {
@@ -9357,7 +9398,7 @@ var RESTORE_TOOLS = /* @__PURE__ */ new Set(["write", "edit", "patch", "apply_pa
 function attachedPath(part) {
   if (typeof part.url !== "string" || !part.url.startsWith("file:")) return void 0;
   try {
-    return fileURLToPath(part.url);
+    return fileURLToPath2(part.url);
   } catch {
     return void 0;
   }
@@ -9492,6 +9533,8 @@ var SecretgatePlugin = {
 [${notice}]`;
       }
       const { off, cfg } = stateFor(sessionID);
+      const promptText = parts.map((part) => typeof part?.text === "string" ? part.text : "").join("\n");
+      const safeReason = (reason) => redactReason(promptText, reason, new Vault(), SCAN_DEADLINE_MS);
       if (cfg.scopes.length > 0) {
         for (const part of parts) {
           if (!part || typeof part !== "object") continue;
@@ -9500,12 +9543,12 @@ var SecretgatePlugin = {
           if (why) {
             for (const key of ["url", "filename", "mime"]) delete part[key];
             part.type = "text";
-            part.text = `[secretgate: an attachment was removed \u2014 ${why}]`;
+            part.text = safeReason(`[secretgate: an attachment was removed \u2014 ${why}]`);
             continue;
           }
           if (typeof part.text === "string") {
             const mention = promptScopeViolation(cfg.scopes, part.text, cwd);
-            if (mention) throw new Error(mention);
+            if (mention) throw new Error(safeReason(mention));
           }
         }
       }
@@ -9515,7 +9558,7 @@ var SecretgatePlugin = {
         if (path && sensitivePathMatch(path, cfg.allowlist, cwd)) {
           for (const key of ["url", "filename", "mime"]) delete part[key];
           part.type = "text";
-          part.text = `[secretgate: an attachment was removed \u2014 '${path}' looks sensitive; reference its values as env vars instead]`;
+          part.text = safeReason(`[secretgate: an attachment was removed \u2014 '${path}' looks sensitive; reference its values as env vars instead]`);
         }
       }
       const bypass = parts.some((p) => typedText(p) && String(p.text).includes(ALLOW_TAG));

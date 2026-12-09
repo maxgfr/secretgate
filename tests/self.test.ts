@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -14,6 +14,7 @@ import {
   selfForm,
   selfInvocation,
   stableRuntime,
+  findBun,
 } from "../src/self.js";
 
 let dir: string;
@@ -84,14 +85,14 @@ describe("pinSelf / selfInvocation — bundle form", () => {
   it("pins the .mjs and runs it through the absolute node that installed it", () => {
     const bundle = join(dir, "secretgate.mjs");
     writeFileSync(bundle, 'const VERSION = "1.0.0";');
-    const ctx: SelfContext = { modulePath: bundle, execPath: "/usr/bin/node", home };
-    expect(selfInvocation(ctx)).toEqual({ file: "/usr/bin/node", args: [bundle] });
+    const ctx: SelfContext = { modulePath: bundle, execPath: process.execPath, home };
+    expect(selfInvocation(ctx)).toEqual({ file: process.execPath, args: [bundle] });
     const pinned = pinSelf(ctx);
     // A GUI-launched agent may not have nvm's node on its PATH: no bare `node`.
-    expect(commandLine(pinned)).toBe(`"/usr/bin/node" "${pinnedBundlePath(home)}"`);
+    expect(commandLine(pinned)).toBe(`"${process.execPath}" "${pinnedBundlePath(home)}"`);
     expect(readFileSync(pinnedBundlePath(home), "utf8")).toBe('const VERSION = "1.0.0";');
     expect(existsSync(pinnedBinaryPath(home))).toBe(false);
-    expect(selfInvocation(ctx)).toEqual({ file: "/usr/bin/node", args: [pinnedBundlePath(home)] });
+    expect(selfInvocation(ctx)).toEqual({ file: process.execPath, args: [pinnedBundlePath(home)] });
   });
 });
 
@@ -139,4 +140,29 @@ describe("stableRuntime", () => {
     // No stable PATH entry leads to it: the binary itself.
     expect(stableRuntime(join(cellar, "node"), `/nowhere:${shell}`, [bin])).toBe(join(cellar, "node"));
   });
+});
+
+it("findBun ignores relative and project runtimes and resolves a trusted symlink", () => {
+  const project = join(dir, "project");
+  const external = join(dir, "external");
+  mkdirSync(join(project, "node_modules", ".bin"), { recursive: true });
+  mkdirSync(external);
+  writeFileSync(join(project, "bun"), "", { mode: 0o755 });
+  writeFileSync(join(project, "node_modules", ".bin", "bun"), "", { mode: 0o755 });
+  const target = join(external, "real-bun");
+  writeFileSync(target, "", { mode: 0o755 });
+  symlinkSync(target, join(external, "bun"));
+  const untrustedLink = join(dir, "link-bin");
+  mkdirSync(untrustedLink);
+  symlinkSync(join(project, "bun"), join(untrustedLink, "bun"));
+  const cwd = process.cwd();
+  const path = process.env.PATH;
+  try {
+    process.chdir(project);
+    process.env.PATH = [".", "", project, join(project, "node_modules", ".bin"), untrustedLink, external].join(":");
+    expect(findBun()).toBe(realpathSync(target));
+  } finally {
+    process.chdir(cwd);
+    process.env.PATH = path;
+  }
 });

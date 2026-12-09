@@ -33,16 +33,19 @@ export function watchPendingPrompt(id: string, send: (data: string) => void, deb
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let submit: ReturnType<typeof setTimeout> | undefined;
   let entered = 0;
-  let bound: string | undefined;
+  let injected = false;
   const cancel = () => {
     clearTimeout(debounce);
     clearTimeout(submit);
     entered = 0;
+    if (injected) {
+      injected = false;
+      send("\x7f\x7f");
+    }
   };
   const check = () => {
     if (stopped) return;
     let identity: string;
-    let hash: string;
     let timestamp: number;
     try {
       // Atomic replacement gives each signal a distinct inode, even if two
@@ -53,7 +56,6 @@ export function watchPendingPrompt(id: string, send: (data: string) => void, deb
         const parts = /^(\d{13}) ([a-f0-9]{64})$/.exec(stamp);
         if (!parts || parts[0] !== stamp) return;
         timestamp = Number(parts[1]);
-        hash = parts[2] ?? "";
         identity = stamp + ":" + fstatSync(fd).ino;
       } finally {
         closeSync(fd);
@@ -63,18 +65,21 @@ export function watchPendingPrompt(id: string, send: (data: string) => void, deb
     }
     if (identity === seen) return;
     seen = identity;
-    if (!entered || Date.now() - entered > 5000 || timestamp < entered || timestamp > Date.now() || (bound && bound !== hash)) return;
+    if (!entered || Date.now() - entered > 5000 || timestamp <= entered || timestamp > Date.now()) return;
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       // Claude restores blocked text into the composer; Ctrl-U clears it.
       // Codex treats a rapid text + Enter burst as pasted text, not a submit.
       // Only the literal "go" is injected; the masked copy stays in the hook.
       if (!entered || Date.now() - entered > 5000) return;
-      bound = hash;
       entered = 0;
+      injected = true;
       send("\x15go");
       clearTimeout(submit);
-      submit = setTimeout(() => send("\r"), submitMs);
+      submit = setTimeout(() => {
+        injected = false;
+        send("\r");
+      }, submitMs);
     }, debounceMs);
   };
   let watcher: ReturnType<typeof watch> | undefined;

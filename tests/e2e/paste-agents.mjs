@@ -58,7 +58,7 @@ async function transport() {
     writeFileSync(join(bin, "secretgate"), "#!/bin/sh\necho old version\n", { mode: 0o755 });
     const rc = join(scratch, ".zshrc");
     cli("install", "--shell", "--rc", rc);
-    assert(readFileSync(rc, "utf8").includes("'" + Bun.which("bun") + "'"));
+    assert(readFileSync(rc, "utf8").includes("'" + realpathSync(Bun.which("bun")) + "'"));
     assert.deepEqual(readFileSync(join(bin, "secretgate.mjs")), readFileSync(bundle));
     console.log("PASS shell install pins current bundle and absolute Bun");
 
@@ -92,12 +92,17 @@ async function transport() {
     const command = join(scratch, "plain-child");
     writeFileSync(command, "#!/bin/sh\nprintf 'plain child ready\\n'\n", { mode: 0o755 });
     child = Bun.spawn([node, bundle, "run", "--", command], { cwd: scratch, env: { ...env, PATH: scratch }, terminal });
+    assert.equal(await child.exited, 1);
+    child.terminal.close();
+    assert(!screen.includes("plain child ready"));
+    assert(screen.includes("paste masking needs"));
+    assert(!screen.includes(command), "fallback warning echoed command name");
+    console.log("PASS wrapper fails closed without Bun");
+    screen = "";
+    child = Bun.spawn([node, bundle, "run", "--", command], { cwd: scratch, env: { ...env, PATH: scratch, SECRETGATE_RUN_UNPROTECTED: "1" }, terminal });
     assert.equal(await child.exited, 0);
     child.terminal.close();
     assert(screen.includes("plain child ready"));
-    assert(screen.includes("paste masking needs"));
-    assert(!screen.includes(command), "fallback warning echoed command name");
-    console.log("PASS wrapper warning without Bun");
 
     // Start paused, then re-enable without restarting. Node must transparently
     // select Bun so the bracketed paste still gets intercepted.
@@ -121,12 +126,41 @@ async function transport() {
     writeFileSync(raw, "");
     child.terminal.write("\x1b[200~" + fake);
     await waitFor(() => recorded().includes("\x07"), "paste timeout", 5000);
-    child.terminal.write("\x03");
-    await waitFor(() => recorded().includes("\x03"), "interrupt after timeout");
-    child.terminal.write(fake + "\x1b[201~done");
+    child.terminal.write(fake);
+    await pause(2200);
+    child.terminal.write("done");
     await waitFor(() => recorded().includes("done"), "discarded paste tail and resumed keyboard");
     assert(!recorded().includes(fake));
     console.log("PASS wrapper Node fallback, live pause, split marker, timeout and discard");
+    child.kill("SIGTERM");
+    await child.exited;
+    child.terminal.close();
+    screen = "";
+    child = Bun.spawn(["bun", bundle, "run", "--", "node", "-e", script, raw], { cwd: scratch, env, terminal });
+    await waitFor(() => screen.includes("ready 1"), "PTY ready before hangup");
+    child.kill("SIGHUP");
+    await Promise.race([child.exited, pause(3000)]);
+    assert.notEqual(child.exitCode, null, "wrapper did not exit on hangup");
+    child.terminal.close();
+    console.log("PASS wrapper hangup");
+    screen = "";
+    child = Bun.spawn(["bun", bundle, "run", "--", "node", "-e", script, raw], { cwd: scratch, env, terminal });
+    await waitFor(() => screen.includes("ready 1"), "PTY ready before terminal close");
+    child.terminal.close();
+    await Promise.race([child.exited, pause(3000)]);
+    assert.notEqual(child.exitCode, null, "wrapper did not exit when the terminal closed");
+    console.log("PASS wrapper terminal close");
+
+    // Literal alias assignments must not replace the Codex executable with
+    // env: the private-server flag must still be applied by the PTY wrapper.
+    screen = "";
+    const codex = join(scratch, "codex");
+    writeFileSync(codex, '#!/bin/sh\nif [ "$1" = --help ]; then echo --no-daemon; exit; fi\nprintf "%s %s\\n" "$MODE" "$1"\n', { mode: 0o755 });
+    child = Bun.spawn(["bun", bundle, "run", "--env", "MODE={dev}", "--", codex], { cwd: scratch, env, terminal });
+    assert.equal(await child.exited, 0);
+    child.terminal.close();
+    assert(screen.includes("{dev} --no-daemon"));
+    console.log("PASS wrapper alias assignments preserve private Codex mode");
   } finally {
     if (child && child.exitCode === null) {
       child.kill("SIGTERM");
@@ -282,7 +316,7 @@ async function fixture(agent) {
       );
       interactive = ["--standalone", "--auto", cwd];
       noninteractive = ["run", "--standalone", "--auto", "--format", "json"];
-      ready = /Ask anything|ctrl\+p|ctrl\+x|tab.*agent/i;
+      ready = /Ask anything/i;
     }
     const version = execFileSync(command, ["--version"], { cwd, env, encoding: "utf8" }).trim();
     console.log(agent + " " + version);
@@ -290,27 +324,48 @@ async function fixture(agent) {
     // A direct prompt is a user text block. For a blocked prompt, the
     // user's "go" is the turn and the hook supplies the actual request as
     // additional context (the host may encode it as a system message).
-    const submissions = () =>
-      Math.max(
-        0,
-        ...requests.map(({ body }) => {
-          const turns = body.messages ?? body.input ?? [];
-          if (!Array.isArray(turns)) return 0;
-          const direct = turns.filter((turn) => {
-            if (turn.role !== "user") return false;
-            const blocks = Array.isArray(turn.content) ? turn.content.map((b) => b.text) : [turn.content];
-            return blocks.some((value) => typeof value === "string" && expected.test(value) && value.match(expected)?.[0] === value);
-          }).length;
-          const replay = [...turns, { content: body.system }].some((turn) => {
-            const content = JSON.stringify(turn.content ?? "");
-            return content.includes("the user's previous message") && expected.test(content);
-          });
-          const go = turns.filter(
-            (turn) => turn.role === "user" && (turn.content === "go" || (Array.isArray(turn.content) && turn.content.some((block) => block.text === "go"))),
-          ).length;
-          return Math.max(direct, replay ? go : 0);
-        }),
-      );
+    const counts = () => {
+      let direct = 0;
+      let replay = 0;
+      let distinct = 0;
+      for (const { body } of requests) {
+        const turns = body.messages ?? body.input ?? [];
+        if (!Array.isArray(turns)) continue;
+        const user = turns.filter((turn) => turn.role === "user");
+        const masked = user.filter((turn) => {
+          const blocks = Array.isArray(turn.content) ? turn.content.map((b) => b.text) : [turn.content];
+          return blocks.some((value) => typeof value === "string" && expected.test(value) && value.match(expected)?.[0] === value);
+        });
+        const hasReplay = [...turns, { content: body.system }].some((turn) => {
+          const content = JSON.stringify(turn.content ?? "");
+          return content.includes("the user's previous message") && expected.test(content);
+        });
+        const go = user.filter((turn) => turn.content === "go" || (Array.isArray(turn.content) && turn.content.some((block) => block.text === "go")));
+        direct = Math.max(direct, masked.length);
+        replay = Math.max(replay, hasReplay ? go.length : 0);
+        // A repeated conversation history can contain the same user turn in
+        // several model calls. Count new submissions only when there is no
+        // later assistant/tool continuation in this request.
+        const submitted = [...masked, ...(hasReplay ? go : [])];
+        const last = Math.max(-1, ...submitted.map((turn) => turns.indexOf(turn)));
+        if (
+          last >= 0 &&
+          !turns
+            .slice(last + 1)
+            .some(
+              (turn) =>
+                turn.role === "assistant" ||
+                turn.role === "tool" ||
+                /(?:function_call|tool_use|tool_result|tool_call)/.test(turn.type ?? "") ||
+                (Array.isArray(turn.content) && turn.content.some((block) => /(?:tool_use|tool_result|tool_call)/.test(block.type ?? ""))),
+            )
+        )
+          distinct++;
+      }
+      return { direct, replay, distinct };
+    };
+    const submissions = () => counts().direct + counts().replay;
+    const exact = (direct, replay) => assert.deepEqual(counts(), { direct, replay, distinct: direct + replay });
     const goCount = () =>
       Math.max(
         0,
@@ -362,7 +417,7 @@ async function fixture(agent) {
           assert(child.exitCode === null, "Agent exited before ready");
           return ready.test(text());
         }, agent + " prompt readiness");
-        await pause(500);
+        await pause(agent === "opencode" ? 2000 : 500);
         await run(send, text);
         await pause(300);
         check();
@@ -388,13 +443,14 @@ async function fixture(agent) {
       await waitFor(check, "masked paste request");
       assert(!screen().includes(fake), "raw paste reached the agent input");
       assert(!/nothing\s*was\s*sent/i.test(screen()), "paste fell through to the prompt hook");
-      assert.equal(submissions(), 1, "unexpected first submission count");
+      exact(1, 0);
       pass("paste firewall");
       const path = join(cwd, "token.txt");
       await waitFor(() => {
         check();
         return existsSync(path) && readFileSync(path, "utf8") === fake + "\n";
       }, "restore token.txt");
+      exact(1, 0);
       pass("restore");
     });
 
@@ -426,7 +482,7 @@ async function fixture(agent) {
         send("\r");
       }
       await waitFor(check, "masked prompt request");
-      assert.equal(submissions(), 1, "unexpected manual submission count");
+      exact(agent === "opencode" ? 1 : 0, agent === "opencode" ? 0 : 1);
       pass(agent === "opencode" ? "in-place prompt redaction" : "two-step");
     });
 
@@ -445,8 +501,11 @@ async function fixture(agent) {
     );
     assert.equal(code, 0, (out + err).replaceAll(fake, "[FAKE]").slice(-2000));
     assert(check(), "argv did not reach the model masked");
+    exact(1, 0);
     pass("argv");
 
+    // Isolate the typed-history check from the earlier unwrapped paste.
+    if (agent !== "claude-code") rmSync(history, { force: true });
     reset();
     expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please/;
     await tui(true, async (send, screen) => {
@@ -457,7 +516,7 @@ async function fixture(agent) {
       assert.equal(requests.length, 0);
       send("\r");
       if (agent !== "opencode") {
-        await waitFor(() => /Sending\s*this\s*masked\s*version\s*automatically/i.test(screen()), "automatic resend notice");
+        await waitFor(() => /Resending\s*this\s*masked\s*version\s*automatically/i.test(screen()), "automatic resend notice");
         assert.equal(requests.length, 0, "original typed prompt sent a model request");
         const signals = readdirSync(join(state, "run"));
         assert.equal(signals.length, 1, "hook did not signal this wrapper");
@@ -469,11 +528,42 @@ async function fixture(agent) {
       const count = requests.length;
       await pause(5000);
       assert.equal(requests.length, count, "automatic resend loop");
-      assert.equal(submissions(), 1, "unexpected typed submission count");
+      exact(agent === "opencode" ? 1 : 0, agent === "opencode" ? 0 : 1);
       assert.equal(goCount(), agent === "opencode" ? 0 : 1, "unexpected go count");
       pass(agent === "opencode" ? "typed in-place redaction" : "auto-go");
     });
+    if (agent !== "claude-code") {
+      assert(readFileSync(history, "utf8").includes(fake), "known limitation: typed secret remains in local prompt history");
+      pass("known limitation: typed local history");
+    }
     if (agent === "claude-code") {
+      reset();
+      await tui(true, async (send, screen) => {
+        const submit = async () => {
+          for (const char of "deploy with " + fake + " please") {
+            send(char);
+            await pause(20);
+          }
+          send("\r");
+          await waitFor(check, "auto-go");
+          await pause(1000);
+          exact(0, 1);
+        };
+        await submit();
+        const signalFile = join(state, "run", readdirSync(join(state, "run"))[0]);
+        const firstSession = readFileSync(signalFile, "utf8").split(" ")[1];
+        await waitFor(() => /Audit\s*complete/i.test(screen()), "Claude response completed");
+        send("/clear");
+        await pause(200);
+        const prior = screen().length;
+        send("\r");
+        await waitFor(() => /for agents/i.test(screen().slice(prior)) && /effor/i.test(screen().slice(prior)), "Claude clear readiness");
+        await pause(1000);
+        reset();
+        await submit();
+        assert.notEqual(readFileSync(signalFile, "utf8").split(" ")[1], firstSession, "/clear did not change the session");
+        pass("auto-go after /clear");
+      });
       reset();
       await tui(true, async (send, screen) => {
         for (const char of "deploy with " + fake + " please") {
@@ -507,6 +597,7 @@ async function fixture(agent) {
         expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please\\nsecond line/;
         await waitFor(check, "complete multiline replay");
         assert.equal(goCount(), 1);
+        exact(0, 1);
         await pause(1000);
         const count = requests.length;
         await pause(5000);

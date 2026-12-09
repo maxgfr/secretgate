@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { signalPendingPrompt, watchPendingPrompt } from "../../src/run/signal.js";
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-it("requires a fresh user submission, binds the session, and cancels on intervening input", async () => {
+it("requires a fresh user submission, accepts a changed session, and cancels on intervening input", async () => {
   const home = mkdtempSync(join(tmpdir(), "secretgate-signal-"));
   vi.stubEnv("SECRETGATE_HOME", home);
   const id = "a".repeat(32);
@@ -20,6 +20,12 @@ it("requires a fresh user submission, binds the session, and cancels on interven
     signal();
     await pause(180);
     expect(inject).not.toHaveBeenCalled();
+    const sameTick = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    watcher.userInput(true);
+    signal();
+    await pause(180);
+    expect(inject).not.toHaveBeenCalled();
+    sameTick.mockRestore();
     watcher.userInput(true);
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now + 6000);
@@ -41,23 +47,23 @@ it("requires a fresh user submission, binds the session, and cancels on interven
     await pause(180);
     expect(inject).not.toHaveBeenCalled();
     watcher.userInput(true);
+    await pause(2);
     signal();
     await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"]]), { interval: 5 });
     watcher.userInput(false);
+    inject("typed"); // wrapper forwards the user bytes only after userInput
     await pause(180);
-    expect(inject.mock.calls).toEqual([["\x15go"]]);
-    signal();
-    await pause(180);
-    expect(inject).toHaveBeenCalledTimes(1);
-    watcher.userInput(true);
-    signal("other");
-    await pause(180);
-    expect(inject).toHaveBeenCalledTimes(1);
-    signal();
-    await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"], ["\x15go"], ["\r"]]));
+    expect(inject.mock.calls.flat().join("")).toBe("\x15go\x7f\x7ftyped");
     signal();
     await pause(180);
     expect(inject).toHaveBeenCalledTimes(3);
+    watcher.userInput(true);
+    await pause(2);
+    signal("other");
+    await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"], ["\x7f\x7f"], ["typed"], ["\x15go"], ["\r"]]));
+    signal();
+    await pause(180);
+    expect(inject).toHaveBeenCalledTimes(5);
   } finally {
     watcher.stop();
     expect(existsSync(path)).toBe(false);

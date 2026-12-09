@@ -252,6 +252,14 @@ describe("scope + conversational off switch (OpenCode)", () => {
     await expect(runBefore("read", { path: join(proj, "src/a.ts") })).resolves.toBeUndefined();
   });
 
+  it("does not include a contextual credential in the out-of-scope attachment note", async () => {
+    const prompt = await ocPrompt("o1", "api_key=" + FAKE.genericSecret, [
+      { uri: `file://${join(proj, "docs", FAKE.genericSecret)}`, mime: "text/plain", filename: FAKE.genericSecret },
+    ]);
+    expect(prompt.text).toContain("attachment was removed");
+    expect(prompt.text).not.toContain(FAKE.genericSecret);
+  });
+
   it("replaces out-of-scope attachments with a note", async () => {
     const prompt = await ocPrompt("o1", "look", [{ uri: `file://${join(proj, "docs/b.md")}`, mime: "text/plain", filename: "b.md" }]);
     expect(prompt.files).toHaveLength(0);
@@ -575,4 +583,10 @@ describe("scope filtering of search results", () => {
     expect(result.content[0].text).toBe(join(proj, "src/a.ts"));
     expect(result.metadata).toEqual({ count: 1, truncated: false });
   });
+});
+
+it("denies writes to the recorded custom shell rc", async () => {
+  const rc = join(home, "custom rc");
+  writeFileSync(join(home, "shell-rc.json"), JSON.stringify([rc]));
+  await expect(hooks["execute.before"]!({ tool: "write", sessionID: "oc1", input: { path: rc, content: "test" } })).rejects.toThrow(/configures secretgate/);
 });

@@ -1,3 +1,4 @@
+import { installedRcPaths } from "./install/shell.js";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ScopeConfig } from "./config.js";
@@ -218,6 +219,7 @@ const STATE_ENTRIES = [
   "salt",
   "bin",
   "stopped-sessions",
+  "shell-rc.json",
   "pending",
   "run",
 ];
@@ -251,6 +253,7 @@ function agentConfigRoots(): string[] {
  * active scope makes them read-only.
  */
 export function isPolicyFile(abs: string, projectRoot?: string): boolean {
+  if (installedRcPaths().some((path) => canonical(path) === canonical(abs))) return true;
   const name = fold(basename(abs));
   if (name === ".secretgate.json" || name === "opencode.json" || name === "opencode.jsonc") return true;
   if (fold(basename(dirname(abs))) === ".claude" && /^settings(?:\.[\w-]+)?\.json$/.test(name)) return true;

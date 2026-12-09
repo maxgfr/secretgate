@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addPause } from "../../src/disable.js";
 import { privateCodexArgv } from "../../src/run/codex.js";
-import { runWrapped } from "../../src/run/run.js";
+import { machineProtocol, runWrapped } from "../../src/run/run.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 
@@ -70,7 +70,7 @@ describe("run", () => {
     expect(JSON.parse(readFileSync(output, "utf8")).args[0]).toMatch(/^SECRETGATE_/);
   });
 
-  it("drops oversized stdin records", async () => {
+  it("drops oversized stdin", async () => {
     const io = capture("x".repeat(4 * 1024 * 1024 + 1));
     expect(await runWrapped(echo(output, true), io)).toBe(0);
     expect(JSON.parse(readFileSync(output, "utf8")).input).toBe("");
@@ -96,13 +96,13 @@ function realChild(script: string) {
   return { child, exited, stdout: () => stdout };
 }
 
-it("streams a complete line to a child that exits with the caller pipe still open", async () => {
+it("buffers stdin until EOF", async () => {
   const { child, exited, stdout } = realChild('process.stdin.once("data", chunk => { console.log(chunk.toString()); process.exit(0); });');
   try {
-    child.stdin.write("token=" + FAKE.githubPat);
+    child.stdin.write("token=" + FAKE.githubPat + "\n");
     await new Promise((r) => setTimeout(r, 100));
     expect(stdout()).toBe("");
-    child.stdin.write("\n");
+    child.stdin.end();
     await vi.waitFor(() => expect(stdout()).toMatch(/token=SECRETGATE_[a-f0-9]+/), { timeout: 3000 });
     expect(stdout()).not.toContain(FAKE.githubPat);
     expect(await exited).toBe(0);
@@ -112,11 +112,58 @@ it("streams a complete line to a child that exits with the caller pipe still ope
   }
 });
 
+it.each([
+  ["claude", ["--input-format", "stream-json"]],
+  ["claude", ["--input-format=stream-json"]],
+  ["codex", ["--config", "test=true", "app-server"]],
+  ["opencode", ["--log-level", "DEBUG", "acp"]],
+  ...["codex", "opencode"].flatMap((agent) => ["app-server", "mcp", "mcp-server", "acp"].map((mode) => [agent, [mode]] as const)),
+] as const)("passes protocol stdin unchanged for %s %j", (agent, args) => {
+  expect(machineProtocol(agent, [...args])).toBe(true);
+});
+
+it.each([
+  ["PGP", FAKE.privateKey.replaceAll("RSA PRIVATE KEY", "PGP PRIVATE KEY BLOCK")],
+  ["Kubernetes", "apiVersion: v1\nkind: Secret\nmetadata:\n  name: demo\ndata:\n  secret: " + Buffer.from(FAKE.genericSecret).toString("base64")],
+])("masks a whole %s document", async (_, input) => {
+  expect(await runWrapped(echo(output, true), capture(input))).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8")).input).toContain("SECRETGATE_");
+  expect(JSON.parse(readFileSync(output, "utf8")).input).not.toContain(
+    input.includes("kind: Secret") ? Buffer.from(FAKE.genericSecret).toString("base64") : input.split("\n")[1],
+  );
+});
+
+it("masks contextual copies across argument boundaries", async () => {
+  expect(await runWrapped([...echo(output, false), "api_key=" + FAKE.genericSecret, "deploy with " + FAKE.genericSecret], capture())).toBe(0);
+  const { args } = JSON.parse(readFileSync(output, "utf8"));
+  expect(args[0]).toMatch(/^api_key=SECRETGATE_/);
+  expect(args[1]).toBe("deploy with " + args[0].split("=")[1]);
+});
+
+it("passes literal alias environment assignments to the child", async () => {
+  expect(
+    await runWrapped(
+      [
+        "--env",
+        "MODE={dev}",
+        "--env",
+        "OTHER=" + FAKE.githubPat,
+        "--",
+        process.execPath,
+        "-e",
+        `require("fs").writeFileSync(${JSON.stringify(output)}, JSON.stringify([process.env.MODE, process.env.OTHER]))`,
+      ],
+      capture(),
+    ),
+  ).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8"))).toEqual(["{dev}", FAKE.githubPat]);
+});
 it.each(["SIGTERM", "SIGHUP", "SIGINT"] as const)("forwards %s and waits for the plain child", async (signal) => {
   const { child, exited, stdout } = realChild(
     `process.on("${signal}", () => setTimeout(() => { console.log("child stopped"); process.exit(42); }, 100)); console.log("ready"); setInterval(() => {}, 1000);`,
   );
   try {
+    child.stdin.end();
     await vi.waitFor(() => expect(stdout()).toContain("ready"), { timeout: 3000 });
     child.kill(signal);
     expect(await exited).toBe(42);
@@ -125,4 +172,31 @@ it.each(["SIGTERM", "SIGHUP", "SIGINT"] as const)("forwards %s and waits for the
     child.stdin.destroy();
     child.kill("SIGKILL");
   }
+});
+
+it("does not wait for EOF or mask machine-protocol stdin", async () => {
+  const command = join(home, "claude");
+  writeFileSync(command, `#!/bin/sh\nexec "${process.execPath}" -e 'process.stdin.once("data", b => { process.stdout.write(b); process.exit(0); })'\n`, {
+    mode: 0o755,
+  });
+  const child = spawn(process.execPath, [bundle, "run", "--", command, "--input-format=stream-json"], { stdio: "pipe", env: process.env });
+  let output = "";
+  child.stdout.on("data", (b) => {
+    output += b.toString();
+  });
+  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+  try {
+    const raw = JSON.stringify({ token: FAKE.githubPat }) + "\n";
+    child.stdin.write(raw);
+    await vi.waitFor(() => expect(output).toBe(raw), { timeout: 3000 });
+    expect(await exited).toBe(0);
+  } finally {
+    child.stdin.destroy();
+    child.kill("SIGKILL");
+  }
+});
+
+it("does not mistake an ordinary CLI prompt for a protocol subcommand", () => {
+  expect(machineProtocol("codex", ["exec", "mcp"])).toBe(false);
+  expect(machineProtocol("codex", ["--", "mcp"])).toBe(false);
 });

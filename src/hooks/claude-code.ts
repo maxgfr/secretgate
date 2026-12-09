@@ -2,7 +2,7 @@ import { loadConfig, type SecretgateConfig } from "../config.js";
 import { type DisableState, describeDisable, disableState, recordSession } from "../disable.js";
 import { clearPendingPrompt, savePendingPrompt, takePendingPrompt } from "../pending-prompt.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
-import { type RedactResult, redactText } from "../redact.js";
+import { type RedactResult, redactReason, redactText } from "../redact.js";
 import { restorePlaceholders } from "../redact.js";
 import { sensitivePathMatch } from "../paths.js";
 import { filterSearchOutput, promptMentions, promptScopeViolation } from "../scope.js";
@@ -118,7 +118,7 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
     const outOfScope = cfg && input ? promptScopeViolation(cfg.scopes, String(input.prompt ?? ""), str(input.cwd) ?? process.cwd()) : undefined;
     if (outOfScope)
       return {
-        stdout: JSON.stringify({ decision: "block", reason: redactText(outOfScope, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+        stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(String(input?.prompt ?? ""), outOfScope) }),
         exit: 0,
       };
     if (!notices) return PASS;
@@ -231,6 +231,10 @@ async function handleEnabled(event: string, rawStdin: string, parsed: Record<str
   }
 }
 
+function redactPromptReason(prompt: string, reason: string): string {
+  return redactReason(prompt, reason, new Vault(), SCAN_DEADLINE_MS);
+}
+
 function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, suppressOriginalPrompt: boolean, autoResendMultiline: boolean): HookResult {
   const original = String(input.prompt ?? "");
   const session = str(input.session_id);
@@ -241,7 +245,7 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   const outOfScope = promptScopeViolation(cfg.scopes, prompt, cwd);
   if (outOfScope)
     return {
-      stdout: JSON.stringify({ decision: "block", reason: redactText(outOfScope, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+      stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(prompt, outOfScope) }),
       exit: 0,
     };
   if (masked === undefined && prompt.includes(ALLOW_TAG)) return PASS;
@@ -251,7 +255,7 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   if (sensitive) {
     const reason = `secretgate blocked this prompt: @${sensitive.raw} looks sensitive, and mentioning it would send its content to the model. Reference the values as env vars instead, allow the file with \`secretgate allow --path '${sensitive.raw}'\`, or add ${ALLOW_TAG} to send it anyway.`;
     return {
-      stdout: JSON.stringify({ decision: "block", reason: redactText(reason, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+      stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(prompt, reason) }),
       exit: 0,
     };
   }
@@ -276,19 +280,19 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
     try {
       // Claude restores the original multiline composer. Ctrl-U cannot
       // reliably clear all its lines; in that case offer manual resend.
-      automatic = savePendingPrompt(session, r.text, autoResendMultiline || !/[\r\n]/.test(original));
+      automatic = savePendingPrompt(session, original, autoResendMultiline || !/[\r\n]/.test(original));
       saved = true;
     } catch {
       // The copy is still safe to offer manually; never pass the original.
     }
   }
   const heading = saved
-    ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) — nothing was sent.\n${automatic ? "Sending this masked version automatically" : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):`
+    ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) — nothing was sent.\n${automatic ? "Resending this masked version automatically — if nothing happens, type `go`." : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):`
     : `secretgate blocked this prompt: detected ${rules}.\n\nA redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):`;
   const reason = [
     heading,
     "",
-    r.text,
+    redactText(prompt, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
     "",
     `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`,
   ].join("\n");

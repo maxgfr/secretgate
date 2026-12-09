@@ -39,6 +39,49 @@ export class RedactionUnsettledError extends Error {
  */
 export type ExtraFindings = (text: string, findings: readonly Finding[]) => Finding[];
 
+/** Extend authoritative findings to token-delimited copies, excluding existing placeholders. */
+export function expandCopies(text: string, detected: readonly Finding[], seeds = detected, budget = () => {}): Finding[] {
+  const unique = new Map<string, Finding>();
+  for (const f of seeds) {
+    for (const secret of [f.secret, f.secret.replace(/[.,;:!?]+$/, "")]) {
+      if (secret.length >= 6 && !unique.has(secret)) unique.set(secret, { ...f, secret });
+    }
+  }
+  if (!unique.size) return [...detected];
+  const ordered = [...detected].sort((a, b) => a.start - b.start);
+  const excluded = [...ordered, ...Array.from(text.matchAll(PLACEHOLDER_RE), (m) => ({ start: m.index, end: m.index + m[0].length }))].sort(
+    (a, b) => a.start - b.start,
+  );
+  const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(
+    "(?<![A-Za-z0-9_+/=-])(?:" +
+      [...unique.keys()]
+        .sort((a, b) => b.length - a.length)
+        .map(escapeRegex)
+        .join("|") +
+      ")(?![A-Za-z0-9_+/=-])",
+    "g",
+  );
+  const added: Finding[] = [];
+  let i = 0;
+  let line = 0;
+  let newline = text.indexOf("\n");
+  for (const match of text.matchAll(pattern)) {
+    budget();
+    const start = match.index;
+    const end = start + match[0].length;
+    while (excluded[i] && excluded[i]!.end <= start) i++;
+    if (excluded[i] && excluded[i]!.start < end) continue;
+    while (newline >= 0 && newline < start) {
+      line++;
+      newline = text.indexOf("\n", newline + 1);
+    }
+    added.push({ ...unique.get(match[0])!, start, end, line, match: match[0] });
+  }
+  budget();
+  return [...ordered, ...added].sort((a, b) => a.start - b.start);
+}
+
 export function redactText(text: string, vault: Vault, source: string, cfg: ScanConfig = {}, extra?: ExtraFindings): RedactResult {
   let deadline = cfg.deadlineMs !== undefined ? performance.now() + cfg.deadlineMs : undefined;
   const scanNow = (t: string): Finding[] =>
@@ -61,45 +104,10 @@ export function redactText(text: string, vault: Vault, source: string, cfg: Scan
     for (const x of [...added].sort((a, b) => a.start - b.start)) if (disjoint.every((d) => x.start >= d.end || x.end <= d.start)) disjoint.push(x);
     if (disjoint.length > 0) findings = [...ruleFindings, ...disjoint].sort((a, b) => a.start - b.start);
   }
-  // Contextual rules recognize an assignment, but the same value can occur
-  // again in prose. Keep rule spans authoritative and extend to exact copies.
-  const expand = (t: string, detected: Finding[]): Finding[] => {
-    if (!detected.length) return detected;
-    const ordered = [...detected].sort((a, b) => a.start - b.start);
-    const candidates: Finding[] = [];
-    const unique = new Map(detected.map((f) => [f.secret, f]));
-    const budget = () => {
+  const expand = (t: string, detected: Finding[]) =>
+    expandCopies(t, detected, detected, () => {
       if (deadline !== undefined && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
-    };
-    for (const f of unique.values()) {
-      if (f.secret.length < 8) continue;
-      let i = 0;
-      for (let at = t.indexOf(f.secret); at >= 0; at = t.indexOf(f.secret, at + 1)) {
-        budget();
-        const end = at + f.secret.length;
-        while (i < ordered.length && ordered[i]!.end <= at) i++;
-        if (ordered[i] && ordered[i]!.start < end) continue;
-        candidates.push({ ...f, start: at, end, match: f.secret });
-      }
-      budget();
-    }
-    // Copies of different values can overlap each other. Prefer the longer
-    // copy at the same offset and otherwise keep the first disjoint span.
-    candidates.sort((a, b) => a.start - b.start || b.end - a.end);
-    const added: Finding[] = [];
-    let line = 0;
-    let newline = t.indexOf("\n");
-    for (const f of candidates) {
-      budget();
-      if (added.length && added[added.length - 1]!.end > f.start) continue;
-      while (newline >= 0 && newline < f.start) {
-        line++;
-        newline = t.indexOf("\n", newline + 1);
-      }
-      added.push({ ...f, line });
-    }
-    return [...ordered, ...added].sort((a, b) => a.start - b.start);
-  };
+    });
   findings = expand(text, findings);
   if (findings.length === 0) return { text, findings, replaced: [] };
   const replaced: RedactResult["replaced"] = [];
@@ -123,6 +131,17 @@ export function redactText(text: string, vault: Vault, source: string, cfg: Scan
   }
   if (found.length > 0) throw new RedactionUnsettledError();
   return { text: current, findings, replaced };
+}
+
+/** Render a block reason using secrets learned from the complete prompt, not just its path fragment. */
+export function redactReason(prompt: string, reason: string, vault: Vault, deadlineMs: number): string {
+  const whole = redactText(prompt, vault, "prompt:reason", { deadlineMs });
+  const rendered = redactText(reason, vault, "prompt:reason", { deadlineMs }, (text, found) => expandCopies(text, found, whole.findings)).text;
+  // A pathname may join a known secret to a token character (such as "/").
+  // Do not replace a substring of another token; withhold the details instead.
+  if (whole.findings.some((f) => rendered.includes(f.secret)))
+    return "secretgate: scope or sensitive-path block; prompt blocked or attachment was removed (credential-bearing details withheld)";
+  return rendered;
 }
 
 export interface RestoreResult {

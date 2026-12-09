@@ -3,6 +3,7 @@ const END = "\x1b[201~";
 
 export const MAX_PASTE = 4 * 1024 * 1024;
 export const PASTE_IDLE_MS = 3000;
+export const DISCARD_IDLE_MS = 2000;
 
 // Keep only the longest suffix that could become a marker on the next push.
 function partialMarker(text: string, marker: string): number {
@@ -19,6 +20,8 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
   let pieces: string[] = [];
   let userEnter = false;
   let depth = 0;
+  let released = "";
+  let releasedAt = 0;
 
   function drop(): string {
     mode = "discard";
@@ -28,11 +31,7 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
   }
 
   function append(text: string): string {
-    if (mode === "discard") {
-      // A stream without an END cannot be distinguished from more keyboard
-      // input. Permit interrupt, but never forward the discarded payload.
-      return text.includes("\x03") ? "\x03" : "";
-    }
+    if (mode === "discard") return "";
     size += Buffer.byteLength(text, "utf8");
     if (size > maxPaste) return drop();
     if (text) pieces.push(text);
@@ -48,7 +47,8 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
 
   function finish(): string {
     try {
-      return mode === "discard" ? "" : START + redact(pieces.join("")) + END;
+      const text = pieces.join("");
+      return mode === "discard" ? "" : START + (text.includes("[allow-secret]") ? text : redact(text)) + END;
     } catch {
       return "\x07";
     } finally {
@@ -60,9 +60,28 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
     push(chunk: string): string {
       userEnter = false;
       let data = pending + chunk;
+      if (released && Date.now() - releasedAt <= 1000) {
+        const combined = released + data;
+        if (combined.startsWith(START)) data = combined;
+        else if (START.startsWith(combined)) {
+          pending = data;
+          return "";
+        }
+      }
+      released = "";
       pending = "";
       let out = "";
       while (data.length) {
+        if (mode === "discard" && data.includes("\x03")) {
+          const interrupt = data.indexOf("\x03");
+          const end = data.indexOf(END);
+          if (end < 0 || interrupt < end) {
+            reset();
+            out += "\x03";
+            data = data.slice(interrupt + 1);
+            continue;
+          }
+        }
         const markers = mode === "normal" ? [START] : [START, END];
         const hits = markers
           .map((marker) => ({ marker, at: data.indexOf(marker) }))
@@ -96,29 +115,48 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
     get userEnter(): boolean {
       return userEnter && mode === "normal" && !pending;
     },
+    get discarding(): boolean {
+      return mode === "discard";
+    },
     get inPaste(): boolean {
       return mode === "paste";
     },
     get releaseDelay(): number | undefined {
       if (mode !== "normal") return undefined;
+      if (released && pending && START.startsWith(released + pending)) return Math.max(0, 1000 - (Date.now() - releasedAt));
       return pending === "\x1b" ? 15 : pending === "\x1b[" ? 100 : undefined;
     },
     get hasHeldBytes(): boolean {
       return mode === "normal" && pending.length > 0;
     },
     release(): string {
-      if (mode !== "normal" || (pending !== "\x1b" && pending !== "\x1b[")) return "";
+      if (mode !== "normal") return "";
+      if (released && pending && START.startsWith(released + pending)) {
+        const tail = pending;
+        pending = "";
+        released = "";
+        return tail;
+      }
+      if (pending !== "\x1b" && pending !== "\x1b[") return "";
       const out = pending;
       pending = "";
+      released = out;
+      releasedAt = Date.now();
       return out;
     },
     expire(): string {
+      if (mode === "discard") {
+        pending = "";
+        reset();
+        return "";
+      }
       return mode === "paste" ? drop() : "";
     },
     flush(): string {
       const out = mode === "paste" ? "\x07" : mode === "normal" ? pending : "";
       pending = "";
       reset();
+      released = "";
       return out;
     },
   };

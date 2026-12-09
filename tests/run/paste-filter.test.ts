@@ -117,5 +117,29 @@ it("drops malformed and expired pastes and discards their remaining bytes", () =
   expect(filter.expire()).toBe("\x07");
   expect(filter.push("more" + FAKE.githubPat)).toBe("");
   expect(filter.push("\x03")).toBe("\x03");
-  expect(filter.push(END + "next")).toBe("next");
+  expect(filter.push("next")).toBe("next");
+});
+
+it.each([
+  ["\x1b", 30],
+  ["\x1b[", 150],
+])("recognizes a delayed opening marker after releasing %j", async (prefix, ms) => {
+  const filter = createPasteFilter({ redact: () => "masked" });
+  expect(filter.push(prefix)).toBe("");
+  await new Promise((r) => setTimeout(r, ms));
+  expect(filter.release()).toBe(prefix);
+  expect(filter.push(START.slice(prefix.length) + FAKE.githubPat + END)).toBe(paste("masked"));
+});
+it("recovers after discard silence without a closing marker", () => {
+  const filter = createPasteFilter({ redact: (s) => s });
+  expect(filter.push(START + FAKE.githubPat)).toBe("");
+  expect(filter.expire()).toBe("\x07");
+  expect(filter.push("tail")).toBe("");
+  expect(filter.expire()).toBe("");
+  expect(filter.push("next")).toBe("next");
+});
+it("allows an explicit one-off paste bypass", () => {
+  const filter = createPasteFilter({ redact: () => "masked" });
+  const text = paste("[allow-secret] " + FAKE.githubPat);
+  expect(filter.push(text)).toBe(text);
 });

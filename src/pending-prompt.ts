@@ -3,17 +3,25 @@ import { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from "node:fs
 import { join } from "node:path";
 import { writeFileAtomic } from "./fs-atomic.js";
 import { signalPendingPrompt } from "./run/signal.js";
-import { defaultVaultHome } from "./vault/vault.js";
+import { redactText } from "./redact.js";
+import { SCAN_DEADLINE_MS } from "./hooks/scan-budget.js";
+import { Vault, defaultVaultHome } from "./vault/vault.js";
 
 const TTL_MS = 30 * 60_000;
 
 function pendingPath(session: string): string {
-  return join(defaultVaultHome(), "pending", createHash("sha256").update(session).digest("hex") + ".json");
+  const id = process.env.SECRETGATE_RUN_ID;
+  const key = id && /^[a-f0-9]{32}$/.test(id) ? id + "\0" + session : session;
+  return join(defaultVaultHome(), "pending", createHash("sha256").update(key).digest("hex") + ".json");
 }
 
-export function savePendingPrompt(session: string, masked: string, automatic = true): boolean {
+export function savePendingPrompt(session: string, prompt: string, automatic = true): boolean {
   mkdirSync(join(defaultVaultHome(), "pending"), { recursive: true, mode: 0o700 });
-  writeFileAtomic(pendingPath(session), JSON.stringify({ masked, createdAt: Date.now() }), 0o600);
+  writeFileAtomic(
+    pendingPath(session),
+    JSON.stringify({ masked: redactText(prompt, new Vault(), "prompt:pending", { deadlineMs: SCAN_DEADLINE_MS }).text, createdAt: Date.now() }),
+    0o600,
+  );
   return automatic && signalPendingPrompt(session);
 }
 

@@ -33,3 +33,22 @@ it("claims the pending file before reading so a concurrent save survives", async
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+it("isolates two wrapper runs using the same session", () => {
+  const home = fs.mkdtempSync(join(tmpdir(), "secretgate-pending-"));
+  vi.stubEnv("SECRETGATE_HOME", home);
+  try {
+    vi.stubEnv("SECRETGATE_RUN_ID", "a".repeat(32));
+    savePendingPrompt("same", "first", false);
+    vi.stubEnv("SECRETGATE_RUN_ID", "b".repeat(32));
+    expect(takePendingPrompt("same")).toBeUndefined();
+    savePendingPrompt("same", "second", false);
+    vi.stubEnv("SECRETGATE_RUN_ID", "a".repeat(32));
+    expect(takePendingPrompt("same")).toBe("first");
+    vi.stubEnv("SECRETGATE_RUN_ID", "b".repeat(32));
+    expect(takePendingPrompt("same")).toBe("second");
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

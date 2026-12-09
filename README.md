@@ -157,7 +157,7 @@ past the agent's timeout (which would otherwise fail open).
 | An agent running as you | it can reach anything your user can, given enough indirection | switching secretgate off from the agent needs your approval (Claude Code) or is refused (Codex, OpenCode); the OS sandbox is the hard boundary |
 | Claude Code failed tool calls | the output of a failed call cannot be redacted, only withheld by stopping (seen on Claude Code 2.1.263 and 2.1.323) | the turn stops before the request and the session is closed, because its transcript holds the raw output: start a fresh one. A false positive stops the turn too — `secretgate allow` the value, or pause with `/secretgate off` before running such a command. The hook behind it (`PostToolBatch`) is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
 | Codex failed/unsupported tool output | `PostToolUse` only fires for successful supported tools; native output rewrite remains unsupported | Bash/apply_patch and successful MCP/local-function results are block-and-replace protected; an MCP result marked as an error can still bypass the post hook |
-| Host local prompt history | typed and unwrapped prompts can be saved in the agent’s local history before the prompt hook runs | use the paste firewall, which masks text before the agent ever sees it |
+| Host local prompt history | typed (not pasted) and unwrapped prompts can be saved before hooks in Codex `history.jsonl` and OpenCode `prompt-history.jsonl` (and Claude Code `history.jsonl`) | paste instead of typing secrets under the wrapper; Codex users can also set `history.persistence = "none"` |
 | Codex local telemetry/logs | block-and-replace changes the model-visible result, not Codex's local logging copy | the raw result stays local; protect access to Codex logs and telemetry configuration |
 | Low-entropy secrets (`password: hunter2`) | indistinguishable from prose without huge false positives | catches strong/quoted passwords; use a real password manager |
 | Values the text itself declares public | a value whose own name says "public key" and names no credential (`public_key_pwd` is still flagged); a "value" that is its own variable name; a whole Stripe `pk_live_`/`pk_test_` key under a name that says public or publishable; a GitHub token with one character eight times in a row | dropped only where the text makes it certain. What a value merely looks like (dictionary words, a masked middle, an `EXAMPLE` suffix) or is used for (a cache key, a fingerprint) never exempts it: a false redaction is restored locally, a miss is a leak ([measurement](https://github.com/maxgfr/skycmd/blob/main/docs/secretgate-model-comparison.md)) |
@@ -191,6 +191,19 @@ vault's `SECRETGATE_…` placeholders before the agent receives the paste. Clean
 pastes are unchanged; an oversized (over 4 MiB), incomplete or unscannable
 paste is dropped with a bell. Arguments and piped stdin are masked too, so
 headless commands such as `claude -p` and `codex exec` get the masked text.
+An unterminated paste is discarded; the wrapper recovers at the closing
+marker, after two seconds of input silence, or when you press Ctrl-C.
+A paste containing `[allow-secret]` is forwarded unmasked, just like the
+typed one-off bypass.
+
+Non-TTY stdin is buffered to EOF (up to 4 MiB) and scanned as a whole.
+Machine protocol modes pass stdin through untouched: Claude
+`--input-format stream-json` (or `--input-format=stream-json`), and
+Codex/OpenCode `app-server`, `mcp`, `mcp-server`, and `acp` subcommands.
+A TTY stdin with redirected stdout uses plain execution (headless prompts via
+argv are still masked); redirecting only stderr retains the PTY, whose child
+stdout and stderr share the terminal output.
+
 Keep the hooks installed: they restore placeholders when the agent writes files.
 
 To install hooks for detected agents and wire their commands automatically:
@@ -206,14 +219,16 @@ This appends an idempotent block to your `~/.zshrc` or `~/.bashrc` (based on
 They compose with existing executable aliases: for example, if you have
 `alias claude=claudfeine`, the wrapper runs `claudfeine` with the paste firewall
 rather than replacing it with the unaliased command. Existing command aliases
-with arguments are supported; compound shell expressions and custom functions
+with arguments and literal environment assignments are supported (equivalent to
+`secretgate run --env NAME=value -- command args`); compound shell expressions and custom functions
 are not wrapped. `secretgate status` reports the wiring and whether the current
-session is running under it. `secretgate uninstall --shell` (or `uninstall --all`)
+session is running under it. Bash login shells must source `~/.bashrc` from the effective
+login startup file; the installer warns if they do not. `secretgate uninstall --shell` (or `uninstall --all`)
 removes the block; restart your shell afterwards.
 
 Under `secretgate run`, nothing to do: pasted keys are masked before the agent
 sees them; a typed key is blocked and its masked copy is resent automatically
-(Claude Code and Codex). OpenCode redacts typed keys in place. Without the
+(Claude Code and Codex); if nothing happens, type `go`. OpenCode redacts typed keys in place. Without the
 wrapper, clear any restored prompt input before typing `go` or `.`.
 For multi-line typed Claude Code prompts the hook offers manual resend instead: the host
 may restore multiple composer lines and clearing only one is not safe.
@@ -221,7 +236,11 @@ may restore multiple composer lines and clearing only one is not safe.
 Limits: images and clipboard contents read directly by the agent are not seen.
 Interactive paste masking needs the standalone Bun-compiled binary or the
 bundle run with Bun. The Node bundle automatically uses Bun when available on
-PATH; otherwise it masks arguments and piped stdin and warns in interactive mode. Codex versions with `--no-daemon` use a private
+a trusted PATH; otherwise interactive execution fails closed. Install Bun or
+the standalone binary, or run the agent directly. To explicitly opt out of
+interactive paste protection, set `SECRETGATE_RUN_UNPROTECTED=1`. The shell
+installer refuses to wire wrappers without a Bun-capable runtime.
+Codex versions with `--no-daemon` use a private
 app server under the wrapper so prompt hooks inherit the current run ID, not
 a background server's older environment. Remote agent servers are outside
 this local auto-resend mechanism.

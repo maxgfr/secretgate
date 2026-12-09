@@ -953,6 +953,7 @@ interface Unwrapped {
   cwdWord?: ShellWord;
   /** `env -S '…'`, `watch '…'`, `flock f -c '…'`: a script to analyse instead. */
   script?: string;
+  child?: boolean;
 }
 
 // The real command behind leading assignments (`FOO=bar`), shell keywords
@@ -964,16 +965,15 @@ function unwrap(words: ShellWord[]): Unwrapped {
     while (k < words.length && (ASSIGNMENT.test(words[k]!.text) || KEYWORDS.has(words[k]!.text))) k++;
     if (k >= words.length) return { index: k, cwdWord };
     const name = basename(words[k]!.text);
-    const verb =
-      name === "secretgate" || name === "secretgate.mjs"
-        ? k + 1
-        : /^(?:node|nodejs|bun)$/.test(name) && basename(words[k + 1]?.text ?? "") === "secretgate.mjs"
-          ? k + 2
-          : -1;
-    if (verb >= 0 && words[verb]?.text === "run") {
-      k = verb + 1;
+    const self = secretgateArgs(
+      words.map((w) => w.text),
+      k,
+    );
+    if (!self.dynamic && self.index !== undefined && words[self.index]?.text === "run") {
+      k = self.index + 1;
+      while (words[k]?.text === "--env") k += 2;
       if (words[k]?.text === "--") k++;
-      continue;
+      return { index: k, cwdWord, child: true };
     }
     const spec = WRAPPERS[name];
     if (!spec) return { index: k, cwdWord };
@@ -1260,7 +1260,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     return undefined;
   }
   if (k >= sc.words.length) return undefined;
-  if (here !== cwds) {
+  if (here !== cwds || unwrapped.child) {
     // `env -C dir cmd`: the command runs elsewhere; nothing after it moves.
     analyzeCommand({ ...sc, words: sc.words.slice(k), redirects: [] }, here, ctx, depth);
     return undefined;
@@ -1800,31 +1800,32 @@ export function secretgateInvocation(argv: string[]): string | undefined {
   const words = argv.map((text) => ({ text, glob: false, brace: false }));
   const { index, script } = unwrap(words);
   if (script !== undefined) return analyzeShell(script, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
+  const self = secretgateArgs(argv, index);
+  if (self.call !== undefined) return analyzeShell(self.call, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
+  if (self.index === undefined) return undefined;
+  const verb = argv[self.index];
+  const next = argv.slice(self.index + 1).find((arg) => !arg.startsWith("-"));
+  return (verb === "vault" || verb === "verifier") && next ? `${verb} ${next}` : self.dynamic ? `?${verb}` : verb;
+}
+
+function secretgateArgs(argv: string[], index: number): { index?: number; call?: string; dynamic?: boolean } {
   const skipFlags = (j: number): number => {
     while (j < argv.length && argv[j]!.startsWith("-")) j++;
     return j;
   };
-  const sub = (j: number): string | undefined => {
-    const k = skipFlags(j);
-    const verb = argv[k];
-    if (verb === undefined) return undefined;
-    const next = argv[skipFlags(k + 1)];
-    return (verb === "vault" || verb === "verifier") && next ? `${verb} ${next}` : verb;
-  };
   const first = argv[index];
-  if (first === undefined) return undefined;
+  if (first === undefined) return {};
   const name = basename(first);
   if (first.includes(DYN)) {
-    const verb = sub(index + 1);
-    return verb ? `?${verb}` : undefined;
+    return argv[skipFlags(index + 1)] ? { index: skipFlags(index + 1), dynamic: true } : {};
   }
   const isSelf = (w: string | undefined): boolean => w !== undefined && (/^secretgate(?:@.*)?$/.test(w) || basename(w) === "secretgate.mjs");
-  if (name === "secretgate" || name === "secretgate.mjs") return sub(index + 1);
+  if (name === "secretgate" || name === "secretgate.mjs") return { index: skipFlags(index + 1) };
   if (JS_RUNTIMES.test(name)) {
     const j = skipFlags(index + 1);
-    if (argv[j] !== undefined && basename(argv[j]!) === "secretgate.mjs") return sub(j + 1);
+    if (argv[j] !== undefined && basename(argv[j]!) === "secretgate.mjs") return { index: skipFlags(j + 1) };
   }
-  if (!PACKAGE_MANAGERS.test(name)) return undefined;
+  if (!PACKAGE_MANAGERS.test(name)) return {};
   let j = index + 1;
   let call: string | undefined;
   const skipOptions = (): void => {
@@ -1843,6 +1844,6 @@ export function secretgateInvocation(argv: string[]): string | undefined {
     skipOptions();
   }
   if (argv[j] === "--") j++;
-  if (call !== undefined) return analyzeShell(call, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
-  return isSelf(argv[j]) ? sub(j + 1) : undefined;
+  if (call !== undefined) return { call };
+  return isSelf(argv[j]) ? { index: skipFlags(j + 1) } : {};
 }

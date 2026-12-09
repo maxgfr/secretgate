@@ -301,3 +301,15 @@ describe("audit · globs", () => {
     expect(refs("ls [z-a]")).toEqual([]);
   });
 });
+
+it.each([
+  "secretgate",
+  "node --no-warnings /tmp/secretgate.mjs",
+  "pnpm exec secretgate",
+  "npx secretgate",
+  "bunx secretgate",
+])("analyzes %s run as a child, without changing parent cwd", (inv) => {
+  expect(refs(`${inv} run --env MODE=dev -- cat .env`)).toContain("read:.env");
+  expect(refs(`${inv} run -- cd private; cat README`)).toContain("read:README");
+  expect(refs(`${inv} run -- cd private; cat README`)).not.toContain("read:private/README");
+});

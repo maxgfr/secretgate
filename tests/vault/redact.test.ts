@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { scan } from "../../src/engine/scanner.js";
-import { RedactionUnsettledError, redactText, restorePlaceholders } from "../../src/redact.js";
+import { expandCopies, RedactionUnsettledError, redactText, restorePlaceholders } from "../../src/redact.js";
 import { placeholderFor } from "../../src/vault/placeholder.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -277,4 +277,32 @@ describe("restorePlaceholders next to hex characters", () => {
   it("leaves unknown placeholders untouched", () => {
     expect(restorePlaceholders("SECRETGATE_0123456789abcdef00", vault).text).toBe("SECRETGATE_0123456789abcdef00");
   });
+});
+
+it("expands short punctuation-trimmed copies only at token boundaries", () => {
+  const secret = "abc123!";
+  const seed = { secret, start: 0, end: secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
+  const text = "abc123! (abc123) Xabc123 abc123X abc123_ SECRETGATE_abc123def456";
+  const found = expandCopies(text, [seed]);
+  expect(found.map((f) => text.slice(f.start, f.end))).toEqual([secret, "abc123"]);
+});
+
+it("expands 10k distinct findings in about 1 MB within a generous time bound", () => {
+  const values = Array.from({ length: 10000 }, (_, i) => "value" + i.toString(36).padStart(6, "0"));
+  const text = values.map((value) => value + " " + "padding ".repeat(10)).join("\n");
+  let start = 0;
+  const seeds = values.map((secret) => {
+    const f = { secret, start, end: start + secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
+    start += secret.length + 82;
+    return f;
+  });
+  const begin = performance.now();
+  expect(expandCopies(text, seeds)).toHaveLength(10000);
+  expect(performance.now() - begin).toBeLessThan(1500);
+});
+
+it("does not expand a detected value over an existing placeholder span", () => {
+  const secret = "SECRETGATE_" + "abcdef123456";
+  const seed = { secret, start: 0, end: secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
+  expect(expandCopies(secret + " " + secret, [seed])).toEqual([seed]);
 });

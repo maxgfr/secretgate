@@ -1,5 +1,7 @@
 import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { covers, repositoryRoot } from "./paths.js";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultVaultHome } from "./vault/vault.js";
 
@@ -65,17 +67,36 @@ export function stableRuntime(execPath: string, pathEnv = process.env.PATH ?? ""
   return execPath;
 }
 
-export function findBun(): string | undefined {
+export function trustedExecutable(file: string): string | undefined {
+  const project = repositoryRoot(process.cwd()) ?? process.cwd();
+  const lexicalProject = (p: string) => {
+    const rel = relative(resolve(project), resolve(p));
+    return rel === "" || (!rel.startsWith(".." + sep) && rel !== ".." && !isAbsolute(rel));
+  };
+  const trusted = (p: string) =>
+    isAbsolute(p) && !/[\\/]node_modules[\\/]\.bin(?:[\\/]|$)/.test(p) && (covers(project, homedir()) || (!lexicalProject(p) && !covers(project, p)));
+  if (!trusted(file)) return undefined;
+  try {
+    const real = realpathSync(file);
+    if (!trusted(realpathSync(dirname(file))) || !trusted(real)) return undefined;
+    accessSync(real, constants.X_OK);
+    return statSync(real).isFile() ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function findTrustedExecutable(name: string): string | undefined {
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    try {
-      const candidate = resolve(dir, "bun");
-      accessSync(candidate, constants.X_OK);
-      if (statSync(candidate).isFile()) return candidate;
-    } catch {
-      // Not an executable on PATH.
-    }
+    if (!isAbsolute(dir)) continue;
+    const found = trustedExecutable(join(dir, name));
+    if (found) return found;
   }
   return undefined;
+}
+
+export function findBun(): string | undefined {
+  return findTrustedExecutable(process.platform === "win32" ? "bun.exe" : "bun");
 }
 
 export function selfForm(modulePath: string): SelfForm {
@@ -116,7 +137,9 @@ export function runningInvocation(ctx: SelfContext = currentContext()): Invocati
   const form = selfForm(ctx.modulePath);
   if (form === "binary") return { file: ctx.execPath, args: [] };
   if (form === "bundle") return { file: ctx.execPath, args: [ctx.modulePath] };
-  return { file: "node", args: [join(dirname(ctx.modulePath), "main.ts")] };
+  const runtime = trustedExecutable(ctx.execPath);
+  if (!runtime) throw new Error("untrusted runtime; run secretgate with a trusted runtime outside the project");
+  return { file: runtime, args: [join(dirname(ctx.modulePath), "main.ts")] };
 }
 
 function samePath(a: string, b: string): boolean {
@@ -149,10 +172,12 @@ function atomicCopy(source: string, target: string): void {
 export function pinSelf(ctx: SelfContext = currentContext()): Invocation {
   const form = selfForm(ctx.modulePath);
   if (form === "dev") return selfInvocation(ctx);
+  const runtime = form === "bundle" ? trustedExecutable(ctx.execPath) : ctx.execPath;
+  if (!runtime) throw new Error("untrusted runtime; install secretgate with a trusted runtime outside the project");
   const [source, target] = form === "binary" ? [ctx.execPath, pinnedBinaryPath(ctx.home)] : [ctx.modulePath, pinnedBundlePath(ctx.home)];
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   if (!samePath(source, target)) atomicCopy(source, target);
-  return form === "binary" ? { file: target, args: [] } : { file: ctx.execPath, args: [target] };
+  return form === "binary" ? { file: target, args: [] } : { file: runtime, args: [target] };
 }
 
 const JS_RUNTIME = /^(?:node|nodejs|bun)(?:\.exe)?$/;

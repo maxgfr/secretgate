@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
-import { shellInvocation } from "../src/install/shell.js";
+import { aliasWords, shellInvocation } from "../src/install/shell.js";
 
 let home: string;
 let pinned: string;
@@ -47,7 +47,7 @@ describe("shell wrappers", () => {
     vi.stubEnv("PATH", join(home, "bin"));
     expect(shellInvocation(fallback)).toEqual({ file: pinned, args: [] });
     rmSync(pinned);
-    expect(shellInvocation(fallback)).toEqual({ file: bun, args: [bundle] });
+    expect(shellInvocation(fallback)).toEqual({ file: realpathSync(bun), args: [bundle] });
     chmodSync(bun, 0o644);
     expect(shellInvocation(fallback)).toEqual(fallback);
     chmodSync(bun, 0o755);
@@ -60,7 +60,7 @@ describe("shell wrappers", () => {
       const { io, text } = capture();
       expect(await run(["shell-init", shell], io)).toBe(0);
       expect(text()).toContain(pinned);
-      expect(text()).toContain("run --");
+      expect(text()).toContain("run");
       expect(text()).toContain("command -v");
       for (const name of ["claude", "codex", "opencode"]) expect(text()).toContain(name);
       // Isolate PATH from agents installed on the developer's machine.
@@ -90,7 +90,7 @@ describe("shell wrappers", () => {
         ],
         { env: { ...process.env, PATH: join(home, "bin") }, encoding: "utf8" },
       );
-      expect(actual).toBe("<run>\n<-->\n<env>\n<MODE=dev>\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
+      expect(actual).toBe("<run>\n<--env>\n<MODE=dev>\n<-->\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
     });
 
   it.each(["alias claude=claudfeine\n", "alias claude=claudfeine", ""])("installs idempotently and removes only the block (%j)", async (original) => {
@@ -102,6 +102,7 @@ describe("shell wrappers", () => {
     const installed = readFileSync(rc, "utf8");
     expect(installed.startsWith(original)).toBe(true);
     expect(installed).toContain("# >>> secretgate shell >>>");
+    expect(JSON.parse(readFileSync(join(home, "shell-rc.json"), "utf8"))).toContain(rc);
     expect(installed).toContain(`eval "$('${pinned}' shell-init zsh)"`);
     expect(await run(["install", "--shell", "--rc", rc], io)).toBe(0);
     expect(readFileSync(rc, "utf8")).toBe(installed);
@@ -179,4 +180,31 @@ it("respects ZDOTDIR, warns for an unsourced bashrc, and refuses unsupported pro
   const rc = join(home, "unsupported");
   expect(await run(["install", "--shell", "--rc", rc], io)).not.toBe(0);
   expect(existsSync(rc)).toBe(false);
+});
+
+it("refuses a dangling rc symlink and a Node-only installer", async () => {
+  const rc = join(home, "dangling");
+  symlinkSync(join(home, "missing"), rc);
+  const { io } = capture();
+  expect(await run(["install", "--shell", "--rc", rc], io)).toBe(1);
+  expect(lstatSync(rc).isSymbolicLink()).toBe(true);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("dangling rc symlink"));
+  rmSync(pinned);
+  vi.stubEnv("PATH", home);
+  expect(await run(["install", "--shell", "--rc", join(home, "newrc")], io)).toBe(1);
+  expect(existsSync(join(home, "newrc"))).toBe(false);
+});
+
+it("handles quoted and escaped literal alias syntax", () => {
+  expect(aliasWords("zsh", 'MODE="{x; y}" codex --config \\{literal\\}')).toBe("'--env' 'MODE={x; y}' '--' 'codex' '--config' '{literal}'");
+  expect(aliasWords("zsh", "codex; echo bad")).toBeUndefined();
+  expect(aliasWords("zsh", 'codex "$(echo bad)"')).toBeUndefined();
+});
+
+it.each([".bash_login", ".profile", "none"])("warns when %s does not source bashrc", async (name) => {
+  vi.stubEnv("SHELL", "/bin/bash");
+  if (name !== "none") writeFileSync(join(home, name), "# no source");
+  const { io } = capture();
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("[ -f ~/.bashrc ] && . ~/.bashrc"));
 });

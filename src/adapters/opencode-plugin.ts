@@ -3,11 +3,11 @@ import { loadConfig, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
 import { preToolPolicy } from "../hooks/policy.js";
-import { eventRedactor, isBinaryField } from "../hooks/scan-budget.js";
+import { eventRedactor, isBinaryField, SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
 import { sensitivePathMatch } from "../paths.js";
-import { restorePlaceholders } from "../redact.js";
+import { redactReason, restorePlaceholders } from "../redact.js";
 import { accessViolation, filterSearchOutput, promptScopeViolation } from "../scope.js";
 import { Vault } from "../vault/vault.js";
 
@@ -263,6 +263,8 @@ const SecretgatePlugin = {
         said.text = `${said.text}\n\n[${notice}]`;
       }
       const { off, cfg } = stateFor(sessionID);
+      const promptText = parts.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n");
+      const safeReason = (reason: string) => redactReason(promptText, reason, new Vault(), SCAN_DEADLINE_MS);
       // Scope first — it holds while secretgate is disabled. Out-of-scope
       // attachments are replaced by a note (OpenCode can rewrite the prompt).
       if (cfg.scopes.length > 0) {
@@ -273,12 +275,12 @@ const SecretgatePlugin = {
           if (why) {
             for (const key of ["url", "filename", "mime"] as const) delete part[key];
             part.type = "text";
-            part.text = `[secretgate: an attachment was removed — ${why}]`;
+            part.text = safeReason(`[secretgate: an attachment was removed — ${why}]`);
             continue;
           }
           if (typeof part.text === "string") {
             const mention = promptScopeViolation(cfg.scopes, part.text, cwd);
-            if (mention) throw new Error(mention);
+            if (mention) throw new Error(safeReason(mention));
           }
         }
       }
@@ -290,7 +292,7 @@ const SecretgatePlugin = {
         if (path && sensitivePathMatch(path, cfg.allowlist, cwd)) {
           for (const key of ["url", "filename", "mime"] as const) delete part[key];
           part.type = "text";
-          part.text = `[secretgate: an attachment was removed — '${path}' looks sensitive; reference its values as env vars instead]`;
+          part.text = safeReason(`[secretgate: an attachment was removed — '${path}' looks sensitive; reference its values as env vars instead]`);
         }
       }
       // [allow-secret] exempts only what the user typed — never attached file
