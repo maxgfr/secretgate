@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addPause } from "../../src/disable.js";
+import { privateCodexArgv } from "../../src/run/codex.js";
 import { runWrapped } from "../../src/run/run.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -29,6 +30,16 @@ afterEach(() => {
 });
 
 describe("run", () => {
+  it("uses a private Codex app server when the installed CLI supports it", () => {
+    const supported = vi.fn(() => true);
+    expect(privateCodexArgv(["/opt/bin/codex", "--model", "test"], supported)).toEqual(["/opt/bin/codex", "--no-daemon", "--model", "test"]);
+    expect(privateCodexArgv(["codex", "--no-daemon"], supported)).toEqual(["codex", "--no-daemon"]);
+    expect(privateCodexArgv(["codex", "--remote", "unix://socket"], supported)).toEqual(["codex", "--remote", "unix://socket"]);
+    expect(privateCodexArgv(["claude"], supported)).toEqual(["claude"]);
+    expect(supported).toHaveBeenCalledOnce();
+    expect(privateCodexArgv(["codex"], () => false)).toEqual(["codex"]);
+  });
+
   it("masks arguments and stdin before spawning a real child", async () => {
     const io = capture(`token=${FAKE.githubPat}\n`);
     expect(await runWrapped(["--", ...echo(output, true), FAKE.githubPat, "plain"], io)).toBe(0);

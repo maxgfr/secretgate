@@ -129,8 +129,8 @@ anything per-use.
 | Agent tries to switch secretgate off | ✅ **asks you** first | ✅ refused — you run it | ✅ refused — you run it |
 
 On Claude Code and Codex, a secret-bearing prompt is blocked before it reaches
-the model. Review the masked copy and type `go` (or `.`) in the same session
-to send it. Pending copies are valid for 30 minutes and stored locally in
+the model. Without the wrapper, review the masked copy, clear any restored
+input and type `go` (or `.`) in the same session to send it. Pending copies are valid for 30 minutes and stored locally in
 `~/.secretgate/pending` (or under `SECRETGATE_HOME`), with detected secrets
 replaced by placeholders. They are removed on resend, on a different prompt,
 or when their expiry is checked. Without a session ID, copy and resend the
@@ -192,10 +192,10 @@ paste is dropped with a bell. Arguments and piped stdin are masked too, so
 headless commands such as `claude -p` and `codex exec` get the masked text.
 Keep the hooks installed: they restore placeholders when the agent writes files.
 
-To wire all installed agent commands automatically, after installing the hooks:
+To install hooks for detected agents and wire their commands automatically:
 
 ```bash
-secretgate init --shell    # or install --shell
+secretgate init --shell    # install --shell wires only the wrappers
 # or install all three agents and shell wrappers together:
 secretgate init --all --shell
 ```
@@ -210,11 +210,18 @@ are not wrapped. `secretgate status` reports the wiring and whether the current
 session is running under it. `secretgate uninstall --shell` (or `uninstall --all`)
 removes the block; restart your shell afterwards.
 
-Limits: typed (rather than pasted) secrets still fall back to the prompt hook's
-two-step `go` flow in Claude Code and Codex, or OpenCode's in-place redaction.
-Images and clipboard contents read directly by the agent are not seen. Interactive
-paste masking needs the standalone Bun-compiled binary, not the Node bundle
-(which still masks arguments and piped stdin and warns in interactive mode).
+Under `secretgate run`, nothing to do: pasted keys are masked before the agent
+sees them; a typed key is blocked and its masked copy is resent automatically
+(Claude Code and Codex). OpenCode redacts typed keys in place. Without the
+wrapper, clear any restored prompt input before typing `go` or `.`.
+
+Limits: images and clipboard contents read directly by the agent are not seen.
+Interactive paste masking needs the standalone Bun-compiled binary or the
+bundle run with Bun (the Node bundle still masks arguments and piped stdin and
+warns in interactive mode). Codex versions with `--no-daemon` use a private
+app server under the wrapper so prompt hooks inherit the current run ID, not
+a background server's older environment. Remote agent servers are outside
+this local auto-resend mechanism.
 Session-specific pauses do not apply to the wrapper: launch with
 `SECRETGATE_DISABLE=1` or run `secretgate disable --project` before launching
 to bypass it.
@@ -449,6 +456,13 @@ should assume when `claude --version` cannot be run from their shell).
 against a loopback model endpoint. It inspects outgoing requests for synthetic
 secrets and confirms restore-on-write on disk, including MCP results. No model
 account is needed. `node tests/e2e/live-agents.mjs codex` selects one agent.
+
+`pnpm run test:paste` builds the bundle and launches the three real interactive
+TUIs in isolated PTYs against loopback models. It verifies paste masking,
+restore-on-write, manual prompt resend (or OpenCode's in-place redaction),
+argument masking, and automatic typed-secret resend. No account is needed;
+Bun and the agent CLIs must be installed. To select a single agent after
+building, use `bun tests/e2e/paste-agents.mjs codex`.
 
 `bash tests/e2e/claude-code.sh` additionally uses an authenticated Claude account
 and defaults to `claude-fable-5-1` (`SECRETGATE_TEST_MODEL` overrides it). This

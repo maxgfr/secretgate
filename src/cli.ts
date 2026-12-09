@@ -737,7 +737,7 @@ interface AgentFlags {
   rc?: string;
 }
 
-function parseAgentFlags(args: string[], io: Io, uninstall = false): AgentFlags | undefined {
+function parseAgentFlags(args: string[], io: Io, uninstall = false, requireTarget = true): AgentFlags | undefined {
   const flags: AgentFlags = { claudeCode: false, codex: false, opencode: false, project: false };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -755,7 +755,7 @@ function parseAgentFlags(args: string[], io: Io, uninstall = false): AgentFlags 
       return undefined;
     }
   }
-  if (!flags.claudeCode && !flags.codex && !flags.opencode && !flags.shell) {
+  if (requireTarget && !flags.claudeCode && !flags.codex && !flags.opencode && !flags.shell) {
     io.stderr("expected at least one agent or --shell: --claude-code | --codex | --opencode | --all\n");
     return undefined;
   }
@@ -1179,15 +1179,11 @@ function verifyOpencodeBundle(io: Io): boolean {
 // `init` — the one-shot: install for the agents on this machine (or the ones
 // named), then PROVE the protection actually fires end-to-end.
 async function cmdInit(args: string[], io: Io): Promise<number> {
-  let flags: AgentFlags;
-  const explicit = args.some((a) => a.startsWith("--") && a !== "--project");
-  if (explicit) {
-    const parsed = parseAgentFlags(args, io);
-    if (!parsed) return 2;
-    flags = parsed;
-  } else {
-    flags = detectAgents();
-    flags.project = args.includes("--project");
+  const parsed = parseAgentFlags(args, io, false, false);
+  if (!parsed) return 2;
+  let flags = parsed;
+  if (!flags.claudeCode && !flags.codex && !flags.opencode) {
+    flags = { ...parsed, ...detectAgents(), project: parsed.project };
     if (!flags.claudeCode && !flags.codex && !flags.opencode) {
       io.stdout("secretgate: no agent config found — defaulting to Claude Code.\n");
       flags.claudeCode = true;
@@ -1201,7 +1197,6 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
   const outcome = installForAgents(flags, io);
 
   const shellOk = wireShell(flags, io);
-  if (flags.shell && !flags.claudeCode && !flags.codex && !flags.opencode) return shellOk ? 0 : 1;
 
   io.stdout("\n== verify installed adapters (local checks, no model request) ==\n");
   let ok = true;

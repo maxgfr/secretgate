@@ -26,7 +26,8 @@
     "demo": "sh -c 'printf \"aws key AKIA%s ok\" Q7R2M3XBL4WPZ6TK | node scripts/secretgate.mjs scan - --json; [ $? -eq 1 ]'",
     "release": "semantic-release",
     "test:live": "node tests/e2e/live-agents.mjs",
-    "test:real": "pnpm run build && node tests/e2e/real-scenarios.mjs"
+    "test:real": "pnpm run build && node tests/e2e/real-scenarios.mjs",
+    "test:paste": "pnpm run build && bun tests/e2e/paste-agents.mjs"
   },
   "license": "MIT",
   "author": "maxgfr",

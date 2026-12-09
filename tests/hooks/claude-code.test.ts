@@ -56,6 +56,36 @@ describe("UserPromptSubmit", () => {
     expect(new Vault().secretFor(placeholder)).toBe(FAKE.githubPat);
   });
 
+  it.each(["claude-code", "codex"])("signals automatic resend for %s only after saving a pending copy", async (agent) => {
+    const handle = agent === "codex" ? handleCodex : handleClaudeCode;
+    const id = "a".repeat(32);
+    const path = join(home, "run", id);
+    try {
+      for (const invalid of ["../bad", "a".repeat(31), "z".repeat(32), ""]) {
+        vi.stubEnv("SECRETGATE_RUN_ID", invalid);
+        const result = await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
+        expect(result.stdout).toContain("Type `go`");
+        expect(existsSync(join(home, "run"))).toBe(false);
+      }
+      vi.stubEnv("SECRETGATE_RUN_ID", id);
+      await handle("user-prompt-submit", JSON.stringify({ prompt: FAKE.githubPat }));
+      expect(existsSync(path)).toBe(false);
+      rmSync(pendingPath());
+      mkdirSync(pendingPath());
+      await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
+      expect(existsSync(path)).toBe(false);
+      rmSync(pendingPath(), { recursive: true });
+      const result = await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
+      expect(result.stdout).toContain("Sending this masked version automatically");
+      expect(readFileSync(path, "utf8")).toMatch(/^\d+$/);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(join(home, "run")).mode & 0o777).toBe(0o700);
+      expect(existsSync(pendingPath())).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("lets the redacted copy of a blocked prompt through when it is sent again", async () => {
     // The dot ends the sentence; the generic rule captures it with the token.
     const blocked = JSON.parse((await handleClaudeCode("user-prompt-submit", promptEvent(`deploy with token: ${FAKE.githubPat}.`))).stdout);

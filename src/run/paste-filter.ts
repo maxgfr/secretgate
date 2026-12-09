@@ -67,6 +67,15 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
       }
       return out;
     },
+    get hasHeldBytes(): boolean {
+      return !inside && pending.length > 0;
+    },
+    release(): string {
+      if (inside) return "";
+      const out = pending;
+      pending = "";
+      return out;
+    },
     flush(): string {
       const out = inside ? "\x07" : pending;
       pending = "";

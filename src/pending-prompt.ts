@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./fs-atomic.js";
+import { signalPendingPrompt } from "./run/signal.js";
 import { defaultVaultHome } from "./vault/vault.js";
 
 const TTL_MS = 30 * 60_000;
@@ -10,9 +11,10 @@ function pendingPath(session: string): string {
   return join(defaultVaultHome(), "pending", createHash("sha256").update(session).digest("hex") + ".json");
 }
 
-export function savePendingPrompt(session: string, masked: string): void {
+export function savePendingPrompt(session: string, masked: string): boolean {
   mkdirSync(join(defaultVaultHome(), "pending"), { recursive: true, mode: 0o700 });
   writeFileAtomic(pendingPath(session), JSON.stringify({ masked, createdAt: Date.now() }), 0o600);
+  return signalPendingPrompt();
 }
 
 export function clearPendingPrompt(session: string): void {

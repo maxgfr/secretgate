@@ -259,16 +259,17 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   if (r.findings.length === 0) return PASS;
   const rules = [...new Set(r.findings.map((f) => f.ruleId))].join(", ");
   let saved = false;
+  let automatic = false;
   if (session) {
     try {
-      savePendingPrompt(session, r.text);
+      automatic = savePendingPrompt(session, r.text);
       saved = true;
     } catch {
       // The copy is still safe to offer manually; never pass the original.
     }
   }
   const heading = saved
-    ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) — nothing was sent.\nType \`go\` (or \`.\`) to send this masked version (placeholders map to your real values locally and are restored when written to files):`
+    ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) — nothing was sent.\n${automatic ? "Sending this masked version automatically" : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):`
     : `secretgate blocked this prompt: detected ${rules}.\n\nA redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):`;
   const reason = [
     heading,

@@ -231,6 +231,33 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(JSON.parse((await runBundle(["hook", "claude-code", "user-prompt-submit"], here)).stdout).decision).toBe("block");
   });
 
+  it("init --shell also installs the auto-detected agent", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    env.CODEX_HOME = join(home, ".codex");
+    env.XDG_CONFIG_HOME = join(home, "config");
+    delete env.OPENCODE_CONFIG_DIR;
+    mkdirSync(env.CODEX_HOME);
+    const r = await runBundle(["init", "--shell", "--rc", join(home, "rc")]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("detected Claude Code, Codex");
+    expect(existsSync(join(env.CODEX_HOME, "hooks.json"))).toBe(true);
+    expect(r.stdout).toContain("shell: wired");
+    expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
+  });
+
+  it("init --shell respects explicit agent choices", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    env.CODEX_HOME = join(home, ".codex");
+    mkdirSync(env.CODEX_HOME);
+    const r = await runBundle(["init", "--claude-code", "--shell", "--rc", join(home, "rc")]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("shell: wired");
+    expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
+    expect(existsSync(join(env.CODEX_HOME, "hooks.json"))).toBe(false);
+  });
+
   it("init self-verifies green even when the shell that runs it has secretgate disabled", async () => {
     const { mkdirSync } = await import("node:fs");
     mkdirSync(join(home, ".claude"), { recursive: true });

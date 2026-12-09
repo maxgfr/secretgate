@@ -45,6 +45,20 @@ describe("paste filter", () => {
     expect(filter.push("d")).toBe("d");
   });
 
+  it("releases partial opening markers, but never a partial closing marker", () => {
+    const filter = createPasteFilter({ redact: (s) => s.toUpperCase() });
+    for (const partial of ["\x1b", "\x1b[", "\x1b[2", "\x1b[20"]) {
+      expect(filter.push(partial)).toBe("");
+      expect(filter.hasHeldBytes).toBe(true);
+      expect(filter.release()).toBe(partial);
+      expect(filter.hasHeldBytes).toBe(false);
+    }
+    expect(filter.push("\x1b[20")).toBe("");
+    expect(filter.push("0~secret" + END.slice(0, 3))).toBe("");
+    expect(filter.release()).toBe("");
+    expect(filter.push(END.slice(3))).toBe(paste("SECRET"));
+  });
+
   it("passes other escape sequences unchanged", () => {
     const filter = createPasteFilter({
       redact: () => {

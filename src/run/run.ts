@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import type { Io } from "../cli.js";
@@ -6,7 +7,9 @@ import { disableState } from "../disable.js";
 import { SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
 import { redactText } from "../redact.js";
 import { Vault } from "../vault/vault.js";
+import { privateCodexArgv } from "./codex.js";
 import { createPasteFilter, MAX_PASTE } from "./paste-filter.js";
+import { watchPendingPrompt } from "./signal.js";
 
 interface Terminal {
   write(data: string): number;
@@ -84,18 +87,7 @@ async function readStdin(io: Io): Promise<string> {
 async function runPty(argv: string[], cwd: string, redact: (text: string) => string): Promise<number> {
   const { stdin, stdout } = process;
   const filter = createPasteFilter({ redact });
-  const proc = Bun!.spawn(argv, {
-    cwd,
-    env: { ...process.env, SECRETGATE_RUN: "1" },
-    terminal: {
-      cols: stdout.columns || 80,
-      rows: stdout.rows || 24,
-      data(_terminal, bytes) {
-        stdout.write(bytes);
-      },
-    },
-  });
-  const terminal = proc.terminal;
+  const id = randomBytes(16).toString("hex");
   const wasRaw = stdin.isRaw;
   let fail: (err: unknown) => void;
   const failed = new Promise<never>((_resolve, reject) => {
@@ -110,10 +102,42 @@ async function runPty(argv: string[], cwd: string, redact: (text: string) => str
       fail(err);
     }
   };
+  let terminal: Terminal;
+  const stopWatching = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)));
+  let proc: PtyProcess;
+  try {
+    proc = Bun!.spawn(privateCodexArgv(argv), {
+      cwd,
+      env: { ...process.env, SECRETGATE_RUN: "1", SECRETGATE_RUN_ID: id },
+      terminal: {
+        cols: stdout.columns || 80,
+        rows: stdout.rows || 24,
+        data(_terminal, bytes) {
+          stdout.write(bytes);
+        },
+      },
+    });
+    terminal = proc.terminal;
+  } catch (err) {
+    stopWatching();
+    throw err;
+  }
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   const send = (chunk: string) =>
     guard(() => {
+      clearTimeout(releaseTimer);
       const out = filter.push(chunk);
       if (out) terminal.write(out);
+      if (filter.hasHeldBytes) {
+        releaseTimer = setTimeout(
+          () =>
+            guard(() => {
+              const held = filter.release();
+              if (held) terminal.write(held);
+            }),
+          15,
+        );
+      }
     });
   const resize = () => guard(() => terminal.resize(stdout.columns || 80, stdout.rows || 24));
   const terminate = () => proc.kill("SIGTERM");
@@ -137,6 +161,12 @@ async function runPty(argv: string[], cwd: string, redact: (text: string) => str
     proc.kill("SIGTERM");
     throw err;
   } finally {
+    clearTimeout(releaseTimer);
+    try {
+      stopWatching();
+    } catch {
+      // Cleanup must not prevent restoring the terminal.
+    }
     stdin.off("error", fail!);
     stdin.off("data", send);
     stdin.off("end", end);

@@ -1,8 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { rewriteFileAtomic } from "../fs-atomic.js";
-import { type Invocation, pinSelf, pinnedBinaryPath, selfInvocation } from "../self.js";
+import { type Invocation, pinSelf, pinnedBinaryPath, pinnedBundlePath, selfInvocation } from "../self.js";
 import { defaultVaultHome } from "../vault/vault.js";
 
 export type Shell = "zsh" | "bash";
@@ -24,9 +24,22 @@ function prefix(inv: Invocation): string {
   return [inv.file, ...inv.args].map(quote).join(" ");
 }
 
-function shellInvocation(fallback: Invocation): Invocation {
+export function shellInvocation(fallback: Invocation): Invocation {
   const binary = pinnedBinaryPath(defaultVaultHome());
-  return existsSync(binary) ? { file: binary, args: [] } : fallback;
+  if (existsSync(binary)) return { file: binary, args: [] };
+  const bundle = pinnedBundlePath(defaultVaultHome());
+  if (existsSync(bundle)) {
+    for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+      try {
+        const candidate = join(dir, "bun");
+        accessSync(candidate, constants.X_OK);
+        if (statSync(candidate).isFile()) return { file: "bun", args: [bundle] };
+      } catch {
+        // Not an executable on PATH.
+      }
+    }
+  }
+  return fallback;
 }
 
 export function shellInit(shell: Shell): string {

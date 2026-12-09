@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
+import { shellInvocation } from "../src/install/shell.js";
 
 let home: string;
 let pinned: string;
@@ -27,6 +28,23 @@ function capture() {
 }
 
 describe("shell wrappers", () => {
+  it("prefers the binary, then Bun with a pinned bundle, then the fallback", () => {
+    const fallback = { file: "node", args: ["fallback.mjs"] };
+    const bundle = join(home, "bin", "secretgate.mjs");
+    writeFileSync(bundle, "");
+    const bun = join(home, "bin", "bun");
+    writeFileSync(bun, "", { mode: 0o755 });
+    vi.stubEnv("PATH", join(home, "bin"));
+    expect(shellInvocation(fallback)).toEqual({ file: pinned, args: [] });
+    rmSync(pinned);
+    expect(shellInvocation(fallback)).toEqual({ file: "bun", args: [bundle] });
+    chmodSync(bun, 0o644);
+    expect(shellInvocation(fallback)).toEqual(fallback);
+    chmodSync(bun, 0o755);
+    rmSync(bundle);
+    expect(shellInvocation(fallback)).toEqual(fallback);
+  });
+
   it.each(["bash", "zsh"])("prints and runs %s wrappers, preserving aliases", async (shell) => {
     const { io, text } = capture();
     expect(await run(["shell-init", shell], io)).toBe(0);
@@ -66,7 +84,7 @@ describe("shell wrappers", () => {
     writeFileSync(rc, original);
     chmodSync(rc, 0o600);
     const { io } = capture();
-    expect(await run(["init", "--shell", "--rc", rc], io)).toBe(0);
+    expect(await run(["install", "--shell", "--rc", rc], io)).toBe(0);
     const installed = readFileSync(rc, "utf8");
     expect(installed.startsWith(original)).toBe(true);
     expect(installed).toContain("# >>> secretgate shell >>>");
@@ -87,7 +105,7 @@ describe("shell wrappers", () => {
     const after = "alias codex=codexfeine\n";
     writeFileSync(rc, before + "# >>> secretgate shell >>>\nold command\n# <<< secretgate shell <<<\n" + after);
     const { io } = capture();
-    expect(await run(["init", "--shell"], io)).toBe(0);
+    expect(await run(["install", "--shell"], io)).toBe(0);
     expect(readFileSync(rc, "utf8").startsWith(before + after + "# >>> secretgate shell >>>")).toBe(true);
     const status = capture();
     vi.stubEnv("SECRETGATE_RUN", "1");
