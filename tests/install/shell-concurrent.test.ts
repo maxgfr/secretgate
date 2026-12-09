@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { installShell } from "../../src/install/shell.js";
+import { installShell, uninstallShell } from "../../src/install/shell.js";
 
 vi.mock("node:fs", { spy: true });
 
@@ -32,6 +32,54 @@ printf '_secretgate_wrap() { run --; }\\n_secretgate_wrap claude'
     expect(() => installShell("zsh", rc)).toThrow(/rc file changed concurrently/);
     expect(read(rc, "utf8")).toBe("original\nfirst edit\nsecond edit\n");
     expect(fs.existsSync(join(home, "shell-rc.json"))).toBe(false);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ["install", "content"],
+  ["install", "mtime"],
+  ["uninstall", "content"],
+  ["uninstall", "mtime"],
+] as const)("aborts %s if rc %s changes after the temporary file is staged", async (action, change) => {
+  const home = fs.mkdtempSync(join(tmpdir(), "secretgate-shell-late-race-"));
+  vi.stubEnv("SECRETGATE_HOME", home);
+  const rc = join(home, ".zshrc");
+  const original = "original\n";
+  fs.writeFileSync(rc, original);
+  fs.mkdirSync(join(home, "bin"));
+  fs.writeFileSync(join(home, "bin", "secretgate"), "#!/bin/sh\nprintf '_secretgate_wrap() { run --; }\n_secretgate_wrap claude'\n", { mode: 0o755 });
+  try {
+    if (action === "uninstall") installShell("zsh", rc);
+    const before = fs.readFileSync(rc, "utf8");
+    const timestamp = 1_700_000_000;
+    fs.utimesSync(rc, timestamp, timestamp);
+    const changed = change === "content" ? "O" + before.slice(1) : before;
+    const changedTime = change === "mtime" ? timestamp + 60 : timestamp;
+    const target = fs.realpathSync(rc);
+    const { openSync, closeSync } = await vi.importActual<typeof fs>("node:fs");
+    let staged: number | undefined;
+    vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+      const fd = openSync(file, flags, mode);
+      if (typeof file === "string" && file.startsWith(target + ".") && flags === "wx") staged = fd;
+      return fd;
+    });
+    vi.spyOn(fs, "closeSync").mockImplementation((fd) => {
+      closeSync(fd);
+      if (fd === staged) {
+        staged = undefined;
+        if (change === "content") fs.writeFileSync(rc, changed);
+        fs.utimesSync(rc, changedTime, changedTime);
+      }
+    });
+    expect(() => (action === "install" ? installShell("zsh", rc) : uninstallShell(rc))).toThrow(/rc file changed concurrently/);
+    expect(fs.readFileSync(rc, "utf8")).toBe(changed);
+    expect(fs.statSync(rc).mtimeMs).toBe(changedTime * 1000);
+    expect(fs.readdirSync(home).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    expect(fs.existsSync(join(home, "shell-rc.json"))).toBe(action === "uninstall");
   } finally {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();

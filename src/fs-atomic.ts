@@ -6,7 +6,7 @@ import { closeSync, openSync, realpathSync, renameSync, rmSync, statSync, writeS
 // another process) sees the old file or the new one, never half of either. The
 // temporary name is random and created exclusively; on any failure it is
 // removed rather than left next to the target.
-export function writeFileAtomic(path: string, content: string | Uint8Array, mode = 0o644): void {
+export function writeFileAtomic(path: string, content: string | Uint8Array, mode = 0o644, beforeRename?: () => void): void {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", mode);
   try {
@@ -17,6 +17,7 @@ export function writeFileAtomic(path: string, content: string | Uint8Array, mode
     } finally {
       closeSync(fd);
     }
+    beforeRename?.();
     renameSync(tmp, path);
   } catch (err) {
     rmSync(tmp, { force: true });
@@ -30,7 +31,7 @@ export function writeFileAtomic(path: string, content: string | Uint8Array, mode
 // symlink (a dotfiles checkout) is written through, not replaced by a copy the
 // checkout no longer sees. `mode` is for a file that does not exist yet. The
 // bits can only be narrowed by the umask, never widened.
-export function rewriteFileAtomic(path: string, content: string | Uint8Array, mode = 0o644): void {
+export function rewriteFileAtomic(path: string, content: string | Uint8Array, mode = 0o644, beforeRename?: () => void): void {
   let target = path;
   let keep = mode;
   try {
@@ -39,5 +40,5 @@ export function rewriteFileAtomic(path: string, content: string | Uint8Array, mo
   } catch {
     // Nothing there (or a dangling link): a new file, at `path`.
   }
-  writeFileAtomic(target, content, keep);
+  writeFileAtomic(target, content, keep, beforeRename);
 }

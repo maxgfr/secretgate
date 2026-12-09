@@ -908,7 +908,7 @@ function printParseErrorCode(code) {
 // src/fs-atomic.ts
 import { randomBytes } from "crypto";
 import { closeSync, openSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "fs";
-function writeFileAtomic(path, content, mode = 420) {
+function writeFileAtomic(path, content, mode = 420, beforeRename) {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", mode);
   try {
@@ -918,6 +918,7 @@ function writeFileAtomic(path, content, mode = 420) {
     } finally {
       closeSync(fd);
     }
+    beforeRename?.();
     renameSync(tmp, path);
   } catch (err) {
     rmSync(tmp, { force: true });

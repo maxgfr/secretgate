@@ -168,3 +168,32 @@ it("allows an explicit one-off paste bypass", () => {
   const text = paste("[allow-secret] " + FAKE.githubPat);
   expect(filter.push(text)).toBe(text);
 });
+
+it.each(["\x1b", "\x1b["])("does not hold typed characters after a released %j", (prefix) => {
+  vi.useFakeTimers();
+  try {
+    const redact = vi.fn((s: string) => s);
+    const filter = createPasteFilter({ redact });
+    expect(filter.push(prefix)).toBe("");
+    vi.advanceTimersByTime(filter.releaseDelay!);
+    const released = filter.release();
+    expect(released).toBe(prefix);
+    vi.advanceTimersByTime(1400);
+    const typed = START.slice(prefix.length) + "notes next\r";
+    let delivered = released;
+    for (const char of typed) {
+      const output = filter.push(char);
+      expect(output).toBe(char);
+      expect(filter.hasHeldBytes).toBe(false);
+      expect(filter.releaseDelay).toBeUndefined();
+      delivered += output;
+    }
+    expect(filter.userEnter).toBe(true);
+    delivered += filter.expire() + filter.flush();
+    expect(delivered).toBe(prefix + typed);
+    expect(delivered).not.toContain("\x07");
+    expect(redact).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});

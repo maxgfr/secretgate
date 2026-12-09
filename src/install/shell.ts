@@ -186,6 +186,14 @@ function sameRc(a: RcSnapshot, b: RcSnapshot): boolean {
   return a.text === b.text && a.mtime === b.mtime && a.size === b.size && a.ino === b.ino && a.dev === b.dev;
 }
 
+function rewriteRc(path: string, original: RcSnapshot, next: string): void {
+  rewriteFileAtomic(path, Buffer.from(next, "latin1"), 0o644, () => {
+    // Check after staging the temporary file, immediately before rename.
+    // Without locks, an edit between this snapshot and rename can still race.
+    if (!sameRc(original, snapshotRc(path))) throw new Error("rc file changed concurrently; no changes written, retry");
+  });
+}
+
 export function shellWired(path: string): boolean {
   const text = readRc(path);
   return withoutBlock(text) !== text;
@@ -232,7 +240,7 @@ export function installShell(shell: Shell, path: string): boolean {
       original = latest;
       continue;
     }
-    if (next !== original.text) rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+    if (next !== original.text) rewriteRc(path, original, next);
     recordRc(path, true);
     return next !== original.text;
   }
@@ -240,10 +248,10 @@ export function installShell(shell: Shell, path: string): boolean {
 }
 
 export function uninstallShell(path: string): boolean {
-  const original = readRc(path);
-  const next = withoutBlock(original);
-  if (next === original) return false;
-  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+  const original = snapshotRc(path);
+  const next = withoutBlock(original.text);
+  if (next === original.text) return false;
+  rewriteRc(path, original, next);
   recordRc(path, false);
   return true;
 }

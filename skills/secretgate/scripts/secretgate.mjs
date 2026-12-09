@@ -1464,7 +1464,7 @@ var init_main = __esm({
 // src/fs-atomic.ts
 import { randomBytes } from "crypto";
 import { closeSync, openSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "fs";
-function writeFileAtomic(path, content, mode = 420) {
+function writeFileAtomic(path, content, mode = 420, beforeRename) {
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", mode);
   try {
@@ -1474,13 +1474,14 @@ function writeFileAtomic(path, content, mode = 420) {
     } finally {
       closeSync(fd);
     }
+    beforeRename?.();
     renameSync(tmp, path);
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
   }
 }
-function rewriteFileAtomic(path, content, mode = 420) {
+function rewriteFileAtomic(path, content, mode = 420, beforeRename) {
   let target = path;
   let keep = mode;
   try {
@@ -1488,7 +1489,7 @@ function rewriteFileAtomic(path, content, mode = 420) {
     keep = statSync(target).mode & 511;
   } catch {
   }
-  writeFileAtomic(target, content, keep);
+  writeFileAtomic(target, content, keep, beforeRename);
 }
 var init_fs_atomic = __esm({
   "src/fs-atomic.ts"() {
@@ -10444,6 +10445,11 @@ function readRc(path) {
 function sameRc(a, b) {
   return a.text === b.text && a.mtime === b.mtime && a.size === b.size && a.ino === b.ino && a.dev === b.dev;
 }
+function rewriteRc(path, original, next) {
+  rewriteFileAtomic(path, Buffer.from(next, "latin1"), 420, () => {
+    if (!sameRc(original, snapshotRc(path))) throw new Error("rc file changed concurrently; no changes written, retry");
+  });
+}
 function shellWired(path) {
   const text = readRc(path);
   return withoutBlock(text) !== text;
@@ -10471,17 +10477,17 @@ function installShell(shell, path) {
       original = latest;
       continue;
     }
-    if (next !== original.text) rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+    if (next !== original.text) rewriteRc(path, original, next);
     recordRc(path, true);
     return next !== original.text;
   }
   throw new Error("rc file changed concurrently; no changes written, retry installation");
 }
 function uninstallShell(path) {
-  const original = readRc(path);
-  const next = withoutBlock(original);
-  if (next === original) return false;
-  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+  const original = snapshotRc(path);
+  const next = withoutBlock(original.text);
+  if (next === original.text) return false;
+  rewriteRc(path, original, next);
   recordRc(path, false);
   return true;
 }
@@ -18033,6 +18039,7 @@ init_config2();
 import { randomBytes as randomBytes3 } from "crypto";
 import { spawn as spawn2 } from "child_process";
 import { constants as constants2 } from "os";
+import { basename as basename10 } from "path";
 init_vault();
 
 // src/run/codex.ts
@@ -18109,15 +18116,12 @@ function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
       userEnter = false;
       let data = pending + chunk;
       if (released) {
-        const combined = released + data;
+        const combined = released + chunk;
         if (combined.startsWith(START2)) {
           releasedStart = released.length;
           mode = "paste";
           depth = 1;
           data = combined.slice(START2.length);
-        } else if (START2.startsWith(combined)) {
-          pending = data;
-          return "";
         }
       }
       released = "";
@@ -18225,7 +18229,7 @@ function plain(cmd, args, io, env, input) {
     let shutdown;
     const handlers = signals.map((signal) => () => {
       child.kill(signal);
-      if (signal !== "SIGINT" && !shutdown) shutdown = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_MS);
+      if (!shutdown) shutdown = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_MS);
     });
     signals.forEach((signal, i) => {
       process.on(signal, handlers[i]);
@@ -18251,10 +18255,39 @@ function plain(cmd, args, io, env, input) {
     }
   });
 }
-function machineProtocol(_cmd, args) {
-  return args.some(
-    (arg, i) => ["app-server", "mcp", "mcp-server", "acp"].includes(arg) || arg === "--input-format=stream-json" || arg === "--input-format" && args[i + 1] === "stream-json"
-  );
+var CODEX_VALUE_OPTIONS = /* @__PURE__ */ new Set([
+  "-c",
+  "--config",
+  "-m",
+  "--model",
+  "-C",
+  "--cd",
+  "--add-dir",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-a",
+  "--ask-for-approval",
+  "-i",
+  "--image",
+  "--enable",
+  "--disable",
+  "--remote",
+  "--local-provider"
+]);
+var OPENCODE_VALUE_OPTIONS = /* @__PURE__ */ new Set(["--port", "--hostname", "--model", "-m", "--agent", "--log-level"]);
+function machineProtocol(cmd, args) {
+  if (args.some((arg, i) => arg === "--input-format=stream-json" || arg === "--input-format" && args[i + 1] === "stream-json")) return true;
+  const name = basename10(cmd).toLowerCase().replace(/\.exe$/, "");
+  const values = name === "codex" ? CODEX_VALUE_OPTIONS : name === "opencode" ? OPENCODE_VALUE_OPTIONS : void 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") return ["app-server", "mcp", "mcp-server", "acp"].includes(args[i + 1] ?? "");
+    if (values?.has(arg)) i++;
+    else if (!arg.startsWith("-") || arg === "-") return ["app-server", "mcp", "mcp-server", "acp"].includes(arg);
+  }
+  return false;
 }
 async function readInput(io) {
   if (io.stdin) {

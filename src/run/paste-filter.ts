@@ -61,15 +61,14 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
       userEnter = false;
       let data = pending + chunk;
       if (released) {
-        const combined = released + data;
+        // Only the very next chunk may complete a released prefix. Holding
+        // further partial matches would swallow ordinary typing after Escape.
+        const combined = released + chunk;
         if (combined.startsWith(START)) {
           releasedStart = released.length;
           mode = "paste";
           depth = 1;
           data = combined.slice(START.length);
-        } else if (START.startsWith(combined)) {
-          pending = data;
-          return "";
         }
       }
       released = "";

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   commandLine,
   hookProgram,
@@ -26,6 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -85,14 +86,19 @@ describe("pinSelf / selfInvocation — bundle form", () => {
   it("pins the .mjs and runs it through the absolute node that installed it", () => {
     const bundle = join(dir, "secretgate.mjs");
     writeFileSync(bundle, 'const VERSION = "1.0.0";');
-    const ctx: SelfContext = { modulePath: bundle, execPath: process.execPath, home };
-    expect(selfInvocation(ctx)).toEqual({ file: process.execPath, args: [bundle] });
+    const bin = join(dir, "runtime", "bin");
+    mkdirSync(bin, { recursive: true });
+    const node = join(realpathSync(bin), "node");
+    writeFileSync(node, "", { mode: 0o755 });
+    vi.stubEnv("PATH", bin);
+    const ctx: SelfContext = { modulePath: bundle, execPath: node, home };
+    expect(selfInvocation(ctx)).toEqual({ file: node, args: [bundle] });
     const pinned = pinSelf(ctx);
     // A GUI-launched agent may not have nvm's node on its PATH: no bare `node`.
-    expect(commandLine(pinned)).toBe(`"${process.execPath}" "${pinnedBundlePath(home)}"`);
+    expect(commandLine(pinned)).toBe(`"${node}" "${pinnedBundlePath(home)}"`);
     expect(readFileSync(pinnedBundlePath(home), "utf8")).toBe('const VERSION = "1.0.0";');
     expect(existsSync(pinnedBinaryPath(home))).toBe(false);
-    expect(selfInvocation(ctx)).toEqual({ file: process.execPath, args: [pinnedBundlePath(home)] });
+    expect(selfInvocation(ctx)).toEqual({ file: node, args: [pinnedBundlePath(home)] });
   });
 });
 

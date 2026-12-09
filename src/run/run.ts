@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
+import { basename } from "node:path";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
@@ -64,7 +65,7 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
     let shutdown: ReturnType<typeof setTimeout> | undefined;
     const handlers = signals.map((signal) => () => {
       child.kill(signal);
-      if (signal !== "SIGINT" && !shutdown) shutdown = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_MS);
+      if (!shutdown) shutdown = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_MS);
     });
     signals.forEach((signal, i) => {
       process.on(signal, handlers[i]!);
@@ -90,13 +91,46 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
   });
 }
 
-export function machineProtocol(_cmd: string, args: string[]): boolean {
-  return args.some(
-    (arg, i) =>
-      ["app-server", "mcp", "mcp-server", "acp"].includes(arg) ||
-      arg === "--input-format=stream-json" ||
-      (arg === "--input-format" && args[i + 1] === "stream-json"),
-  );
+const CODEX_VALUE_OPTIONS = new Set([
+  "-c",
+  "--config",
+  "-m",
+  "--model",
+  "-C",
+  "--cd",
+  "--add-dir",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-a",
+  "--ask-for-approval",
+  "-i",
+  "--image",
+  "--enable",
+  "--disable",
+  "--remote",
+  "--local-provider",
+]);
+const OPENCODE_VALUE_OPTIONS = new Set(["--port", "--hostname", "--model", "-m", "--agent", "--log-level"]);
+
+export function machineProtocol(cmd: string, args: string[]): boolean {
+  // Claude (including aliases) selects its stream protocol with a flag.
+  if (args.some((arg, i) => arg === "--input-format=stream-json" || (arg === "--input-format" && args[i + 1] === "stream-json"))) return true;
+
+  const name = basename(cmd)
+    .toLowerCase()
+    .replace(/\.exe$/, "");
+  const values = name === "codex" ? CODEX_VALUE_OPTIONS : name === "opencode" ? OPENCODE_VALUE_OPTIONS : undefined;
+  // Only the first positional argument can be a protocol subcommand.
+  // Exact option matches consume a separate value; --option=value does not.
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return ["app-server", "mcp", "mcp-server", "acp"].includes(args[i + 1] ?? "");
+    if (values?.has(arg)) i++;
+    else if (!arg.startsWith("-") || arg === "-") return ["app-server", "mcp", "mcp-server", "acp"].includes(arg);
+  }
+  return false;
 }
 
 async function readInput(io: Io): Promise<string> {
