@@ -166,3 +166,15 @@ it("findBun ignores relative and project runtimes and resolves a trusted symlink
     process.env.PATH = path;
   }
 });
+
+it("pins a bundle with the validated runtime symlink rather than its versioned target", () => {
+  const bundle = join(dir, "secretgate.mjs");
+  writeFileSync(bundle, "");
+  const cellar = join(dir, "Cellar", "bun", "1.4.5", "bin");
+  mkdirSync(cellar, { recursive: true });
+  const target = join(cellar, "bun");
+  writeFileSync(target, "", { mode: 0o755 });
+  const link = join(dir, "bun");
+  symlinkSync(target, link);
+  expect(pinSelf({ modulePath: bundle, execPath: link, home }).file).toBe(link);
+});

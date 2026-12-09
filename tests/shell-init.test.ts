@@ -208,3 +208,48 @@ it.each([".bash_login", ".profile", "none"])("warns when %s does not source bash
   expect(await run(["install", "--shell"], io)).toBe(0);
   expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("[ -f ~/.bashrc ] && . ~/.bashrc"));
 });
+
+it("preserves a concurrent rc edit made by the capability probe", async () => {
+  const rc = join(home, ".zshrc");
+  writeFileSync(rc, "original\n");
+  writeFileSync(
+    pinned,
+    `#!/bin/sh
+printf 'concurrent\n' >> "${rc}"
+printf '_secretgate_wrap() { run --; }\n_secretgate_wrap claude'
+`,
+  );
+  const { io } = capture();
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(readFileSync(rc, "utf8")).toMatch(/^original\nconcurrent\n# >>> secretgate/);
+});
+
+it("warns when Bash sources a different file with a similar name", async () => {
+  vi.stubEnv("SHELL", "/bin/bash");
+  writeFileSync(join(home, ".bash_profile"), ". ~/.bashrc.local\n");
+  const { io } = capture();
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("does not source ~/.bashrc"));
+});
+
+it.each([
+  ". ~/.bashrc",
+  'source "$HOME/.bashrc"',
+  `source "\${HOME}/.bashrc"`,
+  "[ -f ~/.bashrc ] && . ~/.bashrc",
+  "if [ -f ~/.bashrc ]; then . ~/.bashrc; fi",
+])("recognizes literal Bash login sourcing: %s", async (line) => {
+  vi.stubEnv("SHELL", "/bin/bash");
+  writeFileSync(join(home, ".bash_profile"), line + "\n");
+  const { io } = capture();
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(io.stderr).not.toHaveBeenCalled();
+});
+
+it("does not count quoted examples as Bash login sourcing", async () => {
+  vi.stubEnv("SHELL", "/bin/bash");
+  writeFileSync(join(home, ".bash_profile"), 'echo "example; . ~/.bashrc"\n');
+  const { io } = capture();
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("does not source ~/.bashrc"));
+});

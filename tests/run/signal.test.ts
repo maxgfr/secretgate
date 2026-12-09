@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { signalPendingPrompt, watchPendingPrompt } from "../../src/run/signal.js";
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-it("requires a fresh user submission, accepts a changed session, and cancels on intervening input", async () => {
+it("requires a fresh user submission, accepts harmless nested-session go, and cancels on intervening input", async () => {
   const home = mkdtempSync(join(tmpdir(), "secretgate-signal-"));
   vi.stubEnv("SECRETGATE_HOME", home);
   const id = "a".repeat(32);
@@ -59,6 +59,8 @@ it("requires a fresh user submission, accepts a changed session, and cancels on 
     expect(inject).toHaveBeenCalledTimes(3);
     watcher.userInput(true);
     await pause(2);
+    // A nested agent blocked within the submission window can send a harmless
+    // go to the foreground conversation. Pending copies remain session-scoped.
     signal("other");
     await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"], ["\x7f\x7f"], ["typed"], ["\x15go"], ["\r"]]));
     signal();

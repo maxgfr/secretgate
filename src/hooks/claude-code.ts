@@ -2,7 +2,7 @@ import { loadConfig, type SecretgateConfig } from "../config.js";
 import { type DisableState, describeDisable, disableState, recordSession } from "../disable.js";
 import { clearPendingPrompt, savePendingPrompt, takePendingPrompt } from "../pending-prompt.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
-import { type RedactResult, redactReason, redactText } from "../redact.js";
+import { type RedactResult, redactReason, redactText, redactTextSafely } from "../redact.js";
 import { restorePlaceholders } from "../redact.js";
 import { sensitivePathMatch } from "../paths.js";
 import { filterSearchOutput, promptMentions, promptScopeViolation } from "../scope.js";
@@ -264,14 +264,14 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
       stdout: JSON.stringify({
         hookSpecificOutput: {
           hookEventName: "UserPromptSubmit",
-          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${redactText(masked, new Vault(), "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS }).text}\n>>>`,
+          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${redactTextSafely(masked, new Vault(), "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS }).text}\n>>>`,
         },
       }),
       exit: 0,
     };
   }
   const vault = new Vault();
-  const r = redactText(prompt, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS });
+  const r = redactTextSafely(prompt, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS });
   if (r.findings.length === 0) return PASS;
   const rules = [...new Set(r.findings.map((f) => f.ruleId))].join(", ");
   let saved = false;
@@ -292,14 +292,14 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   const reason = [
     heading,
     "",
-    redactText(prompt, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
+    redactTextSafely(prompt, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
     "",
     `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`,
   ].join("\n");
   return {
     stdout: JSON.stringify({
       decision: "block",
-      reason: redactText(reason, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
+      reason: redactTextSafely(reason, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
       ...(suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
     }),
     exit: 0,

@@ -1,17 +1,17 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { basename } from "node:path";
 import { constants } from "node:os";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
 import { SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
-import { redactText } from "../redact.js";
+import { redactText, redactTextSafely } from "../redact.js";
 import { Vault } from "../vault/vault.js";
 import { privateCodexArgv } from "./codex.js";
-import { createPasteFilter, DISCARD_IDLE_MS, PASTE_IDLE_MS } from "./paste-filter.js";
+import { createPasteFilter, PASTE_IDLE_MS } from "./paste-filter.js";
 import { currentContext, findBun, selfForm } from "../self.js";
 const SCAN_CAP = 4 * 1024 * 1024;
+const SHUTDOWN_MS = 2000;
 import { watchPendingPrompt } from "./signal.js";
 
 interface Terminal {
@@ -61,14 +61,20 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
       return;
     }
     const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP", ...(!process.stdin.isTTY ? ["SIGINT" as const] : [])];
-    const handlers = signals.map((signal) => () => child.kill(signal));
+    let shutdown: ReturnType<typeof setTimeout> | undefined;
+    const handlers = signals.map((signal) => () => {
+      child.kill(signal);
+      if (signal !== "SIGINT" && !shutdown) shutdown = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_MS);
+    });
     signals.forEach((signal, i) => {
       process.on(signal, handlers[i]!);
     });
-    const cleanup = () =>
+    const cleanup = () => {
+      clearTimeout(shutdown);
       signals.forEach((signal, i) => {
         process.off(signal, handlers[i]!);
       });
+    };
     child.on("error", (err) => {
       cleanup();
       resolve(spawnFailure(err, io));
@@ -84,39 +90,13 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
   });
 }
 
-export function machineProtocol(cmd: string, args: string[]): boolean {
-  const name = basename(cmd).replace(/\.exe$/, "");
-  const separator = args.indexOf("--");
-  const options = separator === -1 ? args : args.slice(0, separator);
-  if (name === "claude")
-    return options.some((arg, i) => arg === "--input-format=stream-json" || (arg === "--input-format" && options[i + 1] === "stream-json"));
-  if (!/^(codex|opencode)$/.test(name)) return false;
-  // Global options can precede the subcommand; do not mistake a prompt
-  // passed to an ordinary subcommand for a machine-protocol mode.
-  const valued = new Set([
-    "-c",
-    "--config",
-    "-m",
-    "--model",
-    "-p",
-    "--profile",
-    "-C",
-    "--cd",
-    "--sandbox",
-    "-s",
-    "-a",
-    "--ask-for-approval",
-    "--remote",
-    "--log-level",
-    "--port",
-    "--hostname",
-  ]);
-  let i = 0;
-  while (args[i]?.startsWith("-")) {
-    if (args[i] === "--") return false;
-    i += valued.has(args[i]!) ? 2 : 1;
-  }
-  return /^(app-server|mcp|mcp-server|acp)$/.test(args[i] ?? "");
+export function machineProtocol(_cmd: string, args: string[]): boolean {
+  return args.some(
+    (arg, i) =>
+      ["app-server", "mcp", "mcp-server", "acp"].includes(arg) ||
+      arg === "--input-format=stream-json" ||
+      (arg === "--input-format" && args[i + 1] === "stream-json"),
+  );
 }
 
 async function readInput(io: Io): Promise<string> {
@@ -177,15 +157,14 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let pasteTimer: ReturnType<typeof setTimeout> | undefined;
   const schedulePasteTimeout = () => {
-    if (filter.inPaste || filter.discarding) {
+    if (filter.inPaste) {
       pasteTimer = setTimeout(
         () =>
           guard(() => {
             const out = filter.expire();
             if (out) terminal.write(out);
-            schedulePasteTimeout();
           }),
-        filter.inPaste ? PASTE_IDLE_MS : DISCARD_IDLE_MS,
+        PASTE_IDLE_MS,
       );
     }
   };
@@ -209,27 +188,33 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
       }
     });
   const resize = () => guard(() => terminal.resize(stdout.columns || 80, stdout.rows || 24));
-  const terminate = () => proc.kill("SIGTERM");
+  let shutdown: ReturnType<typeof setTimeout> | undefined;
   let disconnected: () => void;
   const closed = new Promise<number>((resolve) => {
-    disconnected = () => resolve(129);
+    disconnected = () => resolve(137);
   });
-  let hungUp = false;
-  const hangup = () => {
-    if (hungUp) return;
-    hungUp = true;
-    try {
-      proc.kill("SIGHUP");
-    } finally {
-      terminal.close();
-      disconnected();
-    }
+  const stop = (signal: NodeJS.Signals) => {
+    if (shutdown) return;
+    // A Node bundle may be supervising this Bun wrapper with its own
+    // two-second deadline. Kill the agent before that outer deadline.
+    shutdown = setTimeout(() => {
+      guard(() => {
+        try {
+          proc.kill("SIGKILL");
+        } finally {
+          disconnected();
+        }
+      });
+    }, SHUTDOWN_MS - 100);
+    proc.kill(signal);
   };
+  const terminate = () => guard(() => stop("SIGTERM"));
+  const hangup = () => guard(() => stop("SIGHUP"));
   const flush = () => {
     const out = filter.flush();
     if (out) terminal.write(out);
   };
-  const end = () => guard(hangup);
+  const end = hangup;
   try {
     stdin.setRawMode(true);
     stdin.setEncoding("utf8");
@@ -242,9 +227,11 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
     process.on("SIGHUP", hangup);
     return exitStatus(await Promise.race([proc.exited, failed, closed]), proc.signalCode);
   } catch (err) {
-    proc.kill("SIGTERM");
+    stop("SIGTERM");
+    await Promise.race([proc.exited, closed]);
     throw err;
   } finally {
+    clearTimeout(shutdown);
     clearTimeout(releaseTimer);
     clearTimeout(pasteTimer);
     try {
@@ -264,11 +251,11 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
       stdin.setRawMode(wasRaw);
     } finally {
       try {
-        if (!hungUp) flush();
+        if (!shutdown) flush();
       } catch {
         // The child may already have closed its end of the terminal.
       } finally {
-        if (!hungUp) terminal.close();
+        terminal.close();
       }
     }
   }
@@ -284,7 +271,12 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
       return 2;
     }
     const eq = assignment.indexOf("=");
-    env[assignment.slice(0, eq)] = assignment.slice(eq + 1);
+    const name = assignment.slice(0, eq);
+    if (name.startsWith("SECRETGATE_")) {
+      io.stderr("secretgate run: --env cannot set reserved SECRETGATE_* names\n");
+      return 2;
+    }
+    env[name] = assignment.slice(eq + 1);
     i += 2;
   }
   if (argv[i] === "--") i++;
@@ -294,8 +286,7 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
     return 2;
   }
   const cwd = process.cwd();
-  const protocol = machineProtocol(cmd, args);
-  const tty = !protocol && !io.stdin && process.stdin.isTTY && process.stdout.isTTY;
+  const tty = !io.stdin && process.stdin.isTTY && process.stdout.isTTY;
   if (tty && typeof Bun === "undefined") {
     const bun = findBun();
     const context = currentContext();
@@ -306,18 +297,31 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
   const redact = (text: string, source: string) =>
     disableState({ cwd }).disabled
       ? { text, replaced: [], findings: [] }
-      : redactText(text, vault, source, { allowlist: loadConfig(cwd).allowlist, deadlineMs: SCAN_DEADLINE_MS });
+      : (source === "run:paste" ? redactTextSafely : redactText)(text, vault, source, { allowlist: loadConfig(cwd).allowlist, deadlineMs: SCAN_DEADLINE_MS });
   let masked: string[];
   try {
     masked = args;
     let count = 0;
     // Preserve the argv boundaries, including embedded newlines in an arg.
     // Apply each round's spans to the original arguments, then verify the
-    // joined result if a replacement crossed a boundary or needed a new round.
+    // joined result if a replacement needed a new round. Cross-argument
+    // findings cannot be mapped back without changing the argument structure.
     for (let round = 0; ; round++) {
       const result = redact(masked.join("\n"), "run:argv");
       if (!result.findings.length) break;
       if (round >= 3) throw new Error("argv redaction did not settle");
+      let boundary = 0;
+      let finding = 0;
+      for (const arg of masked.slice(0, -1)) {
+        boundary += arg.length;
+        while (result.findings[finding] && result.findings[finding]!.end <= boundary) finding++;
+        const f = result.findings[finding];
+        if (f && f.start <= boundary) {
+          io.stderr("secretgate run: a secret spans several arguments; pass it as one argument or via a file\n");
+          return 1;
+        }
+        boundary++;
+      }
       let offset = 0;
       let index = 0;
       masked = masked.map((arg) => {
@@ -348,7 +352,7 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
 
   if (!tty) {
     let input: string | undefined;
-    if (!protocol && (io.stdin || !process.stdin.isTTY)) {
+    if ((io.stdin || !process.stdin.isTTY) && !machineProtocol(cmd, args)) {
       try {
         input = redact(await readInput(io), "run:stdin").text;
       } catch {

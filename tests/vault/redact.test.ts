@@ -306,3 +306,10 @@ it("does not expand a detected value over an existing placeholder span", () => {
   const seed = { secret, start: 0, end: secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
   expect(expandCopies(secret + " " + secret, [seed])).toEqual([seed]);
 });
+
+it("treats every non-identifier character as a copy boundary", () => {
+  const secret = "abc123xyz";
+  const seed = { secret, start: 0, end: secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
+  const text = [secret, ...["/", "-", "+", "=", "."].map((c) => c + secret + c), "X" + secret, secret + "_"].join(" ");
+  expect(expandCopies(text, [seed]).map((f) => f.secret)).toEqual(Array(6).fill(secret));
+});

@@ -29,7 +29,7 @@ export interface Invocation {
 
 export function currentContext(): SelfContext {
   const modulePath = fileURLToPath(import.meta.url);
-  const execPath = selfForm(modulePath) === "binary" ? process.execPath : stableRuntime(process.execPath);
+  const execPath = selfForm(modulePath) === "binary" ? process.execPath : (trustedRuntime(process.execPath) ?? process.execPath);
   return { modulePath, execPath, home: defaultVaultHome() };
 }
 
@@ -55,10 +55,10 @@ export function stableRuntime(execPath: string, pathEnv = process.env.PATH ?? ""
   const stable = new Set(stableDirs);
   for (const dir of pathEnv.split(delimiter)) {
     if (!stable.has(dir)) continue;
-    for (const name of [basename(execPath), "node"]) {
+    for (const name of [basename(execPath), "node", "bun"]) {
       const candidate = join(dir, name);
       try {
-        if (isAbsolute(candidate) && realpathSync(candidate) === real) return candidate;
+        if (trustedExecutable(candidate) === real) return candidate;
       } catch {
         // not there
       }
@@ -95,8 +95,17 @@ export function findTrustedExecutable(name: string): string | undefined {
   return undefined;
 }
 
+/** Validate both spellings before persisting a runtime. */
+export function trustedRuntime(file: string): string | undefined {
+  const real = trustedExecutable(file);
+  if (!real) return undefined;
+  const stable = stableRuntime(file);
+  return trustedExecutable(stable) === real ? stable : real;
+}
+
 export function findBun(): string | undefined {
-  return findTrustedExecutable(process.platform === "win32" ? "bun.exe" : "bun");
+  const found = findTrustedExecutable(process.platform === "win32" ? "bun.exe" : "bun");
+  return found && trustedRuntime(found);
 }
 
 export function selfForm(modulePath: string): SelfForm {
@@ -172,7 +181,7 @@ function atomicCopy(source: string, target: string): void {
 export function pinSelf(ctx: SelfContext = currentContext()): Invocation {
   const form = selfForm(ctx.modulePath);
   if (form === "dev") return selfInvocation(ctx);
-  const runtime = form === "bundle" ? trustedExecutable(ctx.execPath) : ctx.execPath;
+  const runtime = form === "bundle" ? trustedRuntime(ctx.execPath) : ctx.execPath;
   if (!runtime) throw new Error("untrusted runtime; install secretgate with a trusted runtime outside the project");
   const [source, target] = form === "binary" ? [ctx.execPath, pinnedBinaryPath(ctx.home)] : [ctx.modulePath, pinnedBundlePath(ctx.home)];
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });

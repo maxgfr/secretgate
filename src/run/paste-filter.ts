@@ -3,7 +3,6 @@ const END = "\x1b[201~";
 
 export const MAX_PASTE = 4 * 1024 * 1024;
 export const PASTE_IDLE_MS = 3000;
-export const DISCARD_IDLE_MS = 2000;
 
 // Keep only the longest suffix that could become a marker on the next push.
 function partialMarker(text: string, marker: string): number {
@@ -21,7 +20,7 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
   let userEnter = false;
   let depth = 0;
   let released = "";
-  let releasedAt = 0;
+  let releasedStart = 0;
 
   function drop(): string {
     mode = "discard";
@@ -41,6 +40,7 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
   function reset(): void {
     mode = "normal";
     depth = 0;
+    releasedStart = 0;
     size = 0;
     pieces = [];
   }
@@ -48,7 +48,7 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
   function finish(): string {
     try {
       const text = pieces.join("");
-      return mode === "discard" ? "" : START + (text.includes("[allow-secret]") ? text : redact(text)) + END;
+      return mode === "discard" ? "" : START.slice(releasedStart) + (text.includes("[allow-secret]") ? text : redact(text)) + END;
     } catch {
       return "\x07";
     } finally {
@@ -60,10 +60,14 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
     push(chunk: string): string {
       userEnter = false;
       let data = pending + chunk;
-      if (released && Date.now() - releasedAt <= 1000) {
+      if (released) {
         const combined = released + data;
-        if (combined.startsWith(START)) data = combined;
-        else if (START.startsWith(combined)) {
+        if (combined.startsWith(START)) {
+          releasedStart = released.length;
+          mode = "paste";
+          depth = 1;
+          data = combined.slice(START.length);
+        } else if (START.startsWith(combined)) {
           pending = data;
           return "";
         }
@@ -123,7 +127,7 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
     },
     get releaseDelay(): number | undefined {
       if (mode !== "normal") return undefined;
-      if (released && pending && START.startsWith(released + pending)) return Math.max(0, 1000 - (Date.now() - releasedAt));
+      if (released) return undefined;
       return pending === "\x1b" ? 15 : pending === "\x1b[" ? 100 : undefined;
     },
     get hasHeldBytes(): boolean {
@@ -131,25 +135,14 @@ export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (t
     },
     release(): string {
       if (mode !== "normal") return "";
-      if (released && pending && START.startsWith(released + pending)) {
-        const tail = pending;
-        pending = "";
-        released = "";
-        return tail;
-      }
+      if (released) return "";
       if (pending !== "\x1b" && pending !== "\x1b[") return "";
       const out = pending;
       pending = "";
       released = out;
-      releasedAt = Date.now();
       return out;
     },
     expire(): string {
-      if (mode === "discard") {
-        pending = "";
-        reset();
-        return "";
-      }
       return mode === "paste" ? drop() : "";
     },
     flush(): string {

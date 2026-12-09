@@ -786,6 +786,34 @@ function cmdShellInit(args: string[], io: Io): number {
   return 0;
 }
 
+// Recognize literal source commands, including the usual conditional
+// "[ -f ~/.bashrc ] && . ~/.bashrc", without executing login scripts.
+function bashSourcesRc(profile: string, rc: string): boolean {
+  const text = readFileSync(profile, "utf8");
+  for (const line of text.split("\n")) {
+    // Split at unquoted command separators, not at punctuation in quoted
+    // arguments. Do not mistake e.g. echo "source ~/.bashrc" for wiring.
+    const commands = line.matchAll(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\;|&#]+)+|[#;|&]/g);
+    for (const [command] of commands) {
+      if (command === "#") break;
+      const m = /^\s*(?:then\s+)?(?:source|\.)[ \t]+(?:"([^"]+)"|'([^']+)'|([^\s;|&'"]+))(?=\s|$)/.exec(command);
+      if (!m) continue;
+      let path = m[1] ?? m[2] ?? m[3]!;
+      if (m[2] === undefined) {
+        if (m[3] !== undefined) path = path.replace(/^~(?=\/|$)/, homedir());
+        path = path.replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, homedir());
+      }
+      if (!isAbsolute(path)) continue;
+      try {
+        if (realpathSync(path) === realpathSync(rc)) return true;
+      } catch {
+        // A missing or unresolvable source is not wiring.
+      }
+    }
+  }
+  return false;
+}
+
 function wireShell(flags: AgentFlags, io: Io): boolean {
   if (!flags.shell) return true;
   const shell = loginShell();
@@ -796,11 +824,13 @@ function wireShell(flags: AgentFlags, io: Io): boolean {
   const path = flags.rc ?? rcPath(shell);
   try {
     const changed = installShell(shell, path);
-    if (shell === "bash" && !flags.rc) {
+    if (shell === "bash") {
       const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join(homedir(), name)).find(existsSync);
-      if (!profile || !/(?:^|[;\s])(?:source|\.)[ \t]+[^\n#]*\.bashrc/m.test(readFileSync(profile, "utf8").replace(/#.*$/gm, ""))) {
+      if (!profile || !bashSourcesRc(profile, path)) {
+        const source = flags.rc ? resolve(path) : "~/.bashrc";
+        const hint = flags.rc ? "Source the installed rc from your effective Bash login file." : "Add: [ -f ~/.bashrc ] && . ~/.bashrc";
         io.stderr(
-          `secretgate: ${profile ?? "No Bash login startup file"} does not source ~/.bashrc; the paste firewall is not active for login shells. Add: [ -f ~/.bashrc ] && . ~/.bashrc\n`,
+          `secretgate: ${profile ?? "No Bash login startup file"} does not source ${source}; the paste firewall is not active for login shells. ${hint}\n`,
         );
       }
     }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -451,4 +451,23 @@ describe("second review · redaction that does not settle fails closed on every 
     expect(result.content[0].text).toContain("secretgate withheld this tool output");
     await expect(hooks.prompt!({ sessionID: "u5", prompt: { text: stdout, files: [] } })).rejects.toThrow(/could not be scanned safely/);
   });
+});
+
+it("masks known copies in the prompt preview, pending JSON and replay", async () => {
+  scope(undefined);
+  const value = FAKE.genericSecret;
+  const prompt = `token = "${value}" then https://x.invalid/hooks/${value} and prefix${value}suffix`;
+  const submit = async (text: string) =>
+    JSON.parse((await handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "copies", cwd: proj, prompt: text }))).stdout);
+  const blocked = await submit(prompt);
+  expect(blocked.decision).toBe("block");
+  const placeholder = blocked.reason.match(/SECRETGATE_[a-f0-9]{12,16}/)![0];
+  const expected = prompt.replaceAll(value, placeholder);
+  expect(blocked.reason).toContain(expected);
+  expect(blocked.reason).not.toContain(value);
+  const pendingDir = join(home, "pending");
+  const pending = readFileSync(join(pendingDir, readdirSync(pendingDir)[0]!), "utf8");
+  expect(JSON.parse(pending).masked).toBe(expected);
+  expect(pending).not.toContain(value);
+  expect((await submit("go")).hookSpecificOutput.additionalContext).toContain(expected);
 });

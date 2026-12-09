@@ -43,6 +43,7 @@ async function transport() {
   const captured = join(scratch, "stdout");
   const raw = join(scratch, "raw");
   let child;
+  let stubbornPid;
   let screen = "";
   const terminal = {
     cols: 80,
@@ -58,7 +59,7 @@ async function transport() {
     writeFileSync(join(bin, "secretgate"), "#!/bin/sh\necho old version\n", { mode: 0o755 });
     const rc = join(scratch, ".zshrc");
     cli("install", "--shell", "--rc", rc);
-    assert(readFileSync(rc, "utf8").includes("'" + realpathSync(Bun.which("bun")) + "'"));
+    assert(readFileSync(rc, "utf8").includes("'" + Bun.which("bun") + "'"));
     assert.deepEqual(readFileSync(join(bin, "secretgate.mjs")), readFileSync(bundle));
     console.log("PASS shell install pins current bundle and absolute Bun");
 
@@ -110,7 +111,16 @@ async function transport() {
     screen = "";
     const script =
       'const fs=require("node:fs");process.stdin.setRawMode(true);process.stdin.on("data", b=>fs.appendFileSync(process.argv[1],b));console.log("ready "+process.env.SECRETGATE_RUN)';
-    child = Bun.spawn(["node", bundle, "run", "--", "node", "-e", script, raw], { cwd: scratch, env, terminal });
+    const codex = join(scratch, "codex");
+    writeFileSync(
+      codex,
+      `#!/bin/sh
+if [ "$1" = --help ]; then exit 0; fi
+exec "${node}" -e '${script}' "${raw}"
+`,
+      { mode: 0o755 },
+    );
+    child = Bun.spawn([node, bundle, "run", "--", codex, "acp"], { cwd: scratch, env, terminal });
     await waitFor(() => screen.includes("ready 1"), "Node to Bun PTY");
     child.terminal.write(paste);
     await waitFor(() => existsSync(raw) && readFileSync(raw, "utf8").includes(fake), "paused paste");
@@ -123,38 +133,67 @@ async function transport() {
     await waitFor(() => placeholder.test(recorded()), "delayed split paste masked after re-enable");
     assert(!recorded().includes(fake));
     assert.match(recorded(), /deploy with SECRETGATE_[a-f0-9]{12,16} please/);
+    const generic = "kQ9zX2mP7vB4wL8nR3tY6hG5jD1fC0";
+    const copies = `token = "${generic}" then https://x.invalid/hooks/${generic} and prefix${generic}suffix`;
+    for (const [prefix, delay] of [
+      ["\x1b", 150],
+      ["\x1b[", 1300],
+    ]) {
+      writeFileSync(raw, "");
+      child.terminal.write(prefix);
+      await waitFor(() => recorded() === prefix, "released opening prefix");
+      await pause(delay);
+      child.terminal.write("\x1b[200~".slice(prefix.length) + copies + "\x1b[201~");
+      await waitFor(() => recorded().endsWith("\x1b[201~"), "transformed delayed paste");
+      const token = recorded().match(placeholder)?.[0];
+      assert(token);
+      assert.equal(recorded(), "\x1b[200~" + copies.replaceAll(generic, token) + "\x1b[201~");
+    }
     writeFileSync(raw, "");
     child.terminal.write("\x1b[200~" + fake);
     await waitFor(() => recorded().includes("\x07"), "paste timeout", 5000);
-    child.terminal.write(fake);
-    await pause(2200);
-    child.terminal.write("done");
+    await pause(3100);
+    child.terminal.write(fake + "\x1b[201~done");
     await waitFor(() => recorded().includes("done"), "discarded paste tail and resumed keyboard");
     assert(!recorded().includes(fake));
     console.log("PASS wrapper Node fallback, live pause, split marker, timeout and discard");
     child.kill("SIGTERM");
     await child.exited;
     child.terminal.close();
-    screen = "";
-    child = Bun.spawn(["bun", bundle, "run", "--", "node", "-e", script, raw], { cwd: scratch, env, terminal });
-    await waitFor(() => screen.includes("ready 1"), "PTY ready before hangup");
-    child.kill("SIGHUP");
-    await Promise.race([child.exited, pause(3000)]);
-    assert.notEqual(child.exitCode, null, "wrapper did not exit on hangup");
-    child.terminal.close();
-    console.log("PASS wrapper hangup");
-    screen = "";
-    child = Bun.spawn(["bun", bundle, "run", "--", "node", "-e", script, raw], { cwd: scratch, env, terminal });
-    await waitFor(() => screen.includes("ready 1"), "PTY ready before terminal close");
-    child.terminal.close();
-    await Promise.race([child.exited, pause(3000)]);
-    assert.notEqual(child.exitCode, null, "wrapper did not exit when the terminal closed");
-    console.log("PASS wrapper terminal close");
+    const stubborn = 'process.on("SIGHUP", () => {}); process.on("SIGTERM", () => {}); console.log("ready " + process.pid); setInterval(() => {}, 1000)';
+    for (const [runtime, action] of [
+      ["bun", "SIGHUP"],
+      ["node", "SIGTERM"],
+      ["bun", "close"],
+    ]) {
+      screen = "";
+      child = Bun.spawn([runtime, bundle, "run", "--", "node", "-e", stubborn], { cwd: scratch, env, terminal });
+      await waitFor(() => /ready \d+/.test(screen), "PTY ready before shutdown");
+      stubbornPid = Number(screen.match(/ready (\d+)/)[1]);
+      if (action === "close") child.terminal.close();
+      else child.kill(action);
+      await Promise.race([child.exited, pause(3000)]);
+      assert.notEqual(child.exitCode, null, "wrapper did not exit on " + action);
+      await waitFor(
+        () => {
+          try {
+            process.kill(stubbornPid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        "stubborn child killed on " + action,
+        1000,
+      );
+      stubbornPid = undefined;
+      if (action !== "close") child.terminal.close();
+      console.log("PASS wrapper bounded shutdown on " + action);
+    }
 
     // Literal alias assignments must not replace the Codex executable with
     // env: the private-server flag must still be applied by the PTY wrapper.
     screen = "";
-    const codex = join(scratch, "codex");
     writeFileSync(codex, '#!/bin/sh\nif [ "$1" = --help ]; then echo --no-daemon; exit; fi\nprintf "%s %s\\n" "$MODE" "$1"\n', { mode: 0o755 });
     child = Bun.spawn(["bun", bundle, "run", "--env", "MODE={dev}", "--", codex], { cwd: scratch, env, terminal });
     assert.equal(await child.exited, 0);
@@ -162,6 +201,11 @@ async function transport() {
     assert(screen.includes("{dev} --no-daemon"));
     console.log("PASS wrapper alias assignments preserve private Codex mode");
   } finally {
+    if (stubbornPid) {
+      try {
+        process.kill(stubbornPid, "SIGKILL");
+      } catch {}
+    }
     if (child && child.exitCode === null) {
       child.kill("SIGTERM");
       await Promise.race([child.exited, pause(2000)]);

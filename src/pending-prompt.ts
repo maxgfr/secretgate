@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from "node:fs
 import { join } from "node:path";
 import { writeFileAtomic } from "./fs-atomic.js";
 import { signalPendingPrompt } from "./run/signal.js";
-import { redactText } from "./redact.js";
+import { redactTextSafely } from "./redact.js";
 import { SCAN_DEADLINE_MS } from "./hooks/scan-budget.js";
 import { Vault, defaultVaultHome } from "./vault/vault.js";
 
@@ -19,7 +19,7 @@ export function savePendingPrompt(session: string, prompt: string, automatic = t
   mkdirSync(join(defaultVaultHome(), "pending"), { recursive: true, mode: 0o700 });
   writeFileAtomic(
     pendingPath(session),
-    JSON.stringify({ masked: redactText(prompt, new Vault(), "prompt:pending", { deadlineMs: SCAN_DEADLINE_MS }).text, createdAt: Date.now() }),
+    JSON.stringify({ masked: redactTextSafely(prompt, new Vault(), "prompt:pending", { deadlineMs: SCAN_DEADLINE_MS }).text, createdAt: Date.now() }),
     0o600,
   );
   return automatic && signalPendingPrompt(session);

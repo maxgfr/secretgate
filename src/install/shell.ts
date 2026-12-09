@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { rewriteFileAtomic, writeFileAtomic } from "../fs-atomic.js";
@@ -14,6 +14,7 @@ import {
   selfForm,
   selfInvocation,
   trustedExecutable,
+  trustedRuntime,
 } from "../self.js";
 import { defaultVaultHome } from "../vault/vault.js";
 
@@ -101,7 +102,7 @@ export function shellInit(shell: Shell): string {
   const form = selfForm(currentContext().modulePath);
   const invocation = form === "dev" ? shellInvocation(selfInvocation()) : runningInvocation();
   if (form === "bundle") {
-    const runtime = trustedExecutable(invocation.file);
+    const runtime = trustedRuntime(invocation.file);
     if (!runtime) throw new Error("untrusted shell runtime");
     invocation.file = runtime;
   }
@@ -151,16 +152,38 @@ function withoutBlock(text: string): string {
   );
 }
 
-function readRc(path: string): string {
+interface RcSnapshot {
+  text: string;
+  mtime?: number;
+  size?: number;
+  ino?: number;
+  dev?: number;
+}
+
+function snapshotRc(path: string): RcSnapshot {
   try {
-    return readFileSync(path).toString("latin1");
+    const fd = openSync(path, "r");
+    try {
+      const { mtimeMs: mtime, size, ino, dev } = fstatSync(fd);
+      return { text: readFileSync(fd).toString("latin1"), mtime, size, ino, dev };
+    } finally {
+      closeSync(fd);
+    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("dangling rc symlink; repair the target before installing");
-      return "";
+      return { text: "" };
     }
     throw err;
   }
+}
+
+function readRc(path: string): string {
+  return snapshotRc(path).text;
+}
+
+function sameRc(a: RcSnapshot, b: RcSnapshot): boolean {
+  return a.text === b.text && a.mtime === b.mtime && a.size === b.size && a.ino === b.ino && a.dev === b.dev;
 }
 
 export function shellWired(path: string): boolean {
@@ -169,11 +192,11 @@ export function shellWired(path: string): boolean {
 }
 
 export function installShell(shell: Shell, path: string): boolean {
-  const original = readRc(path);
-  const rest = withoutBlock(original);
+  let original = snapshotRc(path);
+  withoutBlock(original.text);
   const pinned = pinSelf();
   const form = selfForm(currentContext().modulePath);
-  const bun = process.versions.bun ? trustedExecutable(process.execPath) : findBun();
+  const bun = process.versions.bun ? trustedRuntime(process.execPath) : findBun();
   const candidates =
     form === "dev" ? invocations(pinned).filter((inv) => inv !== pinned) : form === "bundle" ? (bun ? [{ file: bun, args: pinned.args }] : []) : [pinned];
   const inv = candidates.find((candidate) => {
@@ -188,23 +211,32 @@ export function installShell(shell: Shell, path: string): boolean {
     );
   });
   if (!inv) throw new Error("no Bun-capable secretgate program supports shell-init");
-  const separator = rest && !rest.endsWith("\n");
-  const next =
-    rest +
-    (separator ? "\n" : "") +
-    START +
-    "\n" +
-    (separator ? SEPARATOR_NOTE + "\n" : "") +
-    'eval "$(' +
-    Buffer.from(prefix(inv), "utf8").toString("latin1") +
-    " shell-init " +
-    shell +
-    ')"\n' +
-    END +
-    "\n";
-  recordRc(path, true);
-  if (next !== original) rewriteFileAtomic(path, Buffer.from(next, "latin1"));
-  return next !== original;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rest = withoutBlock(original.text);
+    const separator = rest && !rest.endsWith("\n");
+    const next =
+      rest +
+      (separator ? "\n" : "") +
+      START +
+      "\n" +
+      (separator ? SEPARATOR_NOTE + "\n" : "") +
+      'eval "$(' +
+      Buffer.from(prefix(inv), "utf8").toString("latin1") +
+      " shell-init " +
+      shell +
+      ')"\n' +
+      END +
+      "\n";
+    const latest = snapshotRc(path);
+    if (!sameRc(original, latest)) {
+      original = latest;
+      continue;
+    }
+    if (next !== original.text) rewriteFileAtomic(path, Buffer.from(next, "latin1"));
+    recordRc(path, true);
+    return next !== original.text;
+  }
+  throw new Error("rc file changed concurrently; no changes written, retry installation");
 }
 
 export function uninstallShell(path: string): boolean {

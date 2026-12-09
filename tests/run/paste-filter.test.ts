@@ -1,8 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { redactText } from "../../src/redact.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { redactText, redactTextSafely } from "../../src/redact.js";
 import { createPasteFilter } from "../../src/run/paste-filter.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -121,22 +121,47 @@ it("drops malformed and expired pastes and discards their remaining bytes", () =
 });
 
 it.each([
-  ["\x1b", 30],
-  ["\x1b[", 150],
-])("recognizes a delayed opening marker after releasing %j", async (prefix, ms) => {
-  const filter = createPasteFilter({ redact: () => "masked" });
-  expect(filter.push(prefix)).toBe("");
-  await new Promise((r) => setTimeout(r, ms));
-  expect(filter.release()).toBe(prefix);
-  expect(filter.push(START.slice(prefix.length) + FAKE.githubPat + END)).toBe(paste("masked"));
+  ["\x1b", 150],
+  ["\x1b[", 1300],
+])("recognizes a delayed opening marker after releasing %j (%i ms)", (prefix, ms) => {
+  vi.useFakeTimers();
+  try {
+    const redact = vi.fn(() => "masked");
+    const filter = createPasteFilter({ redact });
+    expect(filter.push(prefix)).toBe("");
+    vi.advanceTimersByTime(filter.releaseDelay!);
+    const released = filter.release();
+    expect(released).toBe(prefix);
+    vi.advanceTimersByTime(ms);
+    const rest = filter.push(START.slice(prefix.length) + FAKE.githubPat + END);
+    expect(redact).toHaveBeenCalledExactlyOnceWith(FAKE.githubPat);
+    expect(released + rest).toBe(paste("masked"));
+  } finally {
+    vi.useRealTimers();
+  }
 });
-it("recovers after discard silence without a closing marker", () => {
-  const filter = createPasteFilter({ redact: (s) => s });
-  expect(filter.push(START + FAKE.githubPat)).toBe("");
-  expect(filter.expire()).toBe("\x07");
-  expect(filter.push("tail")).toBe("");
-  expect(filter.expire()).toBe("");
-  expect(filter.push("next")).toBe("next");
+it("discards a stalled paste until END, regardless of silence", () => {
+  vi.useFakeTimers();
+  try {
+    const filter = createPasteFilter({ redact: (s) => s });
+    expect(filter.push(START + FAKE.genericSecret)).toBe("");
+    vi.advanceTimersByTime(3000);
+    expect(filter.expire()).toBe("\x07");
+    vi.advanceTimersByTime(3000);
+    expect(filter.expire()).toBe("");
+    expect(filter.push("tail" + END)).toBe("");
+    expect(filter.push("next")).toBe("next");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("masks known copies in a complete paste", () => {
+  const value = FAKE.genericSecret;
+  const redact = (s: string) => redactTextSafely(s, new Vault(home), "run:paste").text;
+  const input = `token = "${value}" then https://x.invalid/hooks/${value} and prefix${value}suffix`;
+  const output = createPasteFilter({ redact }).push(paste(input));
+  const placeholder = output.match(/SECRETGATE_[a-f0-9]{12,16}/)![0];
+  expect(output).toBe(paste(input.replaceAll(value, placeholder)));
 });
 it("allows an explicit one-off paste bypass", () => {
   const filter = createPasteFilter({ redact: () => "masked" });

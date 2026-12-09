@@ -158,6 +158,8 @@ past the agent's timeout (which would otherwise fail open).
 | Claude Code failed tool calls | the output of a failed call cannot be redacted, only withheld by stopping (seen on Claude Code 2.1.263 and 2.1.323) | the turn stops before the request and the session is closed, because its transcript holds the raw output: start a fresh one. A false positive stops the turn too — `secretgate allow` the value, or pause with `/secretgate off` before running such a command. The hook behind it (`PostToolBatch`) is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
 | Codex failed/unsupported tool output | `PostToolUse` only fires for successful supported tools; native output rewrite remains unsupported | Bash/apply_patch and successful MCP/local-function results are block-and-replace protected; an MCP result marked as an error can still bypass the post hook |
 | Host local prompt history | typed (not pasted) and unwrapped prompts can be saved before hooks in Codex `history.jsonl` and OpenCode `prompt-history.jsonl` (and Claude Code `history.jsonl`) | paste instead of typing secrets under the wrapper; Codex users can also set `history.persistence = "none"` |
+| A value pasted alone after typing its key context (e.g. `api_key = "` then paste) | the paste filter sees only the value, so contextual detection happens at submit time; the raw value appears in the composer and host history | the prompt hook blocks or auto-resends the masked prompt before it reaches the model; paste the key and value together to mask before the composer |
+| Nested agent auto-resend | a nested agent launched under the same wrapper and blocked within 5 seconds of your Enter can cause the wrapper to submit a harmless `go` to the foreground conversation | the nested session’s pending prompt is not replayed into the foreground session |
 | Codex local telemetry/logs | block-and-replace changes the model-visible result, not Codex's local logging copy | the raw result stays local; protect access to Codex logs and telemetry configuration |
 | Low-entropy secrets (`password: hunter2`) | indistinguishable from prose without huge false positives | catches strong/quoted passwords; use a real password manager |
 | Values the text itself declares public | a value whose own name says "public key" and names no credential (`public_key_pwd` is still flagged); a "value" that is its own variable name; a whole Stripe `pk_live_`/`pk_test_` key under a name that says public or publishable; a GitHub token with one character eight times in a row | dropped only where the text makes it certain. What a value merely looks like (dictionary words, a masked middle, an `EXAMPLE` suffix) or is used for (a cache key, a fingerprint) never exempts it: a false redaction is restored locally, a miss is a leak ([measurement](https://github.com/maxgfr/skycmd/blob/main/docs/secretgate-model-comparison.md)) |
@@ -192,14 +194,16 @@ pastes are unchanged; an oversized (over 4 MiB), incomplete or unscannable
 paste is dropped with a bell. Arguments and piped stdin are masked too, so
 headless commands such as `claude -p` and `codex exec` get the masked text.
 An unterminated paste is discarded; the wrapper recovers at the closing
-marker, after two seconds of input silence, or when you press Ctrl-C.
+marker or when you press Ctrl-C. A paste that stalls for three seconds is
+dropped; silence never releases the remaining paste bytes.
 A paste containing `[allow-secret]` is forwarded unmasked, just like the
 typed one-off bypass.
 
 Non-TTY stdin is buffered to EOF (up to 4 MiB) and scanned as a whole.
-Machine protocol modes pass stdin through untouched: Claude
-`--input-format stream-json` (or `--input-format=stream-json`), and
-Codex/OpenCode `app-server`, `mcp`, `mcp-server`, and `acp` subcommands.
+With non-TTY stdin, machine protocol modes pass stdin through untouched
+(regardless of executable name): `--input-format stream-json` (or
+`--input-format=stream-json`), or any argument equal to `app-server`,
+`mcp`, `mcp-server`, or `acp`. Interactive terminal runs retain the paste filter.
 A TTY stdin with redirected stdout uses plain execution (headless prompts via
 argv are still masked); redirecting only stderr retains the PTY, whose child
 stdout and stderr share the terminal output.

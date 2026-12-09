@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -174,12 +174,16 @@ it.each(["SIGTERM", "SIGHUP", "SIGINT"] as const)("forwards %s and waits for the
   }
 });
 
-it("does not wait for EOF or mask machine-protocol stdin", async () => {
-  const command = join(home, "claude");
+it.each([
+  ["codex", ["--add-dir", ".", "app-server"]],
+  ["claudfeine", ["-p", "--input-format", "stream-json"]],
+  ["claude", ["--input-format=stream-json"]],
+] as const)("does not wait for EOF or mask machine-protocol stdin for %s %j", async (name, args) => {
+  const command = join(home, name);
   writeFileSync(command, `#!/bin/sh\nexec "${process.execPath}" -e 'process.stdin.once("data", b => { process.stdout.write(b); process.exit(0); })'\n`, {
     mode: 0o755,
   });
-  const child = spawn(process.execPath, [bundle, "run", "--", command, "--input-format=stream-json"], { stdio: "pipe", env: process.env });
+  const child = spawn(process.execPath, [bundle, "run", "--", command, ...args], { stdio: "pipe", env: process.env });
   let output = "";
   child.stdout.on("data", (b) => {
     output += b.toString();
@@ -196,7 +200,40 @@ it("does not wait for EOF or mask machine-protocol stdin", async () => {
   }
 });
 
-it("does not mistake an ordinary CLI prompt for a protocol subcommand", () => {
-  expect(machineProtocol("codex", ["exec", "mcp"])).toBe(false);
-  expect(machineProtocol("codex", ["--", "mcp"])).toBe(false);
+it("recognizes protocol markers anywhere in argv", () => {
+  expect(machineProtocol("codex", ["exec", "mcp"])).toBe(true);
+  expect(machineProtocol("codex", ["--", "mcp"])).toBe(true);
+});
+
+it("rejects reserved environment names without spawning", async () => {
+  const io = capture();
+  expect(await runWrapped(["--env", "SECRETGATE_TEST=1", "--", ...echo(output, false)], io)).toBe(2);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("SECRETGATE_"));
+  expect(existsSync(output)).toBe(false);
+});
+
+it("refuses a PEM split over three arguments", async () => {
+  const io = capture();
+  expect(await runWrapped([...echo(output, false), ...FAKE.privateKey.split("\n")], io)).toBe(1);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("a secret spans several arguments; pass it as one argument or via a file"));
+  expect(existsSync(output)).toBe(false);
+});
+
+it("bounds shutdown when the plain child ignores SIGHUP", async () => {
+  const { child, exited, stdout } = realChild('process.on("SIGHUP", () => {}); console.log("ready " + process.pid); setInterval(() => {}, 1000);');
+  let pid: number | undefined;
+  try {
+    child.stdin.end();
+    await vi.waitFor(() => expect(stdout()).toMatch(/ready \d+/), { timeout: 3000 });
+    pid = Number(stdout().match(/ready (\d+)/)![1]);
+    child.kill("SIGHUP");
+    expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 2700))])).toBe(137);
+    expect(() => process.kill(pid!, 0)).toThrow();
+  } finally {
+    if (pid)
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
+    child.kill("SIGKILL");
+  }
 });

@@ -3590,7 +3590,7 @@ import { basename as basename6, relative as relative4, resolve as resolve7 } fro
 
 // src/install/shell.ts
 import { spawnSync } from "child_process";
-import { existsSync as existsSync3, lstatSync as lstatSync2, mkdirSync as mkdirSync5, readFileSync as readFileSync5 } from "fs";
+import { closeSync as closeSync3, existsSync as existsSync3, fstatSync, lstatSync as lstatSync2, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync5 } from "fs";
 import { homedir as homedir6 } from "os";
 import { basename as basename4, join as join7, resolve as resolve5 } from "path";
 
@@ -9066,7 +9066,7 @@ function expandCopies(text, detected, seeds = detected, budget = () => {
   );
   const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(
-    "(?<![A-Za-z0-9_+/=-])(?:" + [...unique.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join("|") + ")(?![A-Za-z0-9_+/=-])",
+    "(?<![A-Za-z0-9_])(?:" + [...unique.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join("|") + ")(?![A-Za-z0-9_])",
     "g"
   );
   const added = [];
@@ -9088,7 +9088,10 @@ function expandCopies(text, detected, seeds = detected, budget = () => {
   budget();
   return [...ordered, ...added].sort((a, b) => a.start - b.start);
 }
-function redactText(text, vault, source, cfg = {}, extra) {
+function redactTextSafely(text, vault, source, cfg = {}) {
+  return redactText(text, vault, source, cfg, void 0, true);
+}
+function redactText(text, vault, source, cfg = {}, extra, protectCopies = false) {
   let deadline = cfg.deadlineMs !== void 0 ? performance.now() + cfg.deadlineMs : void 0;
   const scanNow = (t) => scan(t, { ...cfg, pragmas: cfg.pragmas ?? false, ...deadline !== void 0 ? { deadlineMs: deadline - performance.now() } : {} });
   const ruleFindings = scanNow(text);
@@ -9112,6 +9115,7 @@ function redactText(text, vault, source, cfg = {}, extra) {
   findings = expand(text, findings);
   if (findings.length === 0) return { text, findings, replaced: [] };
   const replaced = [];
+  const known = /* @__PURE__ */ new Map();
   let current = text;
   let found = findings;
   for (let round = 0; found.length > 0 && round < MAX_ROUNDS; round++) {
@@ -9123,16 +9127,51 @@ function redactText(text, vault, source, cfg = {}, extra) {
       pieces.push(current.slice(at, f.start), placeholders[i]);
       at = f.end;
       replaced.push({ placeholder: placeholders[i], ruleId: f.ruleId });
+      if (protectCopies && f.secret.length >= 6) known.set(f.secret, placeholders[i]);
     });
     pieces.push(current.slice(at));
     current = pieces.join("");
     found = expand(current, scanNow(current));
   }
   if (found.length > 0) throw new RedactionUnsettledError();
+  if (protectCopies) {
+    const checkBudget = () => {
+      if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
+    };
+    for (const [secret, placeholder] of [...known].sort(([a], [b]) => b.length - a.length)) {
+      checkBudget();
+      if (!current.includes(secret)) continue;
+      const parts = [];
+      let at = 0;
+      for (const m of current.matchAll(PLACEHOLDER_RE)) {
+        parts.push(
+          current.slice(at, m.index).replaceAll(secret, () => placeholder),
+          m[0]
+        );
+        at = m.index + m[0].length;
+      }
+      parts.push(current.slice(at).replaceAll(secret, () => placeholder));
+      current = parts.join("");
+    }
+    const protectedSpans = [...current.matchAll(PLACEHOLDER_RE)];
+    for (const secret of known.keys()) {
+      checkBudget();
+      let at = current.indexOf(secret);
+      let i = 0;
+      while (at !== -1) {
+        checkBudget();
+        while (protectedSpans[i] && protectedSpans[i].index + protectedSpans[i][0].length <= at) i++;
+        const span = protectedSpans[i];
+        if (!span || span.index > at || span.index + span[0].length < at + secret.length) throw new RedactionUnsettledError();
+        at = current.indexOf(secret, at + 1);
+      }
+    }
+    if (scanNow(current).length) throw new RedactionUnsettledError();
+  }
   return { text: current, findings, replaced };
 }
 function redactReason(prompt, reason, vault, deadlineMs) {
-  const whole = redactText(prompt, vault, "prompt:reason", { deadlineMs });
+  const whole = redactTextSafely(prompt, vault, "prompt:reason", { deadlineMs });
   const rendered = redactText(reason, vault, "prompt:reason", { deadlineMs }, (text, found) => expandCopies(text, found, whole.findings)).text;
   if (whole.findings.some((f) => rendered.includes(f.secret)))
     return "secretgate: scope or sensitive-path block; prompt blocked or attachment was removed (credential-bearing details withheld)";
