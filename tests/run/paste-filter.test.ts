@@ -1,0 +1,90 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { redactText } from "../../src/redact.js";
+import { createPasteFilter } from "../../src/run/paste-filter.js";
+import { Vault } from "../../src/vault/vault.js";
+import { FAKE } from "../fixtures/fake-tokens.js";
+
+const START = "\x1b[200~";
+const END = "\x1b[201~";
+const paste = (text: string) => START + text + END;
+let home: string;
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "secretgate-paste-"));
+});
+afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+describe("paste filter", () => {
+  it("redacts a paste split at every offset, including both markers", () => {
+    const vault = new Vault(home);
+    const redact = (text: string) => redactText(text, vault, "run:paste").text;
+    const input = paste(`🔑 token=${FAKE.githubPat}\n`);
+    const expected = createPasteFilter({ redact }).push(input);
+    expect(expected).toMatch(/SECRETGATE_[0-9a-f]{12,16}/);
+    expect(expected).not.toContain(FAKE.githubPat);
+    for (let i = 0; i <= input.length; i++) {
+      const filter = createPasteFilter({ redact });
+      expect(filter.push(input.slice(0, i)) + filter.push(input.slice(i)) + filter.flush()).toBe(expected);
+    }
+    const filter = createPasteFilter({ redact });
+    expect([...input].map((char) => filter.push(char)).join("") + filter.flush()).toBe(expected);
+  });
+
+  it("handles two pastes in a single chunk", () => {
+    const filter = createPasteFilter({ redact: (s) => s.toUpperCase() });
+    expect(filter.push("x" + paste("one") + "y" + paste("two") + "z")).toBe("x" + paste("ONE") + "y" + paste("TWO") + "z");
+  });
+
+  it("passes keystrokes immediately, buffering only a possible opening marker", () => {
+    const filter = createPasteFilter({ redact: (s) => s });
+    expect(filter.push("a\x03b\x1b[20")).toBe("a\x03b");
+    expect(filter.push("0~private")).toBe("");
+    expect(filter.push(END + "c")).toBe(paste("private") + "c");
+    expect(filter.push("d")).toBe("d");
+  });
+
+  it("passes other escape sequences unchanged", () => {
+    const filter = createPasteFilter({
+      redact: () => {
+        throw new Error("not a paste");
+      },
+    });
+    expect(filter.push("\x1b[")).toBe("");
+    expect(filter.push("A\x1b[201~\x1b[200x")).toBe("\x1b[A\x1b[201~\x1b[200x");
+    expect(filter.push("\x1b")).toBe("");
+    expect(filter.flush()).toBe("\x1b");
+  });
+
+  it("drops a failed scan and continues with the next paste", () => {
+    const filter = createPasteFilter({
+      redact: (s) => {
+        if (s === FAKE.githubPat) throw new Error("failed");
+        return s;
+      },
+    });
+    expect(filter.push(paste(FAKE.githubPat) + "x" + paste("clean"))).toBe("\x07x" + paste("clean"));
+  });
+
+  it("drops oversized pastes, including a split end marker", () => {
+    const filter = createPasteFilter({ redact: (s) => s, maxPaste: 4 });
+    expect(filter.push(START + "éé")).toBe("");
+    expect(filter.push("a" + END.slice(0, 4))).toBe("");
+    expect(filter.push(END.slice(4) + "x" + paste("éé"))).toBe("\x07x" + paste("éé"));
+  });
+
+  it("forwards a clean paste byte-identically", () => {
+    const text = paste("hello\nこんにちは 🌍\x1b[A");
+    const filter = createPasteFilter({ redact: (s) => redactText(s, new Vault(home), "run:paste").text });
+    expect(filter.push(text)).toBe(text);
+  });
+
+  it("drops an unterminated paste at EOF and resets", () => {
+    const filter = createPasteFilter({ redact: (s) => s });
+    expect(filter.push(START + FAKE.githubPat + END.slice(0, 4))).toBe("");
+    expect(filter.flush()).toBe("\x07");
+    expect(filter.flush()).toBe("");
+    expect(filter.push("next")).toBe("next");
+  });
+});

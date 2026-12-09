@@ -1,0 +1,74 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { addPause } from "../../src/disable.js";
+import { runWrapped } from "../../src/run/run.js";
+import { Vault } from "../../src/vault/vault.js";
+import { FAKE } from "../fixtures/fake-tokens.js";
+
+let home: string;
+let output: string;
+const echo = (file: string, read: boolean) => [
+  process.execPath,
+  "-e",
+  `const fs = require("node:fs"); fs.writeFileSync(process.argv[1], JSON.stringify({args: process.argv.slice(2), input: ${read ? 'fs.readFileSync(0, "utf8")' : '""'}}))`,
+  file,
+];
+const capture = (stdin = "") => ({ stdout: vi.fn(), stderr: vi.fn(), stdin: async () => stdin });
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "secretgate-run-"));
+  output = join(home, "child.json");
+  vi.stubEnv("SECRETGATE_HOME", home);
+  vi.stubEnv("SECRETGATE_DISABLE", "0");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe("run", () => {
+  it("masks arguments and stdin before spawning a real child", async () => {
+    const io = capture(`token=${FAKE.githubPat}\n`);
+    expect(await runWrapped(["--", ...echo(output, true), FAKE.githubPat, "plain"], io)).toBe(0);
+    const child = JSON.parse(readFileSync(output, "utf8"));
+    expect(child.args[0]).toMatch(/^SECRETGATE_[0-9a-f]{12,16}$/);
+    expect(child.args[1]).toBe("plain");
+    expect(child.input).toBe(`token=${child.args[0]}\n`);
+    expect(new Vault().secretFor(child.args[0])).toBe(FAKE.githubPat);
+    expect(new Vault().list()[0]?.sources).toEqual(["run:argv", "run:stdin"]);
+    expect(io.stderr).toHaveBeenCalledExactlyOnceWith("secretgate run: masked 1 secret(s) in arguments\n");
+  });
+
+  it.each(["env", "path"])("leaves arguments untouched when disabled by %s", async (scope) => {
+    if (scope === "env") vi.stubEnv("SECRETGATE_DISABLE", "1");
+    else addPause({ scope: "path", target: process.cwd(), minutes: null });
+    const io = capture();
+    expect(await runWrapped([...echo(output, false), FAKE.githubPat], io)).toBe(0);
+    expect(JSON.parse(readFileSync(output, "utf8")).args).toEqual([FAKE.githubPat]);
+    expect(new Vault().list()).toEqual([]);
+    expect(io.stderr).not.toHaveBeenCalled();
+  });
+
+  it("ignores a session-specific pause because it precedes the agent session", async () => {
+    addPause({ scope: "session", target: "s1", minutes: null, cwd: process.cwd() });
+    const io = capture();
+    expect(await runWrapped([...echo(output, true), FAKE.githubPat], io)).toBe(0);
+    expect(JSON.parse(readFileSync(output, "utf8")).args[0]).toMatch(/^SECRETGATE_/);
+  });
+
+  it("does not start the child when stdin cannot be scanned", async () => {
+    const io = capture("x".repeat(4 * 1024 * 1024 + 1));
+    expect(await runWrapped(echo(output, true), io)).toBe(1);
+    expect(existsSync(output)).toBe(false);
+    expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("command not started"));
+  });
+
+  it("reports a missing command and missing usage", async () => {
+    const io = capture();
+    expect(await runWrapped(["secretgate-missing-command-test"], io)).toBe(127);
+    expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("command not found"));
+    expect(await runWrapped(["--"], io)).toBe(2);
+  });
+});

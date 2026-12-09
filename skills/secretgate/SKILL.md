@@ -55,6 +55,17 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
 
 ## Everyday behavior
 
+- For one-step masking of terminal pastes in all three agents, the user can
+  launch `secretgate run -- claude` (or `codex` / `opencode`). The standalone
+  binary masks bracketed pastes before the agent sees them; arguments and piped
+  stdin are masked too. With the user's approval, `secretgate init --shell`
+  adds shell wrapper functions through the rc file, preserving executable
+  aliases. Keep the hooks installed for placeholder restoration. Typed secrets
+  still rely on the prompt hook. Images and direct clipboard reads are not
+  covered; the Node bundle lacks interactive paste masking. Session pauses do
+  not affect the wrapper; use `SECRETGATE_DISABLE=1` or `disable --project`
+  before launching instead.
+
 - Claude Code/Codex prompts containing detected secrets are blocked with a
   masked copy. The user can type `go` or `.` in the same session to send that
   copy within 30 minutes; any other prompt discards it. Without a session ID,

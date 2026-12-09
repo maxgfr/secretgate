@@ -1,0 +1,115 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { run } from "../src/cli.js";
+
+let home: string;
+let pinned: string;
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "secretgate-shell-"));
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("SECRETGATE_HOME", home);
+  vi.stubEnv("SHELL", "/bin/zsh");
+  mkdirSync(join(home, "bin"));
+  pinned = join(home, "bin", "secretgate");
+  writeFileSync(pinned, '#!/bin/sh\nprintf "<%s>\\n" "$@"\n', { mode: 0o755 });
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(home, { recursive: true, force: true });
+});
+
+function capture() {
+  const out: string[] = [];
+  return { io: { stdout: (s: string) => out.push(s), stderr: vi.fn() }, text: () => out.join("") };
+}
+
+describe("shell wrappers", () => {
+  it.each(["bash", "zsh"])("prints and runs %s wrappers, preserving aliases", async (shell) => {
+    const { io, text } = capture();
+    expect(await run(["shell-init", shell], io)).toBe(0);
+    expect(text()).toContain(pinned);
+    expect(text()).toContain("run --");
+    expect(text()).toContain("command -v");
+    for (const name of ["claude", "codex", "opencode"]) expect(text()).toContain(name);
+    // Isolate PATH from agents installed on the developer's machine.
+    for (const name of ["claudfeine", "codex"]) writeFileSync(join(home, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
+    const script = join(home, "wrappers");
+    writeFileSync(script, text());
+    const executable = "/bin/" + shell;
+    if (!existsSync(executable)) return;
+    const actual = execFileSync(
+      executable,
+      [
+        "-c",
+        `
+      ${shell === "bash" ? "shopt -s expand_aliases" : ""}
+      alias claude='claudfeine --flag "two words"'
+      source "$1"
+      source "$1"
+      claude "hello world"
+      codex test
+      if command -v opencode >/dev/null; then exit 9; fi
+    `,
+        shell,
+        script,
+      ],
+      { env: { ...process.env, PATH: join(home, "bin") }, encoding: "utf8" },
+    );
+    expect(actual).toBe("<run>\n<-->\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
+  });
+
+  it.each(["alias claude=claudfeine\n", "alias claude=claudfeine", ""])("installs idempotently and removes only the block (%j)", async (original) => {
+    const rc = join(home, "custom rc");
+    writeFileSync(rc, original);
+    chmodSync(rc, 0o600);
+    const { io } = capture();
+    expect(await run(["init", "--shell", "--rc", rc], io)).toBe(0);
+    const installed = readFileSync(rc, "utf8");
+    expect(installed.startsWith(original)).toBe(true);
+    expect(installed).toContain("# >>> secretgate shell >>>");
+    expect(installed).toContain(`eval "$('${pinned}' shell-init zsh)"`);
+    expect(await run(["install", "--shell", "--rc", rc], io)).toBe(0);
+    expect(readFileSync(rc, "utf8")).toBe(installed);
+    const status = capture();
+    expect(await run(["status", "--rc", rc], status.io)).toBe(0);
+    expect(status.text()).toContain(`shell     paste firewall wired in ${rc}`);
+    expect(await run(["uninstall", "--shell", "--rc", rc], io)).toBe(0);
+    expect(readFileSync(rc, "utf8")).toBe(original);
+    expect(statSync(rc).mode & 0o777).toBe(0o600);
+  });
+
+  it("moves an existing block after newer aliases without changing their bytes", async () => {
+    const rc = join(home, ".zshrc");
+    const before = "alias claude=claudfeine\n";
+    const after = "alias codex=codexfeine\n";
+    writeFileSync(rc, before + "# >>> secretgate shell >>>\nold command\n# <<< secretgate shell <<<\n" + after);
+    const { io } = capture();
+    expect(await run(["init", "--shell"], io)).toBe(0);
+    expect(readFileSync(rc, "utf8").startsWith(before + after + "# >>> secretgate shell >>>")).toBe(true);
+    const status = capture();
+    vi.stubEnv("SECRETGATE_RUN", "1");
+    expect(await run(["status"], status.io)).toBe(0);
+    expect(status.text()).toContain("this session runs under the paste firewall");
+    expect(await run(["uninstall", "--shell"], io)).toBe(0);
+    expect(readFileSync(rc, "utf8")).toBe(before + after);
+  });
+
+  it("writes through a dotfile symlink and removes it with uninstall --all", async () => {
+    const target = join(home, "dotfile");
+    const rc = join(home, ".zshrc");
+    writeFileSync(target, "alias codex=codexfeine\n");
+    symlinkSync(target, rc);
+    const { io } = capture();
+    expect(await run(["install", "--shell"], io)).toBe(0);
+    expect(lstatSync(rc).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toContain("# >>> secretgate shell >>>");
+    vi.stubEnv("CODEX_HOME", join(home, "codex"));
+    vi.stubEnv("OPENCODE_CONFIG_DIR", join(home, "opencode"));
+    expect(await run(["uninstall", "--all"], io)).toBe(0);
+    expect(existsSync(rc)).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe("alias codex=codexfeine\n");
+  });
+});

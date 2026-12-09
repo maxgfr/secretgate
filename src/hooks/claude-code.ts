@@ -281,7 +281,7 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
     stdout: JSON.stringify({
       decision: "block",
       reason,
-      ...(session && suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
+      ...(suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
     }),
     exit: 0,
   };

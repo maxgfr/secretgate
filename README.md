@@ -120,7 +120,7 @@ anything per-use.
 
 | Surface | Claude Code | Codex CLI | OpenCode |
 |---|---|---|---|
-| Secret pasted in a prompt | ✅ blocked, then `go` sends the masked copy | ✅ blocked, then `go` sends the masked copy | ✅ redacted in place |
+| Secret pasted in a prompt | ✅ masked at paste time with `secretgate run`; otherwise blocked, then `go` | ✅ masked at paste time with `secretgate run`; otherwise blocked, then `go` | ✅ masked at paste time with `secretgate run`; otherwise redacted in place |
 | Agent reads a sensitive file | ✅ hook deny + `permissions.deny` | ✅ hook deny | ✅ hook deny (`.env` also needs approval in OpenCode itself) |
 | Secret in tool/bash/MCP output | ✅ redacted — PostToolUse fires on **every** tool (`*`); a **failed** call's output cannot be rewritten, so the turn is stopped before it is sent | ✅ successful supported tools: raw result blocked, redacted result substituted | ✅ redacted (incl. grep/glob) |
 | Placeholder written to a file | ✅ real value restored (built-in file tools; never through MCP tools, which may write remotely) | ✅ real value restored (`apply_patch`) | ✅ real value restored (built-in file tools) |
@@ -167,11 +167,57 @@ past the agent's timeout (which would otherwise fail open).
 | A disabled run (see below) | you asked for it — nothing is scanned while it lasts | pauses expire on their own (60 min default, 24 h at most for a session pause), `status` leads with a banner, and no in-repo file can trigger one |
 
 > A blocked prompt is never sent to the LLM. Secretgate asks Claude Code to
-> suppress the original prompt when offering a pending masked copy. Other
+> suppress the original prompt when offering a masked copy. Other
 > block paths or hosts that do not honor suppression may still echo your
 > `Original prompt:` in the **local** terminal or headless output
 > (`claude -p --output-format json`, `result` field), so treat that output as
 > sensitive before piping it to other systems.
+
+## Paste firewall (`secretgate run`)
+
+For a one-step paste instead of the prompt hook's block-and-`go` flow, launch
+the agent through Secretgate:
+
+```bash
+secretgate run claude
+secretgate run -- codex
+secretgate run opencode
+```
+
+The wrapper sits between your terminal and the agent. It forwards keystrokes
+normally, but buffers bracketed pastes and replaces detected secrets with the
+vault's `SECRETGATE_…` placeholders before the agent receives the paste. Clean
+pastes are unchanged; an oversized (over 4 MiB), incomplete or unscannable
+paste is dropped with a bell. Arguments and piped stdin are masked too, so
+headless commands such as `claude -p` and `codex exec` get the masked text.
+Keep the hooks installed: they restore placeholders when the agent writes files.
+
+To wire all installed agent commands automatically, after installing the hooks:
+
+```bash
+secretgate init --shell    # or install --shell
+# or install all three agents and shell wrappers together:
+secretgate init --all --shell
+```
+
+This appends an idempotent block to your `~/.zshrc` or `~/.bashrc` (based on
+`$SHELL`; override with `--rc <path>`). Open a new shell to load the wrappers.
+They compose with existing executable aliases: for example, if you have
+`alias claude=claudfeine`, the wrapper runs `claudfeine` with the paste firewall
+rather than replacing it with the unaliased command. Existing command aliases
+with arguments are supported; compound shell expressions and custom functions
+are not wrapped. `secretgate status` reports the wiring and whether the current
+session is running under it. `secretgate uninstall --shell` (or `uninstall --all`)
+removes the block; restart your shell afterwards.
+
+Limits: typed (rather than pasted) secrets still fall back to the prompt hook's
+two-step `go` flow in Claude Code and Codex, or OpenCode's in-place redaction.
+Images and clipboard contents read directly by the agent are not seen. Interactive
+paste masking needs the standalone Bun-compiled binary, not the Node bundle
+(which still masks arguments and piped stdin and warns in interactive mode).
+Session-specific pauses do not apply to the wrapper: launch with
+`SECRETGATE_DISABLE=1` or run `secretgate disable --project` before launching
+to bypass it.
 
 ## False positives
 

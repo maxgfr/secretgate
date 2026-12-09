@@ -40,6 +40,8 @@ import { SettingsLinkError, SettingsParseError } from "./install/json-merge.js";
 import { covers, repositoryRoot } from "./paths.js";
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
+import { installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
+import { runWrapped } from "./run/run.js";
 import { redactText } from "./redact.js";
 import { readHiddenLine } from "./secret-prompt.js";
 import { commandLine, hookProgram, hookRuntime, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation, selfInvocation } from "./self.js";
@@ -61,9 +63,11 @@ const USAGE = `secretgate ${VERSION} — local secrets firewall for coding agent
 Usage: secretgate <command> [options]
 
 Commands:
-  init        One-shot: install for the agents on this machine and verify the firewall fires
-  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all)
-  uninstall   Remove exactly what install added
+  init        One-shot: install for the agents on this machine and verify the firewall fires (--shell: wire shell wrappers)
+  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell)
+  uninstall   Remove exactly what install added (--shell removes the shell wrapper)
+  run         Run a command with arguments, stdin and terminal pastes masked
+  shell-init  Print shell wrapper functions (zsh | bash; init --shell wires them)
   status      Doctor: what is wired, versions, vault health, known limitations
   scan        Scan a file, directory or stdin (-) for secrets; exit 1 on findings (--no-gitleaks: JS engine only)
   pipe        Read stdin, write it back with secrets redacted to placeholders
@@ -729,26 +733,65 @@ interface AgentFlags {
   codex: boolean;
   opencode: boolean;
   project: boolean;
+  shell?: boolean;
+  rc?: string;
 }
 
-function parseAgentFlags(args: string[], io: Io): AgentFlags | undefined {
+function parseAgentFlags(args: string[], io: Io, uninstall = false): AgentFlags | undefined {
   const flags: AgentFlags = { claudeCode: false, codex: false, opencode: false, project: false };
-  for (const a of args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
     if (a === "--claude-code") flags.claudeCode = true;
     else if (a === "--codex") flags.codex = true;
     else if (a === "--opencode") flags.opencode = true;
-    else if (a === "--all") flags.claudeCode = flags.codex = flags.opencode = true;
+    else if (a === "--all") {
+      flags.claudeCode = flags.codex = flags.opencode = true;
+      if (uninstall) flags.shell = true;
+    } else if (a === "--shell") flags.shell = true;
+    else if (a === "--rc" && args[i + 1] && !args[i + 1]!.startsWith("--")) flags.rc = args[++i];
     else if (a === "--project") flags.project = true;
     else {
       io.stderr(`unknown option: ${a}\n`);
       return undefined;
     }
   }
-  if (!flags.claudeCode && !flags.codex && !flags.opencode) {
-    io.stderr("expected at least one agent: --claude-code | --codex | --opencode | --all\n");
+  if (!flags.claudeCode && !flags.codex && !flags.opencode && !flags.shell) {
+    io.stderr("expected at least one agent or --shell: --claude-code | --codex | --opencode | --all\n");
+    return undefined;
+  }
+  if (flags.rc && !flags.shell) {
+    io.stderr("--rc requires --shell\n");
     return undefined;
   }
   return flags;
+}
+
+function cmdShellInit(args: string[], io: Io): number {
+  const shell = args[0] ?? loginShell();
+  if (args.length > 1 || (shell !== "zsh" && shell !== "bash")) {
+    io.stderr("Usage: secretgate shell-init [zsh|bash]\n");
+    return 2;
+  }
+  io.stdout(shellInit(shell));
+  return 0;
+}
+
+function wireShell(flags: AgentFlags, io: Io): boolean {
+  if (!flags.shell) return true;
+  const shell = loginShell();
+  if (!shell) {
+    io.stderr("secretgate: shell integration requires zsh or bash\n");
+    return false;
+  }
+  const path = flags.rc ?? rcPath(shell);
+  try {
+    const changed = installShell(shell, path);
+    io.stdout(`shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers.\n`);
+    return true;
+  } catch (err) {
+    io.stderr(`shell: could not install — ${err instanceof Error ? err.message : String(err)}\n`);
+    return false;
+  }
 }
 
 function opencodePlugin(): { pluginContent: string } | { pluginSource: string } {
@@ -889,7 +932,9 @@ async function cmdInstall(args: string[], io: Io): Promise<number> {
   const outcome = installForAgents(flags, io);
   const requested = [flags.claudeCode, flags.codex, flags.opencode].filter(Boolean).length;
   const done = Object.values(outcome.installed).filter(Boolean).length;
-  if (done === 0) return 2; // nothing installed
+  const shellOk = wireShell(flags, io);
+  if (!shellOk) return 1;
+  if (done === 0) return flags.shell && requested === 0 ? 0 : 2; // nothing installed
   return done < requested ? 1 : 0; // partial success reported as non-zero
 }
 
@@ -1155,6 +1200,9 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
   io.stdout("\n== install ==\n");
   const outcome = installForAgents(flags, io);
 
+  const shellOk = wireShell(flags, io);
+  if (flags.shell && !flags.claudeCode && !flags.codex && !flags.opencode) return shellOk ? 0 : 1;
+
   io.stdout("\n== verify installed adapters (local checks, no model request) ==\n");
   let ok = true;
   // Verify only what actually installed.
@@ -1168,7 +1216,7 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
   for (const e of outcome.errors) io.stdout(`  ✗ ${e}\n`);
 
   io.stdout("\n");
-  if (ok && outcome.errors.length === 0) {
+  if (ok && shellOk && outcome.errors.length === 0) {
     io.stdout("secretgate installed; local checks passed. Restart each agent to load the hooks. These checks do not certify an already-running session.\n");
     return 0;
   }
@@ -1177,7 +1225,7 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
 }
 
 async function cmdUninstall(args: string[], io: Io): Promise<number> {
-  const flags = parseAgentFlags(args, io);
+  const flags = parseAgentFlags(args, io, true);
   if (!flags) return 2;
   try {
     if (flags.claudeCode) {
@@ -1201,6 +1249,18 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
       return 2;
     }
     throw err;
+  }
+  if (flags.shell) {
+    const shell = loginShell();
+    const path = flags.rc ?? (shell && rcPath(shell));
+    if (path) {
+      try {
+        io.stdout(`shell: ${uninstallShell(path) ? "unwired" : "nothing to remove"} (${path})\n`);
+      } catch (err) {
+        io.stderr(`shell: could not uninstall — ${err instanceof Error ? err.message : String(err)}\n`);
+        return 1;
+      }
+    }
   }
   io.stdout("secretgate: the vault (~/.secretgate) is kept — remove it manually if you want the mappings gone.\n");
   return 0;
@@ -1276,7 +1336,7 @@ function onPath(name: string): boolean {
   return (process.env.PATH ?? "").split(delimiter).some((dir) => dir !== "" && exts.some((e) => existsSync(join(dir, name + e))));
 }
 
-async function cmdStatus(_args: string[], io: Io): Promise<number> {
+async function cmdStatus(args: string[], io: Io): Promise<number> {
   io.stdout(`secretgate ${VERSION}\n\n`);
 
   // First thing on the page, before any "wired" line: a firewall that is wired
@@ -1284,7 +1344,11 @@ async function cmdStatus(_args: string[], io: Io): Promise<number> {
   const here = disableState({ cwd: process.cwd(), sessionId: currentSession(process.cwd()) });
   if (here.disabled) {
     io.stdout(`!! DISABLED here — ${describeDisable(here)}\n`);
-    io.stdout(`!! nothing is being scanned here. Re-enable: ${here.scope === "env" ? "unset SECRETGATE_DISABLE" : "`secretgate enable`"}\n`);
+    const scanning =
+      here.scope === "session" && process.env.SECRETGATE_RUN === "1"
+        ? "hook secret scanning is paused; paste masking is still active"
+        : "nothing is being scanned here";
+    io.stdout(`!! ${scanning}. Re-enable: ${here.scope === "env" ? "unset SECRETGATE_DISABLE" : "`secretgate enable`"}\n`);
   }
   const pauses = activePauses().filter((p) => !(p.scope === here.scope && p.target === here.target));
   for (const p of pauses) {
@@ -1365,6 +1429,15 @@ async function cmdStatus(_args: string[], io: Io): Promise<number> {
   });
   io.stdout(`opencode  ${existsSync(ocPlugin) ? `wired (plugin file)` : ocPinned ? "wired (opencode.json npm pin)" : "not wired"}  ${opencodeConfigDir()}\n`);
 
+  const shell = loginShell();
+  const rc = args[0] === "--rc" ? args[1] : shell && rcPath(shell);
+  try {
+    io.stdout(rc && shellWired(rc) ? `shell     paste firewall wired in ${rc}\n` : "shell     not wired (secretgate init --shell)\n");
+  } catch {
+    io.stdout(`shell     could not read ${rc} — check rc permissions\n`);
+  }
+  if (process.env.SECRETGATE_RUN === "1") io.stdout("shell     this session runs under the paste firewall\n");
+
   // engines
   const gl = gitleaksPath();
   const hybridOff = cfg.hybrid === "off";
@@ -1393,6 +1466,8 @@ type Command = (args: string[], io: Io) => Promise<number> | number;
 
 const commands: Record<string, Command> = {
   init: cmdInit,
+  run: runWrapped,
+  "shell-init": cmdShellInit,
   scan: cmdScan,
   pipe: cmdPipe,
   allow: cmdAllow,

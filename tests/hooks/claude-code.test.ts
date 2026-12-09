@@ -117,7 +117,11 @@ describe("UserPromptSubmit", () => {
   it("without a session id offers only the manual redacted copy", async () => {
     const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ cwd: home, prompt }));
     const blocked = await send(FAKE.githubPat);
-    expect(JSON.parse(blocked.stdout)).toMatchObject({ decision: "block", reason: expect.stringContaining("A redacted copy you can resend") });
+    expect(JSON.parse(blocked.stdout)).toMatchObject({
+      decision: "block",
+      reason: expect.stringContaining("A redacted copy you can resend"),
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true },
+    });
     expect(blocked.stdout).not.toContain("Type `go`");
     expect(blocked.stdout).not.toContain(FAKE.githubPat);
     expect(existsSync(join(home, "pending"))).toBe(false);
