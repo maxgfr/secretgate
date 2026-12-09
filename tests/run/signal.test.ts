@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { writeFileAtomic } from "../../src/fs-atomic.js";
 import { signalPendingPrompt, watchPendingPrompt } from "../../src/run/signal.js";
 
-it("ignores stale signals, injects once per new signal, and cleans up", async () => {
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+it("requires a fresh user submission, binds the session, and cancels on intervening input", async () => {
   const home = mkdtempSync(join(tmpdir(), "secretgate-signal-"));
   vi.stubEnv("SECRETGATE_HOME", home);
   const id = "a".repeat(32);
@@ -13,24 +13,53 @@ it("ignores stale signals, injects once per new signal, and cleans up", async ()
   mkdirSync(join(home, "run"));
   writeFileSync(path, "1");
   const inject = vi.fn();
-  const stop = watchPendingPrompt(id, inject, 10, 20, 10);
+  const watcher = watchPendingPrompt(id, inject, 50, 10, 100);
+  const signal = (session = "s1") => expect(signalPendingPrompt(session, id)).toBe(true);
   try {
     expect(existsSync(path)).toBe(false);
-    await new Promise((r) => setTimeout(r, 60));
+    signal();
+    await pause(180);
     expect(inject).not.toHaveBeenCalled();
-    expect(signalPendingPrompt("b".repeat(32))).toBe(true);
+    watcher.userInput(true);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 6000);
+    signal();
+    await pause(180);
+    expect(inject).not.toHaveBeenCalled();
+    clock.mockRestore();
+    watcher.userInput(true);
     writeFileSync(path, "not a timestamp");
-    await new Promise((r) => setTimeout(r, 60));
+    await pause(180);
     expect(inject).not.toHaveBeenCalled();
-    expect(signalPendingPrompt(id)).toBe(true);
-    await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"], ["\r"]]));
-    await new Promise((r) => setTimeout(r, 80));
-    expect(inject.mock.calls).toEqual([["\x15go"], ["\r"]]);
-    // A new atomic signal with the same timestamp is still a new signal.
-    writeFileAtomic(path, readFileSync(path, "utf8"), 0o600);
-    await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"], ["\r"], ["\x15go"], ["\r"]]));
+    writeFileSync(path, Date.now() + " " + "a".repeat(64) + "\n");
+    await pause(180);
+    expect(inject).not.toHaveBeenCalled();
+    signal();
+    expect(readFileSync(path, "utf8")).toMatch(/^\d{13} [a-f0-9]{64}$/);
+    await pause(20);
+    watcher.userInput(false);
+    await pause(180);
+    expect(inject).not.toHaveBeenCalled();
+    watcher.userInput(true);
+    signal();
+    await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"]]), { interval: 5 });
+    watcher.userInput(false);
+    await pause(180);
+    expect(inject.mock.calls).toEqual([["\x15go"]]);
+    signal();
+    await pause(180);
+    expect(inject).toHaveBeenCalledTimes(1);
+    watcher.userInput(true);
+    signal("other");
+    await pause(180);
+    expect(inject).toHaveBeenCalledTimes(1);
+    signal();
+    await vi.waitFor(() => expect(inject.mock.calls).toEqual([["\x15go"], ["\x15go"], ["\r"]]));
+    signal();
+    await pause(180);
+    expect(inject).toHaveBeenCalledTimes(3);
   } finally {
-    stop();
+    watcher.stop();
     expect(existsSync(path)).toBe(false);
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });

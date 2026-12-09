@@ -47,7 +47,7 @@ describe("paste filter", () => {
 
   it("releases partial opening markers, but never a partial closing marker", () => {
     const filter = createPasteFilter({ redact: (s) => s.toUpperCase() });
-    for (const partial of ["\x1b", "\x1b[", "\x1b[2", "\x1b[20"]) {
+    for (const partial of ["\x1b", "\x1b["]) {
       expect(filter.push(partial)).toBe("");
       expect(filter.hasHeldBytes).toBe(true);
       expect(filter.release()).toBe(partial);
@@ -84,8 +84,8 @@ describe("paste filter", () => {
   it("drops oversized pastes, including a split end marker", () => {
     const filter = createPasteFilter({ redact: (s) => s, maxPaste: 4 });
     expect(filter.push(START + "éé")).toBe("");
-    expect(filter.push("a" + END.slice(0, 4))).toBe("");
-    expect(filter.push(END.slice(4) + "x" + paste("éé"))).toBe("\x07x" + paste("éé"));
+    expect(filter.push("a" + END.slice(0, 4))).toBe("\x07");
+    expect(filter.push(END.slice(4) + "x" + paste("éé"))).toBe("x" + paste("éé"));
   });
 
   it("forwards a clean paste byte-identically", () => {
@@ -101,4 +101,21 @@ describe("paste filter", () => {
     expect(filter.flush()).toBe("");
     expect(filter.push("next")).toBe("next");
   });
+});
+
+it("holds delayed opening marker prefixes until decided", async () => {
+  const filter = createPasteFilter({ redact: () => "masked" });
+  expect(filter.push("\x1b[20")).toBe("");
+  await new Promise((r) => setTimeout(r, 50));
+  expect(filter.release()).toBe("");
+  expect(filter.push("0~" + FAKE.githubPat + END)).toBe(paste("masked"));
+});
+it("drops malformed and expired pastes and discards their remaining bytes", () => {
+  const filter = createPasteFilter({ redact: (s) => s });
+  expect(filter.push(START + FAKE.githubPat + START + "more" + END + FAKE.githubPat + END)).toBe("\x07");
+  expect(filter.push(START + FAKE.githubPat)).toBe("");
+  expect(filter.expire()).toBe("\x07");
+  expect(filter.push("more" + FAKE.githubPat)).toBe("");
+  expect(filter.push("\x03")).toBe("\x03");
+  expect(filter.push(END + "next")).toBe("next");
 });

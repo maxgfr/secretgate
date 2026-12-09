@@ -2069,12 +2069,12 @@ function resolveWord(w, cwd, out) {
   }
   return result;
 }
-function parseArgs(words, start, spec = {}) {
+function parseArgs(words2, start, spec = {}) {
   const valued = new Set(spec.valued ?? []);
-  const res = { pos: [], dashAt: -1, flags: [], values: [], next: words.length };
+  const res = { pos: [], dashAt: -1, flags: [], values: [], next: words2.length };
   let j = start;
-  for (; j < words.length; j++) {
-    const w = words[j];
+  for (; j < words2.length; j++) {
+    const w = words2[j];
     const t = w.text;
     if (res.dashAt === -1 && t === "--") {
       res.dashAt = res.pos.length;
@@ -2094,14 +2094,14 @@ function parseArgs(words, start, spec = {}) {
     }
     res.flags.push(t);
     if (valued.has(t) && !/^-[A-Za-z]$/.test(t)) {
-      if (j + 1 < words.length) res.values.push({ flag: t, word: { ...words[++j], flagValue: true } });
+      if (j + 1 < words2.length) res.values.push({ flag: t, word: { ...words2[++j], flagValue: true } });
       continue;
     }
     if (t.startsWith("--")) {
       const eq = t.indexOf("=");
       const name = eq === -1 ? t : t.slice(0, eq);
       if (eq !== -1) res.values.push({ flag: name, word: { ...w, text: t.slice(eq + 1), flagValue: true } });
-      else if (valued.has(name) && j + 1 < words.length) res.values.push({ flag: name, word: { ...words[++j], flagValue: true } });
+      else if (valued.has(name) && j + 1 < words2.length) res.values.push({ flag: name, word: { ...words2[++j], flagValue: true } });
       continue;
     }
     for (let k = 1; k < t.length; k++) {
@@ -2109,42 +2109,48 @@ function parseArgs(words, start, spec = {}) {
       if (!valued.has(flag)) continue;
       const rest = t.slice(k + 1);
       if (rest !== "") res.values.push({ flag, word: { ...w, text: rest, flagValue: true } });
-      else if (j + 1 < words.length) res.values.push({ flag, word: { ...words[++j], flagValue: true } });
+      else if (j + 1 < words2.length) res.values.push({ flag, word: { ...words2[++j], flagValue: true } });
       break;
     }
   }
   res.next = j;
   return res;
 }
-function unwrap(words) {
+function unwrap(words2) {
   let k = 0;
   let cwdWord;
   for (; ; ) {
-    while (k < words.length && (ASSIGNMENT.test(words[k].text) || KEYWORDS.has(words[k].text))) k++;
-    if (k >= words.length) return { index: k, cwdWord };
-    const name = basename(words[k].text);
+    while (k < words2.length && (ASSIGNMENT.test(words2[k].text) || KEYWORDS.has(words2[k].text))) k++;
+    if (k >= words2.length) return { index: k, cwdWord };
+    const name = basename(words2[k].text);
+    const verb = name === "secretgate" || name === "secretgate.mjs" ? k + 1 : /^(?:node|nodejs|bun)$/.test(name) && basename(words2[k + 1]?.text ?? "") === "secretgate.mjs" ? k + 2 : -1;
+    if (verb >= 0 && words2[verb]?.text === "run") {
+      k = verb + 1;
+      if (words2[k]?.text === "--") k++;
+      continue;
+    }
     const spec = WRAPPERS[name];
     if (!spec) return { index: k, cwdWord };
-    const p = parseArgs(words, k + 1, { ...spec, stopAtPositional: true });
+    const p = parseArgs(words2, k + 1, { ...spec, stopAtPositional: true });
     k = p.next;
     if (name === "env") {
-      while (k < words.length && ASSIGNMENT.test(words[k].text)) k++;
+      while (k < words2.length && ASSIGNMENT.test(words2[k].text)) k++;
       cwdWord = optionValues(p, "-C", "--chdir")[0] ?? cwdWord;
       const split = optionValues(p, "-S", "--split-string")[0];
-      if (split) return { index: words.length, cwdWord, script: [split.text, ...words.slice(k).map((w) => quoteArg(w.text))].join(" ") };
+      if (split) return { index: words2.length, cwdWord, script: [split.text, ...words2.slice(k).map((w) => quoteArg(w.text))].join(" ") };
     }
     if (name === "watch" && !p.flags.some((f) => f === "-x" || f === "--exec")) {
       return {
-        index: words.length,
+        index: words2.length,
         cwdWord,
-        script: words.slice(k).map((w) => w.text).join(" ")
+        script: words2.slice(k).map((w) => w.text).join(" ")
       };
     }
-    if (name === "chrt" && p.flags.some((f) => /^-[a-z]*p/.test(f) || f === "--pid")) return { index: words.length, cwdWord };
+    if (name === "chrt" && p.flags.some((f) => /^-[a-z]*p/.test(f) || f === "--pid")) return { index: words2.length, cwdWord };
     k += spec.positional ?? 0;
     if (name === "flock") {
-      const inline = optionValues(p, "-c", "--command")[0] ?? (/^(?:-c|--command)$/.test(words[k]?.text ?? "") ? words[k + 1] : void 0);
-      if (inline) return { index: words.length, cwdWord, script: inline.text };
+      const inline = optionValues(p, "-c", "--command")[0] ?? (/^(?:-c|--command)$/.test(words2[k]?.text ?? "") ? words2[k + 1] : void 0);
+      if (inline) return { index: words2.length, cwdWord, script: inline.text };
     }
   }
 }
@@ -2421,29 +2427,29 @@ function contentWalk(cmd, flags, parsed) {
   if (cmd === "zip") return base;
   return void 0;
 }
-function analyzeFind(words, k, cwds, ctx, depth, push) {
+function analyzeFind(words2, k, cwds, ctx, depth, push) {
   const out = ctx.out;
   let j = k + 1;
-  while (j < words.length && /^-[HLP]$/.test(words[j].text)) j++;
+  while (j < words2.length && /^-[HLP]$/.test(words2[j].text)) j++;
   const roots = [];
-  for (; j < words.length; j++) {
-    const t = words[j].text;
+  for (; j < words2.length; j++) {
+    const t = words2[j].text;
     if (t.startsWith("-") || t === "(" || t === "!") break;
-    roots.push(words[j]);
+    roots.push(words2[j]);
   }
   const names = [];
   let complex = false;
   let readsContent = false;
   const moves = [];
-  for (; j < words.length; j++) {
-    const t = words[j].text;
-    if (t === "-name" || t === "-iname") names.push(words[++j]?.text ?? "");
+  for (; j < words2.length; j++) {
+    const t = words2[j].text;
+    if (t === "-name" || t === "-iname") names.push(words2[++j]?.text ?? "");
     else if (t === "-o" || t === "-or" || t === "!" || t === "-not") complex = true;
     else if (t === "-exec" || t === "-execdir" || t === "-ok" || t === "-okdir") {
       out.dynamic.push("find -exec");
       const start = j + 1;
-      while (j + 1 < words.length && words[j + 1].text !== ";" && words[j + 1].text !== "+") j++;
-      const argv = words.slice(start, j + 1).filter((w) => !w.text.includes("{}"));
+      while (j + 1 < words2.length && words2[j + 1].text !== ";" && words2[j + 1].text !== "+") j++;
+      const argv = words2.slice(start, j + 1).filter((w) => !w.text.includes("{}"));
       j++;
       if (argv.length === 0) continue;
       const exec = basename(argv[0].text);
@@ -2452,7 +2458,7 @@ function analyzeFind(words, k, cwds, ctx, depth, push) {
       ))
         readsContent = true;
       else if (exec === "mv" || exec === "ln") {
-        const all = words.slice(start, j);
+        const all = words2.slice(start, j);
         const parsed = parseArgs(all, 1, COMMAND_SPECS[exec]);
         const dest = optionValues(parsed, "-t", "--target-directory")[0] ?? parsed.pos[parsed.pos.length - 1];
         const into = optionValues(parsed, "-t", "--target-directory").length > 0;
@@ -2596,23 +2602,23 @@ function analyzeInterpreter(sc, k, cmd, push, out) {
   push(pos[0], "exec");
   for (const w of pos.slice(1)) push(w, "read");
 }
-function analyzeGit(words, k, cwds, ctx) {
+function analyzeGit(words2, k, cwds, ctx) {
   const out = ctx.out;
   let j = k + 1;
   let here = cwds;
   let workTree;
-  for (; j < words.length; j++) {
-    const t = words[j].text;
+  for (; j < words2.length; j++) {
+    const t = words2[j].text;
     if (!t.startsWith("-")) break;
     const eq = t.indexOf("=");
     const name = eq === -1 ? t : t.slice(0, eq);
-    const value = eq !== -1 ? { ...words[j], text: t.slice(eq + 1) } : GIT_GLOBAL_VALUED.has(name) && name !== "--exec-path" ? words[++j] : void 0;
+    const value = eq !== -1 ? { ...words2[j], text: t.slice(eq + 1) } : GIT_GLOBAL_VALUED.has(name) && name !== "--exec-path" ? words2[++j] : void 0;
     if (name === "-C") here = cwdsAfter(value, here, out);
     if (name === "--work-tree") workTree = value;
   }
-  const sub = words[j]?.text ?? "";
+  const sub = words2[j]?.text ?? "";
   const command = `git ${sub}`;
-  const parsed = parseArgs(words, j + 1, {
+  const parsed = parseArgs(words2, j + 1, {
     valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"]
   });
   const { pos, dashAt, flags } = parsed;
@@ -2623,7 +2629,7 @@ function analyzeGit(words, k, cwds, ctx) {
         else out.refs.push({ path: r.path, kind, raw: w.text, command, explicit: force || explicitPath(w.text) || exists(r.path) });
       }
   };
-  const gitDirOnly = !workTree && words.slice(k + 1, j).some((w) => w.text.startsWith("--git-dir"));
+  const gitDirOnly = !workTree && words2.slice(k + 1, j).some((w) => w.text.startsWith("--git-dir"));
   const roots = workTree ? cwdsAfter(workTree, here, out) : uniqueCwds(here.map((cwd) => cwd === void 0 || gitDirOnly ? cwd : repositoryRoot(cwd) ?? cwd));
   for (const w of pos) {
     const m = /^[^:\s]*:(.+)$/.exec(w.text);
@@ -2659,8 +2665,8 @@ function analyzeGit(words, k, cwds, ctx) {
   for (const w of pathspecs) push(w, "search", here, true);
 }
 function secretgateInvocation(argv) {
-  const words = argv.map((text) => ({ text, glob: false, brace: false }));
-  const { index, script } = unwrap(words);
+  const words2 = argv.map((text) => ({ text, glob: false, brace: false }));
+  const { index, script } = unwrap(words2);
   if (script !== void 0) return analyzeShell(script, { cwd: "/" }).commands.map(secretgateInvocation).find(Boolean);
   const skipFlags = (j2) => {
     while (j2 < argv.length && argv[j2].startsWith("-")) j2++;
@@ -4124,8 +4130,8 @@ var init_entropy = __esm({
 });
 
 // src/self.ts
-import { chmodSync as chmodSync2, copyFileSync, existsSync as existsSync4, mkdirSync as mkdirSync7, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync5 } from "fs";
-import { basename as basename5, delimiter as delimiter2, dirname as dirname6, isAbsolute as isAbsolute4, join as join11 } from "path";
+import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync4, mkdirSync as mkdirSync7, realpathSync as realpathSync3, renameSync as renameSync4, rmSync as rmSync5, statSync as statSync5 } from "fs";
+import { basename as basename5, delimiter as delimiter2, dirname as dirname6, isAbsolute as isAbsolute4, join as join11, resolve as resolve6 } from "path";
 import { fileURLToPath } from "url";
 function currentContext() {
   const modulePath = fileURLToPath(import.meta.url);
@@ -4151,6 +4157,17 @@ function stableRuntime(execPath, pathEnv = process.env.PATH ?? "", stableDirs = 
     }
   }
   return execPath;
+}
+function findBun() {
+  for (const dir of (process.env.PATH ?? "").split(delimiter2)) {
+    try {
+      const candidate = resolve6(dir, "bun");
+      accessSync(candidate, constants.X_OK);
+      if (statSync5(candidate).isFile()) return candidate;
+    } catch {
+    }
+  }
+  return void 0;
 }
 function selfForm(modulePath) {
   if (modulePath.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(modulePath)) return "binary";
@@ -4189,7 +4206,7 @@ function atomicCopy(source, target) {
   try {
     copyFileSync(source, tmp);
     chmodSync2(tmp, 493);
-    renameSync3(tmp, target);
+    renameSync4(tmp, target);
   } catch (err) {
     rmSync5(tmp, { force: true });
     throw err;
@@ -4207,8 +4224,8 @@ function commandWords(command) {
   return [...command.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
 }
 function hookProgram(command) {
-  const words = commandWords(command);
-  const first = words[0] && JS_RUNTIME.test(basename5(words[0])) ? words[1] : words[0];
+  const words2 = commandWords(command);
+  const first = words2[0] && JS_RUNTIME.test(basename5(words2[0])) ? words2[1] : words2[0];
   return first && first !== "hook" ? first : void 0;
 }
 function hookRuntime(command) {
@@ -4289,11 +4306,11 @@ var init_child = __esm({
 
 // src/verifier/common.ts
 import { appendFileSync, writeSync as writeSync2 } from "fs";
-import { isAbsolute as isAbsolute5, relative as relative4, resolve as resolve6, sep as sep3 } from "path";
+import { isAbsolute as isAbsolute5, relative as relative4, resolve as resolve7, sep as sep3 } from "path";
 function repositoryPath(file, cwd) {
   if (typeof file !== "string" || file.length === 0) return void 0;
-  const abs = resolve6(cwd, file);
-  const root = repositoryRoot(cwd) ?? resolve6(cwd);
+  const abs = resolve7(cwd, file);
+  const root = repositoryRoot(cwd) ?? resolve7(cwd);
   const rel = relative4(root, abs);
   if (rel === "" || rel === ".." || rel.startsWith(`..${sep3}`) || isAbsolute5(rel)) return void 0;
   return rel.split(sep3).join("/");
@@ -4339,8 +4356,8 @@ __export(hook_exports, {
   verifierNow: () => verifierNow,
   verifyStrings: () => verifyStrings
 });
-import { createHash as createHash5 } from "crypto";
-import { appendFileSync as appendFileSync2, lstatSync as lstatSync2, mkdirSync as mkdirSync8, opendirSync, readFileSync as readFileSync8, renameSync as renameSync4, rmSync as rmSync6, unlinkSync as unlinkSync3 } from "fs";
+import { createHash as createHash6 } from "crypto";
+import { appendFileSync as appendFileSync2, lstatSync as lstatSync2, mkdirSync as mkdirSync8, opendirSync, readFileSync as readFileSync8, renameSync as renameSync5, rmSync as rmSync6, unlinkSync as unlinkSync3 } from "fs";
 import { basename as basename6, dirname as dirname8, join as join13 } from "path";
 function setVerifierClock(c) {
   clock = c ?? realClock;
@@ -4449,7 +4466,7 @@ function takeHandled(session) {
   if (file !== void 0) {
     try {
       const taken = `${file}.${process.pid}.taken`;
-      renameSync4(file, taken);
+      renameSync5(file, taken);
       hashes = new Set(
         readFileSync8(taken, "utf8").split("\n").filter((l) => /^[0-9a-f]{64}$/.test(l))
       );
@@ -4490,7 +4507,7 @@ var init_hook = __esm({
       const file = join13(dir, session);
       return dirname8(file) === dir && basename6(file) === session ? file : void 0;
     };
-    digest = (s) => createHash5("sha256").update(s).digest("hex");
+    digest = (s) => createHash6("sha256").update(s).digest("hex");
     HANDLED_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
     PRUNE_MAX_ENTRIES = 128;
     RECORD_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}(?:\.\d+\.taken)?$/;
@@ -4498,7 +4515,7 @@ var init_hook = __esm({
 });
 
 // src/verifier/assets.ts
-import { createHash as createHash7 } from "crypto";
+import { createHash as createHash8 } from "crypto";
 import { mkdirSync as mkdirSync12, readFileSync as readFileSync15, statSync as statSync6 } from "fs";
 import { join as join18 } from "path";
 function assetDir() {
@@ -4585,14 +4602,14 @@ var init_assets = __esm({
       }
     ];
     pinOf = (file) => ASSETS.find((a) => a.file === file);
-    sha2563 = (bytes) => createHash7("sha256").update(bytes).digest("hex");
+    sha2563 = (bytes) => createHash8("sha256").update(bytes).digest("hex");
   }
 });
 
 // src/verifier/sg-cand-1/allowlist.ts
-import { createHash as createHash8 } from "crypto";
+import { createHash as createHash9 } from "crypto";
 function sha2564(value) {
-  return createHash8("sha256").update(value).digest("hex");
+  return createHash9("sha256").update(value).digest("hex");
 }
 function isAllowedValue2(secret, allowlist) {
   if (!allowlist?.sha256?.length) return false;
@@ -9062,8 +9079,8 @@ function looksLikeInterpolation2(v) {
 }
 function onlyDescribesItself(v) {
   if (v.length > 64 || !/^[A-Za-z][A-Za-z _.-]*$/.test(v)) return false;
-  const words = v.split(/[ _.-]+|(?<=[a-z])(?=[A-Z])/).filter((w) => w !== "");
-  return words.length >= 2 && words.every((w) => DESCRIBING_WORDS.has(w.toLowerCase()));
+  const words2 = v.split(/[ _.-]+|(?<=[a-z])(?=[A-Z])/).filter((w) => w !== "");
+  return words2.length >= 2 && words2.every((w) => DESCRIBING_WORDS.has(w.toLowerCase()));
 }
 function looksLikePlaceholder2(raw) {
   const v = unquote3(raw);
@@ -9831,9 +9848,9 @@ function compileModule(bytes) {
 }
 function loadEngine(preset, opts = {}) {
   const model = asset("s6-secrets-verify-pico.gguf", opts.dir);
-  const words = asset("dictionary.txt", opts.dir);
+  const words2 = asset("dictionary.txt", opts.dir);
   const { build, module } = compileEngine(opts.dir, opts.force);
-  const v = verifierFromModule(module, model, words);
+  const v = verifierFromModule(module, model, words2);
   const tau = v.thresholds()[`tau_${preset}`];
   if (typeof tau !== "number" || !Number.isFinite(tau) || tau <= 0 || tau > 1) {
     v.free();
@@ -10255,7 +10272,7 @@ init_config2();
 import { execFileSync as execFileSync2 } from "child_process";
 import { copyFileSync as copyFileSync5, existsSync as existsSync10, mkdirSync as mkdirSync14, mkdtempSync as mkdtempSync2, readFileSync as readFileSync17, readdirSync as readdirSync4, realpathSync as realpathSync5, rmSync as rmSync10, statSync as statSync7 } from "fs";
 import { homedir as homedir9, tmpdir as tmpdir3 } from "os";
-import { delimiter as delimiter4, dirname as dirname14, isAbsolute as isAbsolute6, join as join20, relative as relative5, resolve as resolve8 } from "path";
+import { delimiter as delimiter3, dirname as dirname14, isAbsolute as isAbsolute6, join as join20, relative as relative5, resolve as resolve9 } from "path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL as pathToFileURL2 } from "url";
 
 // src/scope.ts
@@ -10406,7 +10423,9 @@ var STATE_ENTRIES = [
   "vault.key",
   "salt",
   "bin",
-  "stopped-sessions"
+  "stopped-sessions",
+  "pending",
+  "run"
 ];
 function isSecretgateState(abs) {
   const home = defaultVaultHome();
@@ -10930,7 +10949,7 @@ function scanWithGitleaks(text, opts = {}) {
   if (!bin) return Promise.resolve([]);
   const dir = mkdtempSync(join7(tmpdir2(), "secretgate-gl-"));
   const report = join7(dir, "report.json");
-  return new Promise((resolve9, reject) => {
+  return new Promise((resolve10, reject) => {
     const child = spawn(bin, ["stdin", "--no-banner", "--exit-code", String(LEAK_EXIT), "--report-format", "json", "--report-path", report], {
       stdio: ["pipe", "ignore", "pipe"],
       timeout: opts.timeoutMs ?? 1e4
@@ -10946,7 +10965,7 @@ function scanWithGitleaks(text, opts = {}) {
     child.on("close", (code) => {
       try {
         if (code === 0) {
-          resolve9([]);
+          resolve10([]);
           return;
         }
         if (code !== LEAK_EXIT) {
@@ -10954,7 +10973,7 @@ function scanWithGitleaks(text, opts = {}) {
           return;
         }
         const raw = JSON.parse(readFileSync5(report, "utf8"));
-        resolve9(
+        resolve10(
           raw.map((f) => ({
             ruleId: f.RuleID,
             secret: f.Secret,
@@ -15842,24 +15861,25 @@ init_config2();
 
 // src/pending-prompt.ts
 init_fs_atomic();
-import { createHash as createHash3 } from "crypto";
-import { mkdirSync as mkdirSync5, readFileSync as readFileSync7, rmSync as rmSync4, unlinkSync as unlinkSync2 } from "fs";
+import { createHash as createHash4, randomUUID } from "crypto";
+import { mkdirSync as mkdirSync5, readFileSync as readFileSync7, renameSync as renameSync3, rmSync as rmSync4, unlinkSync as unlinkSync2 } from "fs";
 import { join as join9 } from "path";
 
 // src/run/signal.ts
 init_fs_atomic();
 init_vault();
+import { createHash as createHash3 } from "crypto";
 import { closeSync as closeSync3, fstatSync, mkdirSync as mkdirSync4, openSync as openSync3, readFileSync as readFileSync6, rmSync as rmSync3, watch } from "fs";
 import { dirname as dirname5, join as join8 } from "path";
 function signalPath(id) {
   return id && /^[a-f0-9]{32}$/.test(id) ? join8(defaultVaultHome(), "run", id) : void 0;
 }
-function signalPendingPrompt(id = process.env.SECRETGATE_RUN_ID) {
+function signalPendingPrompt(session, id = process.env.SECRETGATE_RUN_ID) {
   const path = signalPath(id);
   if (!path) return false;
   try {
     mkdirSync4(dirname5(path), { recursive: true, mode: 448 });
-    writeFileAtomic(path, String(Date.now()), 384);
+    writeFileAtomic(path, Date.now() + " " + createHash3("sha256").update(session).digest("hex"), 384);
     return true;
   } catch {
     return false;
@@ -15875,14 +15895,26 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
   let seen;
   let debounce;
   let submit;
+  let entered = 0;
+  let bound;
+  const cancel = () => {
+    clearTimeout(debounce);
+    clearTimeout(submit);
+    entered = 0;
+  };
   const check = () => {
     if (stopped) return;
     let identity;
+    let hash2;
+    let timestamp;
     try {
       const fd = openSync3(path, "r");
       try {
         const stamp = readFileSync6(fd, "utf8");
-        if (!/^\d+$/.test(stamp)) return;
+        const parts = /^(\d{13}) ([a-f0-9]{64})$/.exec(stamp);
+        if (!parts || parts[0] !== stamp) return;
+        timestamp = Number(parts[1]);
+        hash2 = parts[2] ?? "";
         identity = stamp + ":" + fstatSync(fd).ino;
       } finally {
         closeSync3(fd);
@@ -15892,8 +15924,12 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
     }
     if (identity === seen) return;
     seen = identity;
+    if (!entered || Date.now() - entered > 5e3 || timestamp < entered || timestamp > Date.now() || bound && bound !== hash2) return;
     clearTimeout(debounce);
     debounce = setTimeout(() => {
+      if (!entered || Date.now() - entered > 5e3) return;
+      bound = hash2;
+      entered = 0;
       send("go");
       clearTimeout(submit);
       submit = setTimeout(() => send("\r"), submitMs);
@@ -15906,13 +15942,19 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
   } catch {
   }
   const poll = setInterval(check, pollMs);
-  return () => {
-    stopped = true;
-    watcher?.close();
-    clearInterval(poll);
-    clearTimeout(debounce);
-    clearTimeout(submit);
-    rmSync3(path, { force: true });
+  return {
+    userInput(enter) {
+      cancel();
+      if (enter) entered = Date.now();
+    },
+    stop() {
+      stopped = true;
+      watcher?.close();
+      clearInterval(poll);
+      clearTimeout(debounce);
+      clearTimeout(submit);
+      rmSync3(path, { force: true });
+    }
   };
 }
 
@@ -15920,12 +15962,12 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
 init_vault();
 var TTL_MS = 30 * 6e4;
 function pendingPath(session) {
-  return join9(defaultVaultHome(), "pending", createHash3("sha256").update(session).digest("hex") + ".json");
+  return join9(defaultVaultHome(), "pending", createHash4("sha256").update(session).digest("hex") + ".json");
 }
-function savePendingPrompt(session, masked) {
+function savePendingPrompt(session, masked, automatic = true) {
   mkdirSync5(join9(defaultVaultHome(), "pending"), { recursive: true, mode: 448 });
   writeFileAtomic(pendingPath(session), JSON.stringify({ masked, createdAt: Date.now() }), 384);
-  return signalPendingPrompt();
+  return automatic && signalPendingPrompt(session);
 }
 function clearPendingPrompt(session) {
   rmSync4(pendingPath(session), { force: true });
@@ -15933,8 +15975,14 @@ function clearPendingPrompt(session) {
 function takePendingPrompt(session) {
   try {
     const path = pendingPath(session);
-    const raw = readFileSync7(path, "utf8");
-    unlinkSync2(path);
+    const claimed = path + "." + randomUUID() + ".tmp";
+    renameSync3(path, claimed);
+    let raw;
+    try {
+      raw = readFileSync7(claimed, "utf8");
+    } finally {
+      unlinkSync2(claimed);
+    }
     const entry = JSON.parse(raw);
     if (typeof entry?.masked !== "string" || !Number.isFinite(entry.createdAt)) return void 0;
     if (Date.now() - entry.createdAt >= TTL_MS) return void 0;
@@ -16004,6 +16052,42 @@ function redactText(text, vault, source, cfg = {}, extra) {
     for (const x of [...added].sort((a, b) => a.start - b.start)) if (disjoint.every((d) => x.start >= d.end || x.end <= d.start)) disjoint.push(x);
     if (disjoint.length > 0) findings = [...ruleFindings, ...disjoint].sort((a, b) => a.start - b.start);
   }
+  const expand = (t, detected) => {
+    if (!detected.length) return detected;
+    const ordered = [...detected].sort((a, b) => a.start - b.start);
+    const candidates = [];
+    const unique = new Map(detected.map((f) => [f.secret, f]));
+    const budget = () => {
+      if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
+    };
+    for (const f of unique.values()) {
+      if (f.secret.length < 8) continue;
+      let i = 0;
+      for (let at = t.indexOf(f.secret); at >= 0; at = t.indexOf(f.secret, at + 1)) {
+        budget();
+        const end = at + f.secret.length;
+        while (i < ordered.length && ordered[i].end <= at) i++;
+        if (ordered[i] && ordered[i].start < end) continue;
+        candidates.push({ ...f, start: at, end, match: f.secret });
+      }
+      budget();
+    }
+    candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+    const added = [];
+    let line = 0;
+    let newline = t.indexOf("\n");
+    for (const f of candidates) {
+      budget();
+      if (added.length && added[added.length - 1].end > f.start) continue;
+      while (newline >= 0 && newline < f.start) {
+        line++;
+        newline = t.indexOf("\n", newline + 1);
+      }
+      added.push({ ...f, line });
+    }
+    return [...ordered, ...added].sort((a, b) => a.start - b.start);
+  };
+  findings = expand(text, findings);
   if (findings.length === 0) return { text, findings, replaced: [] };
   const replaced = [];
   let current = text;
@@ -16020,7 +16104,7 @@ function redactText(text, vault, source, cfg = {}, extra) {
     });
     pieces.push(current.slice(at));
     current = pieces.join("");
-    found = scanNow(current);
+    found = expand(current, scanNow(current));
   }
   if (found.length > 0) throw new RedactionUnsettledError();
   return { text: current, findings, replaced };
@@ -16242,11 +16326,11 @@ function resultScanner(allowlist, deadline) {
 
 // src/hooks/stopped-session.ts
 init_vault();
-import { createHash as createHash4 } from "crypto";
+import { createHash as createHash5 } from "crypto";
 import { existsSync as existsSync3, mkdirSync as mkdirSync6, writeFileSync } from "fs";
 import { join as join10 } from "path";
 function stoppedPath(session) {
-  return join10(defaultVaultHome(), "stopped-sessions", createHash4("sha256").update(session).digest("hex"));
+  return join10(defaultVaultHome(), "stopped-sessions", createHash5("sha256").update(session).digest("hex"));
 }
 function isStoppedSession(session) {
   return typeof session === "string" && existsSync3(stoppedPath(session));
@@ -16454,7 +16538,11 @@ function disabledResult(event, input, state, notices) {
   if (event === "user-prompt-submit") {
     const cfg = input ? load(str2(input.cwd)) : void 0;
     const outOfScope2 = cfg && input ? promptScopeViolation(cfg.scopes, String(input.prompt ?? ""), str2(input.cwd) ?? process.cwd()) : void 0;
-    if (outOfScope2) return { stdout: JSON.stringify({ decision: "block", reason: outOfScope2 }), exit: 0 };
+    if (outOfScope2)
+      return {
+        stdout: JSON.stringify({ decision: "block", reason: redactText(outOfScope2, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+        exit: 0
+      };
     if (!notices) return PASS;
     return {
       stdout: JSON.stringify({
@@ -16526,7 +16614,7 @@ async function handleEnabled(event, rawStdin, parsed, opts) {
   const cfg = loadConfig(str2(input.cwd));
   switch (event) {
     case "user-prompt-submit":
-      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false);
+      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false, opts.autoResendMultiline === true);
     case "pre-tool-use":
       return preToolUse(input, cfg);
     case "post-tool-use":
@@ -16537,19 +16625,26 @@ async function handleEnabled(event, rawStdin, parsed, opts) {
       return { stdout: "", exit: 2 };
   }
 }
-function userPromptSubmit(input, cfg, suppressOriginalPrompt) {
+function userPromptSubmit(input, cfg, suppressOriginalPrompt, autoResendMultiline) {
   const original = String(input.prompt ?? "");
   const session = str2(input.session_id);
   const masked = session && isResend(original) ? takePendingPrompt(session) : void 0;
   const prompt = masked ?? original;
   const cwd = str2(input.cwd) ?? process.cwd();
   const outOfScope2 = promptScopeViolation(cfg.scopes, prompt, cwd);
-  if (outOfScope2) return { stdout: JSON.stringify({ decision: "block", reason: outOfScope2 }), exit: 0 };
+  if (outOfScope2)
+    return {
+      stdout: JSON.stringify({ decision: "block", reason: redactText(outOfScope2, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+      exit: 0
+    };
   if (masked === void 0 && prompt.includes(ALLOW_TAG)) return PASS;
   const sensitive = promptMentions(prompt, cwd).find((m) => sensitivePathMatch(m.abs, cfg.allowlist, cwd));
   if (sensitive) {
     const reason2 = `secretgate blocked this prompt: @${sensitive.raw} looks sensitive, and mentioning it would send its content to the model. Reference the values as env vars instead, allow the file with \`secretgate allow --path '${sensitive.raw}'\`, or add ${ALLOW_TAG} to send it anyway.`;
-    return { stdout: JSON.stringify({ decision: "block", reason: reason2 }), exit: 0 };
+    return {
+      stdout: JSON.stringify({ decision: "block", reason: redactText(reason2, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+      exit: 0
+    };
   }
   if (masked !== void 0) {
     return {
@@ -16559,7 +16654,7 @@ function userPromptSubmit(input, cfg, suppressOriginalPrompt) {
           additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.
 
 <<<
-${masked}
+${redactText(masked, new Vault(), "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS }).text}
 >>>`
         }
       }),
@@ -16574,7 +16669,7 @@ ${masked}
   let automatic = false;
   if (session) {
     try {
-      automatic = savePendingPrompt(session, r.text);
+      automatic = savePendingPrompt(session, r.text, autoResendMultiline || !/[\r\n]/.test(original));
       saved = true;
     } catch {
     }
@@ -16593,7 +16688,7 @@ A redacted copy you can resend (placeholders map to your real values locally and
   return {
     stdout: JSON.stringify({
       decision: "block",
-      reason,
+      reason: redactText(reason, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
       ...suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}
     }),
     exit: 0
@@ -16810,7 +16905,7 @@ function verifierBatchReport(results, cfg, lib, session) {
 
 // src/hooks/codex.ts
 async function handleCodex(event, rawStdin) {
-  const r = await handleClaudeCode(event, rawStdin, { notices: false, blockFallback: true, suppressOriginalPrompt: false });
+  const r = await handleClaudeCode(event, rawStdin, { notices: false, blockFallback: true, suppressOriginalPrompt: false, autoResendMultiline: true });
   if (event === "pre-tool-use" && r.stdout.trim()) {
     const output = JSON.parse(r.stdout);
     if (output.hookSpecificOutput?.permissionDecision === "ask") {
@@ -17151,10 +17246,10 @@ function uninstallClaudeCode({ settingsPath, root }) {
 
 // src/install/codex.ts
 init_fs_atomic();
-import { createHash as createHash6 } from "crypto";
+import { createHash as createHash7 } from "crypto";
 import { copyFileSync as copyFileSync3, existsSync as existsSync7, mkdirSync as mkdirSync10, readFileSync as readFileSync12, realpathSync as realpathSync4 } from "fs";
 import { homedir as homedir6 } from "os";
-import { dirname as dirname12, join as join15, resolve as resolve7 } from "path";
+import { dirname as dirname12, join as join15, resolve as resolve8 } from "path";
 
 // src/install/toml-touch.ts
 var BLOCK_START = "# >>> secretgate managed >>>";
@@ -17426,7 +17521,7 @@ function hookTrustHash(event, group, handler) {
     hooks: [normalizedHandler]
   };
   const serialized = JSON.stringify(canonicalize(identity));
-  return `sha256:${createHash6("sha256").update(serialized).digest("hex")}`;
+  return `sha256:${createHash7("sha256").update(serialized).digest("hex")}`;
 }
 function ourHookTrustEntries(hooksPath) {
   const root = JSON.parse(readFileSync12(hooksPath, "utf8"));
@@ -17462,7 +17557,7 @@ function codexWiringStatus(codexDir) {
   }
 }
 function codexTree(codexDir) {
-  const within = [homedir6(), dirname12(resolve7(codexDir))];
+  const within = [homedir6(), dirname12(resolve8(codexDir))];
   assertWithin(join15(codexDir, "hooks.json"), within);
   assertWithin(join15(codexDir, "config.toml"), within);
   return within;
@@ -17500,7 +17595,7 @@ function installCodex({ codexDir, command }) {
   const configPath2 = join15(codexDir, "config.toml");
   const current = existsSync7(configPath2) ? readFileSync12(configPath2, "utf8") : "";
   const featureEdit = enableHooksFeature(current);
-  const legacyPath = resolve7(codexDir, "hooks.json");
+  const legacyPath = resolve8(codexDir, "hooks.json");
   const legacyKeys = legacyPath === hooksPath ? [] : ourHookTrustEntries(hooksPath).map((entry) => entry.key.replace(hooksPath, legacyPath));
   const migrated = removeHookTrust(featureEdit.content, legacyKeys);
   const ours = ourHookTrustEntries(hooksPath);
@@ -17524,7 +17619,7 @@ function installCodex({ codexDir, command }) {
 }
 function uninstallCodex({ codexDir }) {
   const within = codexTree(codexDir);
-  const hooksPath = existsSync7(codexDir) ? join15(realpathSync4(codexDir), "hooks.json") : resolve7(codexDir, "hooks.json");
+  const hooksPath = existsSync7(codexDir) ? join15(realpathSync4(codexDir), "hooks.json") : resolve8(codexDir, "hooks.json");
   const ours = existsSync7(hooksPath) ? ourHookTrustEntries(hooksPath) : [];
   const trustKeys = ours.map((entry) => entry.key);
   let hooksReport = { path: hooksPath, changed: false };
@@ -17646,15 +17741,16 @@ function uninstallOpencode({ configDir }) {
 init_fs_atomic();
 init_self();
 init_vault();
-import { accessSync, constants, existsSync as existsSync9, readFileSync as readFileSync14, statSync as statSync5 } from "fs";
+import { spawnSync as spawnSync2 } from "child_process";
+import { existsSync as existsSync9, readFileSync as readFileSync14 } from "fs";
 import { homedir as homedir8 } from "os";
-import { basename as basename8, delimiter as delimiter3, join as join17 } from "path";
+import { basename as basename8, join as join17 } from "path";
 function loginShell() {
   const name = basename8(process.env.SHELL || "bash");
   return name === "bash" || name === "zsh" ? name : void 0;
 }
 function rcPath(shell) {
-  return join17(homedir8(), shell === "zsh" ? ".zshrc" : ".bashrc");
+  return join17(shell === "zsh" ? process.env.ZDOTDIR || homedir8() : homedir8(), shell === "zsh" ? ".zshrc" : ".bashrc");
 }
 function quote(word) {
   return "'" + word.replaceAll("'", "'\\''") + "'";
@@ -17662,43 +17758,85 @@ function quote(word) {
 function prefix(inv) {
   return [inv.file, ...inv.args].map(quote).join(" ");
 }
-function shellInvocation(fallback) {
+function invocations(fallback) {
   const binary = pinnedBinaryPath(defaultVaultHome());
-  if (existsSync9(binary)) return { file: binary, args: [] };
   const bundle = pinnedBundlePath(defaultVaultHome());
-  if (existsSync9(bundle)) {
-    for (const dir of (process.env.PATH ?? "").split(delimiter3)) {
-      try {
-        const candidate = join17(dir, "bun");
-        accessSync(candidate, constants.X_OK);
-        if (statSync5(candidate).isFile()) return { file: "bun", args: [bundle] };
-      } catch {
-      }
+  const bun = findBun();
+  return [...existsSync9(binary) ? [{ file: binary, args: [] }] : [], ...bun && existsSync9(bundle) ? [{ file: bun, args: [bundle] }] : [], fallback];
+}
+function shellInvocation(fallback) {
+  return invocations(fallback)[0];
+}
+function words(text) {
+  const result = [];
+  let word = "";
+  let active = false;
+  let quoted = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (/[;|&<>$`()*?[\]{}~!#\r\n]/.test(ch)) return void 0;
+    if (ch === "\\" && quoted !== "'") {
+      const next = text[++i];
+      if (!next || /[;|&<>$`()*?[\]{}~!#\r\n]/.test(next)) return void 0;
+      word += quoted === '"' && next !== '"' && next !== "\\" ? "\\" + next : next;
+      active = true;
+    } else if (quoted) {
+      if (ch === quoted) quoted = "";
+      else word += ch;
+    } else if (ch === "'" || ch === '"') {
+      quoted = ch;
+      active = true;
+    } else if (/\s/.test(ch)) {
+      if (active) result.push(word);
+      word = "";
+      active = false;
+    } else {
+      word += ch;
+      active = true;
     }
   }
-  return fallback;
+  if (quoted) return void 0;
+  if (active) result.push(word);
+  return result;
+}
+function aliasWords(shell, alias) {
+  const raw = shell === "bash" ? words(alias.replace(/^alias [A-Za-z]+=/, "")) : [alias];
+  if (raw?.length !== 1) return void 0;
+  const argv = words(raw[0]);
+  if (!argv?.length) return void 0;
+  const assignments = argv.findIndex((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
+  if (assignments < 0) return void 0;
+  if (assignments > 0) argv.unshift("env");
+  return argv.map(quote).join(" ");
 }
 function shellInit(shell) {
-  const run2 = prefix(shellInvocation(selfInvocation())) + " run --";
+  const inv = prefix(selfForm(currentContext().modulePath) === "dev" ? shellInvocation(selfInvocation()) : runningInvocation());
+  const run2 = inv + " run --";
   const capture = shell === "zsh" ? `  _sg_target=\${aliases[$1]-}
-` : `  if _sg_alias=$(alias "$1" 2>/dev/null); then
-    eval "_sg_target=\${_sg_alias#*=}"
-  fi
-`;
+` : '  _sg_target=$(alias "$1" 2>/dev/null) || _sg_target=""\n';
   const functionCheck = shell === "zsh" ? "(( $+functions[$1] ))" : 'declare -F "$1" >/dev/null';
-  return '_secretgate_wrap() {\n  local _sg_target="" _sg_alias=""\n  command -v "$1" >/dev/null 2>&1 || return 0\n' + capture + `  if [ -z "$_sg_target" ]; then
+  return '_secretgate_wrap() {\n  local _sg_target="" _sg_words=""\n  command -v "$1" >/dev/null 2>&1 || return 0\n' + capture + `  if [ -z "$_sg_target" ]; then
     ${functionCheck} && return 0
-    _sg_target=$1
+    _sg_words=$1
   else
+    if ! _sg_words=$(${inv} shell-alias ${shell} "$_sg_target"); then
+      printf "secretgate: complex alias for %s left unchanged; paste firewall not wired for it\\n" "$1" >&2
+      return 0
+    fi
     unalias "$1"
   fi
-  if ! eval "$1() { local -a _sg_words; _sg_words=( $_sg_target ); "` + quote(run2 + ` "\${_sg_words[@]}" "$@"; }`) + '; then\n    alias "$1=$_sg_target"\n  fi\n}\n_secretgate_wrap claude\n_secretgate_wrap codex\n_secretgate_wrap opencode\nunset -f _secretgate_wrap\n';
+  eval "$1() { "` + quote(run2) + ' " $_sg_words \\"\\$@\\"; }"\n}\n_secretgate_wrap claude\n_secretgate_wrap codex\n_secretgate_wrap opencode\nunset -f _secretgate_wrap\n';
 }
 var START = "# >>> secretgate shell >>>";
 var END = "# <<< secretgate shell <<<";
 var SEPARATOR_NOTE = "# secretgate: preceding newline added by installer";
 var BLOCK = /(^|\n)# >>> secretgate shell >>>\r?\n([\s\S]*?)^# <<< secretgate shell <<<\r?(?:\n|$)/gm;
 function withoutBlock(text) {
+  const starts = text.split(START).length - 1;
+  const ends = text.split(END).length - 1;
+  if (starts !== ends || starts > 1 || starts && !new RegExp(BLOCK.source, "m").test(text)) {
+    throw new Error("unmatched or multiple secretgate shell markers; repair the rc file manually");
+  }
   return text.replace(
     BLOCK,
     (match, separator, body, offset) => body.startsWith(SEPARATOR_NOTE + "\n") && offset + match.length === text.length ? "" : separator
@@ -17706,7 +17844,7 @@ function withoutBlock(text) {
 }
 function readRc(path) {
   try {
-    return readFileSync14(path, "utf8");
+    return readFileSync14(path).toString("latin1");
   } catch (err) {
     if (err.code === "ENOENT") return "";
     throw err;
@@ -17719,18 +17857,26 @@ function shellWired(path) {
 function installShell(shell, path) {
   const original = readRc(path);
   const rest = withoutBlock(original);
-  const inv = shellInvocation(pinSelf());
+  const pinned = pinSelf();
+  const form = selfForm(currentContext().modulePath);
+  const bun = findBun();
+  const candidates = form === "dev" ? invocations(pinned) : form === "bundle" && bun ? [{ file: bun, args: pinned.args }, pinned] : [pinned];
+  const inv = candidates.find((candidate) => {
+    const result = spawnSync2(candidate.file, [...candidate.args, "shell-init", "zsh"], { encoding: "utf8", timeout: 5e3 });
+    return result.status === 0 && result.stdout.includes("_secretgate_wrap() {") && result.stdout.includes("_secretgate_wrap claude") && result.stdout.includes("run --");
+  });
+  if (!inv) throw new Error("no secretgate program supports shell-init");
   const separator = rest && !rest.endsWith("\n");
-  const next = rest + (separator ? "\n" : "") + START + "\n" + (separator ? SEPARATOR_NOTE + "\n" : "") + 'eval "$(' + prefix(inv) + " shell-init " + shell + ')"\n' + END + "\n";
+  const next = rest + (separator ? "\n" : "") + START + "\n" + (separator ? SEPARATOR_NOTE + "\n" : "") + 'eval "$(' + Buffer.from(prefix(inv), "utf8").toString("latin1") + " shell-init " + shell + ')"\n' + END + "\n";
   if (next === original) return false;
-  rewriteFileAtomic(path, next);
+  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
   return true;
 }
 function uninstallShell(path) {
   const original = readRc(path);
   const next = withoutBlock(original);
   if (next === original) return false;
-  rewriteFileAtomic(path, next);
+  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
   return true;
 }
 
@@ -17762,6 +17908,7 @@ function privateCodexArgv(argv, supports = supportsNoDaemon) {
 var START2 = "\x1B[200~";
 var END2 = "\x1B[201~";
 var MAX_PASTE = 4 * 1024 * 1024;
+var PASTE_IDLE_MS = 3e3;
 function partialMarker(text, marker) {
   for (let n = Math.min(text.length, marker.length - 1); n > 0; n--) {
     if (text.endsWith(marker.slice(0, n))) return n;
@@ -17770,72 +17917,166 @@ function partialMarker(text, marker) {
 }
 function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
   let pending = "";
-  let inside = false;
-  let dropped = false;
+  let mode = "normal";
   let size = 0;
   let pieces = [];
+  let userEnter = false;
+  let depth = 0;
+  function drop() {
+    mode = "discard";
+    pieces = [];
+    size = 0;
+    return "\x07";
+  }
   function append(text) {
-    if (dropped) return;
+    if (mode === "discard") {
+      return text.includes("") ? "" : "";
+    }
     size += Buffer.byteLength(text, "utf8");
-    if (size > maxPaste) {
-      dropped = true;
-      pieces = [];
-    } else if (text) pieces.push(text);
+    if (size > maxPaste) return drop();
+    if (text) pieces.push(text);
+    return "";
+  }
+  function reset() {
+    mode = "normal";
+    depth = 0;
+    size = 0;
+    pieces = [];
   }
   function finish() {
     try {
-      return dropped ? "\x07" : START2 + redact(pieces.join("")) + END2;
+      return mode === "discard" ? "" : START2 + redact(pieces.join("")) + END2;
     } catch {
       return "\x07";
     } finally {
-      inside = dropped = false;
-      size = 0;
-      pieces = [];
+      reset();
     }
   }
   return {
     push(chunk) {
+      userEnter = false;
       let data = pending + chunk;
       pending = "";
       let out = "";
       while (data.length) {
-        const marker = inside ? END2 : START2;
-        const at = data.indexOf(marker);
-        if (at < 0) {
-          const held = partialMarker(data, marker);
+        const markers = mode === "normal" ? [START2] : [START2, END2];
+        const hits = markers.map((marker) => ({ marker, at: data.indexOf(marker) })).filter((h) => h.at >= 0).sort((a, b) => a.at - b.at);
+        const hit = hits[0];
+        const held = hit ? 0 : Math.max(...markers.map((marker) => partialMarker(data, marker)));
+        const ready = data.slice(0, hit?.at ?? data.length - held);
+        if (mode === "normal") {
+          out += ready;
+          if (ready) userEnter = ready.endsWith("\r");
+        } else out += append(ready);
+        if (!hit) {
           pending = data.slice(data.length - held);
-          const ready2 = data.slice(0, data.length - held);
-          if (inside) append(ready2);
-          else out += ready2;
           break;
         }
-        const ready = data.slice(0, at);
-        if (inside) {
-          append(ready);
-          out += finish();
+        if (hit.marker === END2) {
+          if (--depth === 0) out += finish();
+        } else if (mode === "normal") {
+          mode = "paste";
+          depth = 1;
+          userEnter = false;
         } else {
-          out += ready;
-          inside = true;
+          depth++;
+          if (mode === "paste") out += drop();
         }
-        data = data.slice(at + marker.length);
+        data = data.slice(hit.at + hit.marker.length);
       }
       return out;
     },
+    get userEnter() {
+      return userEnter && mode === "normal" && !pending;
+    },
+    get inPaste() {
+      return mode === "paste";
+    },
+    get releaseDelay() {
+      if (mode !== "normal") return void 0;
+      return pending === "\x1B" ? 15 : pending === "\x1B[" ? 100 : void 0;
+    },
     get hasHeldBytes() {
-      return !inside && pending.length > 0;
+      return mode === "normal" && pending.length > 0;
     },
     release() {
-      if (inside) return "";
+      if (mode !== "normal" || pending !== "\x1B" && pending !== "\x1B[") return "";
       const out = pending;
       pending = "";
       return out;
     },
+    expire() {
+      return mode === "paste" ? drop() : "";
+    },
     flush() {
-      const out = inside ? "\x07" : pending;
+      const out = mode === "paste" ? "\x07" : mode === "normal" ? pending : "";
       pending = "";
-      inside = dropped = false;
-      size = 0;
-      pieces = [];
+      reset();
+      return out;
+    }
+  };
+}
+
+// src/run/run.ts
+init_self();
+
+// src/run/stdin-filter.ts
+var CAP = 1024 * 1024;
+var BEGIN = /-----BEGIN [^\r\n]*PRIVATE KEY-----/;
+var END3 = /-----END [^\r\n]*PRIVATE KEY-----/;
+function createStdinFilter(redact, notice, cap = CAP) {
+  let line = "";
+  let block = "";
+  let key = false;
+  let dropped = false;
+  let longLine = false;
+  const scan3 = (text) => {
+    try {
+      return redact(text);
+    } catch {
+      notice();
+      return "";
+    }
+  };
+  const complete = (text) => {
+    if (!key && BEGIN.test(text)) key = true;
+    if (key) {
+      if (!dropped) block += text;
+      if (Buffer.byteLength(block) > cap) {
+        notice();
+        dropped = true;
+        block = "";
+      }
+      if (!END3.test(text)) return "";
+      const out = dropped ? "" : scan3(block);
+      block = "";
+      key = dropped = false;
+      return out;
+    }
+    return scan3(text);
+  };
+  return {
+    push(chunk) {
+      let out = "";
+      for (const part of chunk.match(/[^\n]*\n|[^\n]+/g) ?? []) {
+        if (!longLine) line += part;
+        if (Buffer.byteLength(line) > cap) {
+          if (key || BEGIN.test(line)) key = dropped = true;
+          block = line = "";
+          longLine = true;
+          notice();
+        }
+        if (part.endsWith("\n")) {
+          if (!longLine) out += complete(line);
+          line = "";
+          longLine = false;
+        }
+      }
+      return out;
+    },
+    flush() {
+      const out = longLine ? "" : complete(line);
+      if (key && !dropped) notice();
       return out;
     }
   };
@@ -17850,39 +18091,71 @@ function spawnFailure(err, io) {
   io.stderr(code === "ENOENT" ? "secretgate run: command not found\n" : "secretgate run: could not run command\n");
   return code === "ENOENT" ? 127 : 1;
 }
-function plain(cmd, args, io, input) {
-  return new Promise((resolve9) => {
+function plain(cmd, args, io, redact) {
+  return new Promise((resolve10) => {
     let child;
+    const streaming = Boolean(redact && (io.stdin || !process.stdin.isTTY));
     try {
-      child = spawn2(cmd, args, { stdio: [input === void 0 ? "inherit" : "pipe", "inherit", "inherit"] });
+      child = spawn2(cmd, args, { stdio: [streaming ? "pipe" : "inherit", "inherit", "inherit"] });
     } catch (err) {
-      resolve9(spawnFailure(err, io));
+      resolve10(spawnFailure(err, io));
       return;
     }
-    child.on("error", (err) => resolve9(spawnFailure(err, io)));
-    child.on("close", (code, signal) => resolve9(exitStatus(code, signal)));
-    if (input !== void 0) {
+    const signals = ["SIGTERM", "SIGHUP", ...!process.stdin.isTTY ? ["SIGINT"] : []];
+    const handlers = signals.map((signal) => () => child.kill(signal));
+    signals.forEach((signal, i) => {
+      process.on(signal, handlers[i]);
+    });
+    const filter = redact && createStdinFilter(redact, () => io.stderr("secretgate run: dropped unscannable stdin record\n"));
+    const input = (chunk) => {
+      const out = filter?.push(chunk);
+      if (out && !child.stdin?.write(out)) process.stdin.pause();
+    };
+    const end = () => child.stdin?.end(filter?.flush());
+    const inputError = () => {
+      io.stderr("secretgate run: could not read stdin\n");
+      child.stdin?.end();
+    };
+    const resume = () => {
+      if (!io.stdin) process.stdin.resume();
+    };
+    const cleanup = () => {
+      signals.forEach((signal, i) => {
+        process.off(signal, handlers[i]);
+      });
+      if (streaming && !io.stdin) {
+        process.stdin.off("data", input);
+        process.stdin.off("end", end);
+        process.stdin.off("error", inputError);
+        process.stdin.pause();
+      }
+    };
+    child.on("error", (err) => {
+      cleanup();
+      resolve10(spawnFailure(err, io));
+    });
+    child.on("close", (code, signal) => {
+      cleanup();
+      resolve10(exitStatus(code, signal));
+    });
+    if (streaming) {
       child.stdin?.on("error", () => {
       });
-      child.stdin?.end(input);
+      child.stdin?.on("drain", resume);
+      if (io.stdin) {
+        io.stdin().then((text) => {
+          input(text);
+          end();
+        }, inputError);
+      } else {
+        process.stdin.setEncoding("utf8");
+        process.stdin.on("data", input);
+        process.stdin.on("end", end);
+        process.stdin.on("error", inputError);
+        process.stdin.resume();
+      }
     }
   });
-}
-async function readStdin(io) {
-  if (io.stdin) {
-    const text = await io.stdin();
-    if (Buffer.byteLength(text) > MAX_PASTE) throw new Error("stdin too large");
-    return text;
-  }
-  process.stdin.setEncoding("utf8");
-  let size = 0;
-  const parts = [];
-  for await (const chunk of process.stdin) {
-    size += Buffer.byteLength(chunk);
-    if (size > MAX_PASTE) throw new Error("stdin too large");
-    parts.push(chunk);
-  }
-  return parts.join("");
 }
 async function runPty(argv, cwd, redact) {
   const { stdin, stdout } = process;
@@ -17901,7 +18174,7 @@ async function runPty(argv, cwd, redact) {
     }
   };
   let terminal;
-  const stopWatching = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)));
+  const watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)));
   let proc;
   try {
     proc = Bun.spawn(privateCodexArgv(argv), {
@@ -17917,21 +18190,25 @@ async function runPty(argv, cwd, redact) {
     });
     terminal = proc.terminal;
   } catch (err) {
-    stopWatching();
+    watcher.stop();
     throw err;
   }
   let releaseTimer;
+  let pasteTimer;
   const send = (chunk) => guard(() => {
     clearTimeout(releaseTimer);
+    clearTimeout(pasteTimer);
     const out = filter.push(chunk);
+    watcher.userInput(filter.userEnter);
+    if (filter.inPaste) pasteTimer = setTimeout(() => guard(() => terminal.write(filter.expire())), PASTE_IDLE_MS);
     if (out) terminal.write(out);
-    if (filter.hasHeldBytes) {
+    if (filter.releaseDelay !== void 0) {
       releaseTimer = setTimeout(
         () => guard(() => {
           const held = filter.release();
           if (held) terminal.write(held);
         }),
-        15
+        filter.releaseDelay
       );
     }
   });
@@ -17958,8 +18235,9 @@ async function runPty(argv, cwd, redact) {
     throw err;
   } finally {
     clearTimeout(releaseTimer);
+    clearTimeout(pasteTimer);
     try {
-      stopWatching();
+      watcher.stop();
     } catch {
     }
     stdin.off("error", fail);
@@ -17988,11 +18266,15 @@ async function runWrapped(argv, io) {
     return 2;
   }
   const cwd = process.cwd();
-  if (disableState({ cwd }).disabled) return plain(cmd, args, io);
+  const tty = !io.stdin && process.stdin.isTTY && process.stdout.isTTY;
+  if (tty && typeof Bun === "undefined") {
+    const bun = findBun();
+    const context = currentContext();
+    if (bun && selfForm(context.modulePath) === "bundle") return plain(bun, [context.modulePath, "run", "--", cmd, ...args], io);
+  }
   const vault = new Vault();
-  const redact = (text, source) => redactText(text, vault, source, { allowlist: loadConfig(cwd).allowlist, deadlineMs: SCAN_DEADLINE_MS });
+  const redact = (text, source) => disableState({ cwd }).disabled ? { text, replaced: [] } : redactText(text, vault, source, { allowlist: loadConfig(cwd).allowlist, deadlineMs: SCAN_DEADLINE_MS });
   let masked;
-  let input;
   try {
     let count = 0;
     masked = args.map((arg) => {
@@ -18002,12 +18284,11 @@ async function runWrapped(argv, io) {
     });
     if (count) io.stderr(`secretgate run: masked ${count} secret(s) in arguments
 `);
-    if (io.stdin || !process.stdin.isTTY) input = redact(await readStdin(io), "run:stdin").text;
   } catch {
-    io.stderr("secretgate run: could not scan arguments or stdin \u2014 command not started\n");
+    io.stderr("secretgate run: could not scan arguments \u2014 command not started\n");
     return 1;
   }
-  if (input !== void 0) return plain(cmd, masked, io, input);
+  if (!tty) return plain(cmd, masked, io, (text) => redact(text, "run:stdin").text);
   if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
     try {
       return await runPty([cmd, ...masked], cwd, (text) => redact(text, "run:paste").text);
@@ -18015,7 +18296,7 @@ async function runWrapped(argv, io) {
       return spawnFailure(err, io);
     }
   }
-  io.stderr(`secretgate run: paste masking needs the secretgate binary (Bun); running ${cmd} unprotected at paste time \u2014 the prompt hooks still apply
+  io.stderr(`secretgate run: paste masking needs the secretgate binary (Bun); running command unprotected at paste time \u2014 the prompt hooks still apply
 `);
   return plain(cmd, masked, io);
 }
@@ -18024,14 +18305,14 @@ async function runWrapped(argv, io) {
 function readHiddenLine(prompt, input, write) {
   if (!input.isTTY || typeof input.setRawMode !== "function") return Promise.resolve(void 0);
   const setRawMode = input.setRawMode.bind(input);
-  return new Promise((resolve9) => {
+  return new Promise((resolve10) => {
     let value = "";
     const finish = (result) => {
       input.off("data", onData);
       setRawMode(false);
       input.pause();
       write("\n");
-      resolve9(result);
+      resolve10(result);
     };
     const onData = (chunk) => {
       for (const ch of String(chunk)) {
@@ -18244,7 +18525,7 @@ async function cmdScan(args, io) {
   if (target === "-") {
     scanText(await readIoStdin(io), void 0, "stdin");
   } else {
-    const root = resolve8(target);
+    const root = resolve9(target);
     const stats = statSync7(root, { throwIfNoEntry: false });
     if (!stats) {
       io.stderr(`scan: no such file or directory: ${target}
@@ -18681,6 +18962,10 @@ function wireShell(flags, io) {
   const path = flags.rc ?? rcPath(shell);
   try {
     const changed = installShell(shell, path);
+    const profile = join20(homedir9(), ".bash_profile");
+    if (shell === "bash" && !flags.rc && existsSync10(profile) && !/(?:^|[;\s])(?:source|\.)[ \t]+[^\n#]*\.bashrc/m.test(readFileSync17(profile, "utf8").replace(/#.*$/gm, ""))) {
+      io.stderr("secretgate: ~/.bash_profile does not source ~/.bashrc; source it to load the paste firewall in login shells.\n");
+    }
     io.stdout(`shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers.
 `);
     return true;
@@ -18706,7 +18991,7 @@ function projectSettingsAliasesGlobal() {
     try {
       return realpathSync5(p);
     } catch {
-      return resolve8(p);
+      return resolve9(p);
     }
   };
   return canon(process.cwd()) === canon(homedir9());
@@ -18715,7 +19000,7 @@ function trustedClaude() {
   const names = process.platform === "win32" ? ["claude.exe"] : ["claude"];
   const project = repositoryRoot(process.cwd()) ?? process.cwd();
   const inProject = (dir) => !covers(project, homedir9()) && covers(project, dir);
-  for (const dir of (process.env.PATH ?? "").split(delimiter4)) {
+  for (const dir of (process.env.PATH ?? "").split(delimiter3)) {
     if (!isAbsolute6(dir) || /[\\/]node_modules[\\/]\.bin[\\/]?$/.test(dir) || inProject(dir)) continue;
     for (const name of names) {
       const file = join20(dir, name);
@@ -18974,7 +19259,7 @@ async function cmdVerifyOpencode(args, io) {
     return 2;
   }
   try {
-    const plugin = (await import(pathToFileURL2(resolve8(file)).href)).default;
+    const plugin = (await import(pathToFileURL2(resolve9(file)).href)).default;
     if (typeof plugin?.setup !== "function" || typeof plugin?.id !== "string") {
       throw new Error("plugin does not export an { id, setup } definition");
     }
@@ -19160,7 +19445,7 @@ function reportMissingPrograms(commands2, label, io) {
 }
 function onPath(name) {
   const exts = process.platform === "win32" ? ["", ".exe", ".cmd"] : [""];
-  return (process.env.PATH ?? "").split(delimiter4).some((dir) => dir !== "" && exts.some((e) => existsSync10(join20(dir, name + e))));
+  return (process.env.PATH ?? "").split(delimiter3).some((dir) => dir !== "" && exts.some((e) => existsSync10(join20(dir, name + e))));
 }
 async function cmdStatus(args, io) {
   io.stdout(`secretgate ${VERSION}
@@ -19260,7 +19545,7 @@ async function cmdStatus(args, io) {
     io.stdout(rc && shellWired(rc) ? `shell     paste firewall wired in ${rc}
 ` : "shell     not wired (secretgate init --shell)\n");
   } catch {
-    io.stdout(`shell     could not read ${rc} \u2014 check rc permissions
+    io.stdout(`shell     could not inspect ${rc} \u2014 check rc permissions and secretgate shell markers
 `);
   }
   if (process.env.SECRETGATE_RUN === "1") io.stdout("shell     this session runs under the paste firewall\n");
@@ -19288,6 +19573,14 @@ var commands = {
   init: cmdInit,
   run: runWrapped,
   "shell-init": cmdShellInit,
+  "shell-alias": (args, io) => {
+    const [shell, alias] = args;
+    if (shell !== "bash" && shell !== "zsh" || alias === void 0) return 2;
+    const words2 = aliasWords(shell, alias);
+    if (!words2) return 1;
+    io.stdout(words2);
+    return 0;
+  },
   scan: cmdScan,
   pipe: cmdPipe,
   allow: cmdAllow,

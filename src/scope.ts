@@ -218,6 +218,8 @@ const STATE_ENTRIES = [
   "salt",
   "bin",
   "stopped-sessions",
+  "pending",
+  "run",
 ];
 
 /** Is `abs` one of secretgate's own state files (under SECRETGATE_HOME)? */

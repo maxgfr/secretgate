@@ -1,0 +1,35 @@
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { savePendingPrompt, takePendingPrompt } from "../src/pending-prompt.js";
+
+vi.mock("node:fs", { spy: true });
+
+it("claims the pending file before reading so a concurrent save survives", async () => {
+  const home = fs.mkdtempSync(join(tmpdir(), "secretgate-pending-"));
+  vi.stubEnv("SECRETGATE_HOME", home);
+  vi.stubEnv("SECRETGATE_RUN_ID", "");
+  const path = join(home, "pending", createHash("sha256").update("s1").digest("hex") + ".json");
+  const { readFileSync: read } = await vi.importActual<typeof fs>("node:fs");
+  try {
+    savePendingPrompt("s1", "first");
+    const spy = vi.spyOn(fs, "readFileSync").mockImplementation(((file: Parameters<typeof read>[0], ...args: unknown[]) => {
+      const raw = Reflect.apply(read, fs, [file, ...args]);
+      if (typeof file === "string" && file.startsWith(path)) {
+        savePendingPrompt("s1", "second");
+        spy.mockRestore();
+      }
+      return raw;
+    }) as typeof read);
+    expect(takePendingPrompt("s1")).toBe("first");
+    expect(takePendingPrompt("s1")).toBe("second");
+    expect(takePendingPrompt("s1")).toBeUndefined();
+    expect(fs.readdirSync(join(home, "pending"))).toEqual([]);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -77,7 +77,7 @@ describe("UserPromptSubmit", () => {
       rmSync(pendingPath(), { recursive: true });
       const result = await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
       expect(result.stdout).toContain("Sending this masked version automatically");
-      expect(readFileSync(path, "utf8")).toMatch(/^\d+$/);
+      expect(readFileSync(path, "utf8")).toMatch(new RegExp(`^\\d{13} ${createHash("sha256").update("s1").digest("hex")}$`));
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(statSync(join(home, "run")).mode & 0o777).toBe(0o700);
       expect(existsSync(pendingPath())).toBe(true);
@@ -778,4 +778,74 @@ describe("session index", () => {
     await handleClaudeCode("post-tool-use", postToolEvent("Bash", { command: "ls" }, "src\n"));
     expect(sessionForCwd("/tmp")).toBeUndefined();
   });
+});
+
+it("masks repeated credentials in prose as well as assignment context", async () => {
+  const secret = "v4R9nT2h7P8wM6xK";
+  const result = await handleClaudeCode("user-prompt-submit", promptEvent(`token = "${secret}" later use ${secret}`));
+  const reason = JSON.parse(result.stdout).reason;
+  expect(reason).not.toContain(secret);
+  expect(reason.match(/SECRETGATE_[a-f0-9]{12}/g)).toHaveLength(2);
+});
+it("does not echo a credential in a sensitive mention", async () => {
+  const output = await handleClaudeCode("user-prompt-submit", promptEvent(`@./.env.${FAKE.githubPat}`));
+  expect(JSON.parse(output.stdout).decision).toBe("block");
+  expect(output.stdout).not.toContain(FAKE.githubPat);
+});
+it("rescans pending prompts under the current allowlist", async () => {
+  const allowlist = join(home, "allowlist.json");
+  writeFileSync(allowlist, JSON.stringify({ sha256: [createHash("sha256").update(FAKE.githubPat).digest("hex")] }));
+  const blocked = await handleClaudeCode("user-prompt-submit", promptEvent(`deploy with ${FAKE.githubPat} please, and ${FAKE.awsKeyId}`));
+  expect(JSON.parse(blocked.stdout).decision).toBe("block");
+  expect(readFileSync(pendingPath(), "utf8")).toContain(FAKE.githubPat);
+  rmSync(allowlist);
+  const output = await handleClaudeCode("user-prompt-submit", promptEvent("go"));
+  expect(output.stdout).not.toContain(FAKE.githubPat);
+  expect(output.stdout).not.toContain(FAKE.awsKeyId);
+  expect(JSON.parse(output.stdout).hookSpecificOutput.additionalContext).toMatch(/deploy with SECRETGATE_[a-f0-9]+ please/);
+});
+it.each(["pending", "run"])("requires approval for writes to %s state", async (dir) => {
+  const path = join(home, dir, "record");
+  for (const [tool, input] of [
+    ["Write", { file_path: path, content: "test" }],
+    ["Bash", { command: `touch "${path}"` }],
+  ] as const) {
+    const output = await handleClaudeCode("pre-tool-use", preToolEvent(tool, input));
+    expect(JSON.parse(output.stdout).hookSpecificOutput.permissionDecision).toBe("ask");
+  }
+});
+it.each(["secretgate", "/tmp/bin/secretgate", "node /tmp/secretgate.mjs", "bun /tmp/secretgate.mjs"])("enforces policy through %s run", async (inv) => {
+  for (const [cmd, decision] of [
+    ["cat .env", "deny"],
+    ["secretgate disable", "ask"],
+  ]) {
+    const output = await handleClaudeCode("pre-tool-use", preToolEvent("Bash", { command: `${inv} run -- ${cmd}` }));
+    expect(JSON.parse(output.stdout).hookSpecificOutput.permissionDecision).toBe(decision);
+  }
+});
+
+it("does not echo a credential in an out-of-scope mention, even when scanning is paused", async () => {
+  const send = () => handleClaudeCode("user-prompt-submit", JSON.stringify({ cwd: home, session_id: "s1", prompt: `@./.env.${FAKE.githubPat}` }));
+  writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ scope: { deny: [".env.*"], temp: false } }));
+  for (const disabled of ["0", "1"]) {
+    process.env.SECRETGATE_DISABLE = disabled;
+    const output = await send();
+    expect(JSON.parse(output.stdout).reason).toContain("secretgate scope");
+    expect(output.stdout).not.toContain(FAKE.githubPat);
+  }
+});
+
+it("offers manual resend for a restored multiline Claude composer but not the cleared Codex composer", async () => {
+  vi.stubEnv("SECRETGATE_RUN_ID", "a".repeat(32));
+  try {
+    const prompt = promptEvent("deploy with " + FAKE.privateKey + " please");
+    const result = await handleClaudeCode("user-prompt-submit", prompt);
+    expect(result.stdout).toContain("Type `go`");
+    expect(existsSync(join(home, "run"))).toBe(false);
+    const codex = await handleCodex("user-prompt-submit", prompt);
+    expect(codex.stdout).toContain("Sending this masked version automatically");
+    expect(existsSync(join(home, "run"))).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

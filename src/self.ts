@@ -1,5 +1,5 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultVaultHome } from "./vault/vault.js";
 
@@ -63,6 +63,19 @@ export function stableRuntime(execPath: string, pathEnv = process.env.PATH ?? ""
     }
   }
   return execPath;
+}
+
+export function findBun(): string | undefined {
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    try {
+      const candidate = resolve(dir, "bun");
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Not an executable on PATH.
+    }
+  }
+  return undefined;
 }
 
 export function selfForm(modulePath: string): SelfForm {

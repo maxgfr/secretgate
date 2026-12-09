@@ -15,7 +15,17 @@ beforeEach(() => {
   vi.stubEnv("SHELL", "/bin/zsh");
   mkdirSync(join(home, "bin"));
   pinned = join(home, "bin", "secretgate");
-  writeFileSync(pinned, '#!/bin/sh\nprintf "<%s>\\n" "$@"\n', { mode: 0o755 });
+  writeFileSync(
+    pinned,
+    `#!/bin/sh
+case "$1" in
+shell-init) printf '_secretgate_wrap() { run --; }\\n_secretgate_wrap claude';;
+shell-alias) exec "${process.execPath}" "${join(process.cwd(), "scripts/secretgate.mjs")}" "$@";;
+*) printf "<%s>\\n" "$@";;
+esac
+`,
+    { mode: 0o755 },
+  );
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -37,7 +47,7 @@ describe("shell wrappers", () => {
     vi.stubEnv("PATH", join(home, "bin"));
     expect(shellInvocation(fallback)).toEqual({ file: pinned, args: [] });
     rmSync(pinned);
-    expect(shellInvocation(fallback)).toEqual({ file: "bun", args: [bundle] });
+    expect(shellInvocation(fallback)).toEqual({ file: bun, args: [bundle] });
     chmodSync(bun, 0o644);
     expect(shellInvocation(fallback)).toEqual(fallback);
     chmodSync(bun, 0o755);
@@ -45,39 +55,43 @@ describe("shell wrappers", () => {
     expect(shellInvocation(fallback)).toEqual(fallback);
   });
 
-  it.each(["bash", "zsh"])("prints and runs %s wrappers, preserving aliases", async (shell) => {
-    const { io, text } = capture();
-    expect(await run(["shell-init", shell], io)).toBe(0);
-    expect(text()).toContain(pinned);
-    expect(text()).toContain("run --");
-    expect(text()).toContain("command -v");
-    for (const name of ["claude", "codex", "opencode"]) expect(text()).toContain(name);
-    // Isolate PATH from agents installed on the developer's machine.
-    for (const name of ["claudfeine", "codex"]) writeFileSync(join(home, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
-    const script = join(home, "wrappers");
-    writeFileSync(script, text());
-    const executable = "/bin/" + shell;
-    if (!existsSync(executable)) return;
-    const actual = execFileSync(
-      executable,
-      [
-        "-c",
-        `
+  for (const shell of ["bash", "zsh"] as const)
+    it.skipIf(!existsSync("/bin/" + shell))(`prints and runs ${shell} wrappers, preserving aliases`, async () => {
+      const { io, text } = capture();
+      expect(await run(["shell-init", shell], io)).toBe(0);
+      expect(text()).toContain(pinned);
+      expect(text()).toContain("run --");
+      expect(text()).toContain("command -v");
+      for (const name of ["claude", "codex", "opencode"]) expect(text()).toContain(name);
+      // Isolate PATH from agents installed on the developer's machine.
+      for (const name of ["claudfeine", "codex"]) writeFileSync(join(home, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
+      const script = join(home, "wrappers");
+      writeFileSync(script, text());
+      const executable = "/bin/" + shell;
+
+      const actual = execFileSync(
+        executable,
+        [
+          "-c",
+          `
       ${shell === "bash" ? "shopt -s expand_aliases" : ""}
-      alias claude='claudfeine --flag "two words"'
+      alias claude='MODE=dev claudfeine --flag "two words"'
       source "$1"
       source "$1"
       claude "hello world"
       codex test
-      if command -v opencode >/dev/null; then exit 9; fi
+      alias opencode='codex; echo untouched'
+      before=$(alias opencode)
+      source "$1"
+      [ "$(alias opencode)" = "$before" ] || exit 9
     `,
-        shell,
-        script,
-      ],
-      { env: { ...process.env, PATH: join(home, "bin") }, encoding: "utf8" },
-    );
-    expect(actual).toBe("<run>\n<-->\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
-  });
+          shell,
+          script,
+        ],
+        { env: { ...process.env, PATH: join(home, "bin") }, encoding: "utf8" },
+      );
+      expect(actual).toBe("<run>\n<-->\n<env>\n<MODE=dev>\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
+    });
 
   it.each(["alias claude=claudfeine\n", "alias claude=claudfeine", ""])("installs idempotently and removes only the block (%j)", async (original) => {
     const rc = join(home, "custom rc");
@@ -130,4 +144,39 @@ describe("shell wrappers", () => {
     expect(existsSync(rc)).toBe(true);
     expect(readFileSync(target, "utf8")).toBe("alias codex=codexfeine\n");
   });
+});
+
+it("preserves non-UTF-8 rc bytes and refuses malformed markers", async () => {
+  const rc = join(home, "rc");
+  const original = Buffer.from([35, 32, 233, 10, 255]);
+  writeFileSync(rc, original);
+  const { io } = capture();
+  expect(await run(["install", "--shell", "--rc", rc], io)).toBe(0);
+  expect(readFileSync(rc).subarray(0, original.length)).toEqual(original);
+  expect(await run(["uninstall", "--shell", "--rc", rc], io)).toBe(0);
+  expect(readFileSync(rc)).toEqual(original);
+  for (const broken of ["# >>> secretgate shell >>>\n", "# <<< secretgate shell <<<\n", "# >>> secretgate shell >>>\n# <<< secretgate shell <<<\n".repeat(2)]) {
+    writeFileSync(rc, broken);
+    expect(await run(["install", "--shell", "--rc", rc], io)).not.toBe(0);
+    expect(await run(["uninstall", "--shell", "--rc", rc], io)).not.toBe(0);
+    expect(readFileSync(rc, "utf8")).toBe(broken);
+  }
+});
+
+it("respects ZDOTDIR, warns for an unsourced bashrc, and refuses unsupported programs", async () => {
+  const { io } = capture();
+  const zdot = join(home, "zsh");
+  mkdirSync(zdot);
+  vi.stubEnv("ZDOTDIR", zdot);
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(existsSync(join(zdot, ".zshrc"))).toBe(true);
+  vi.stubEnv("SHELL", "/bin/bash");
+  writeFileSync(join(home, ".bash_profile"), "# no source\n");
+  expect(await run(["install", "--shell"], io)).toBe(0);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("does not source ~/.bashrc"));
+  expect(existsSync(join(home, ".bashrc"))).toBe(true);
+  writeFileSync(pinned, "#!/bin/sh\necho unsupported\n");
+  const rc = join(home, "unsupported");
+  expect(await run(["install", "--shell", "--rc", rc], io)).not.toBe(0);
+  expect(existsSync(rc)).toBe(false);
 });

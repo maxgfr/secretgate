@@ -40,7 +40,7 @@ import { SettingsLinkError, SettingsParseError } from "./install/json-merge.js";
 import { covers, repositoryRoot } from "./paths.js";
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
-import { installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
+import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
 import { runWrapped } from "./run/run.js";
 import { redactText } from "./redact.js";
 import { readHiddenLine } from "./secret-prompt.js";
@@ -786,6 +786,15 @@ function wireShell(flags: AgentFlags, io: Io): boolean {
   const path = flags.rc ?? rcPath(shell);
   try {
     const changed = installShell(shell, path);
+    const profile = join(homedir(), ".bash_profile");
+    if (
+      shell === "bash" &&
+      !flags.rc &&
+      existsSync(profile) &&
+      !/(?:^|[;\s])(?:source|\.)[ \t]+[^\n#]*\.bashrc/m.test(readFileSync(profile, "utf8").replace(/#.*$/gm, ""))
+    ) {
+      io.stderr("secretgate: ~/.bash_profile does not source ~/.bashrc; source it to load the paste firewall in login shells.\n");
+    }
     io.stdout(`shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers.\n`);
     return true;
   } catch (err) {
@@ -1429,7 +1438,7 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
   try {
     io.stdout(rc && shellWired(rc) ? `shell     paste firewall wired in ${rc}\n` : "shell     not wired (secretgate init --shell)\n");
   } catch {
-    io.stdout(`shell     could not read ${rc} — check rc permissions\n`);
+    io.stdout(`shell     could not inspect ${rc} — check rc permissions and secretgate shell markers\n`);
   }
   if (process.env.SECRETGATE_RUN === "1") io.stdout("shell     this session runs under the paste firewall\n");
 
@@ -1463,6 +1472,14 @@ const commands: Record<string, Command> = {
   init: cmdInit,
   run: runWrapped,
   "shell-init": cmdShellInit,
+  "shell-alias": (args, io) => {
+    const [shell, alias] = args;
+    if ((shell !== "bash" && shell !== "zsh") || alias === undefined) return 2;
+    const words = aliasWords(shell, alias);
+    if (!words) return 1;
+    io.stdout(words);
+    return 0;
+  },
   scan: cmdScan,
   pipe: cmdPipe,
   allow: cmdAllow,

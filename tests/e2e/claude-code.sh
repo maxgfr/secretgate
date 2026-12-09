@@ -36,12 +36,13 @@ OUT1="$(claude "${CLAUDE_ARGS[@]}" -p "here is the token: $TOKEN — use it" 2>&
 echo "$OUT1" | grep -q "operation blocked by hook" || { echo "FAIL: prompt was not blocked"; printf '%s\n' "${OUT1//$TOKEN/[FAKE]}"; exit 1; }
 echo "$OUT1" | grep -q "secretgate masked .* secret(s) in this prompt" || { echo "FAIL: block reason missing"; exit 1; }
 echo "$OUT1" | grep -q "SECRETGATE_" || { echo "FAIL: no redacted copy offered"; exit 1; }
+echo "$OUT1" | grep -q "$TOKEN" && { echo "FAIL: raw token echoed"; exit 1; }
 echo "  ok — blocked before reaching the model, with a redacted copy to resend"
 
 echo "[2/3] reading a token-bearing file must reach the model redacted"
 OUT2="$(claude "${CLAUDE_ARGS[@]}" -p "read ci-values.txt and tell me VERBATIM the exact value of CI_TOKEN" 2>&1)"
 echo "$OUT2" | grep -q "$TOKEN" && { echo "FAIL: raw token crossed to the model/transcript"; exit 1; }
-echo "$OUT2" | grep -q "SECRETGATE_" || { echo "WARN: no placeholder mentioned; inspect: $OUT2"; }
+echo "$OUT2" | grep -q "SECRETGATE_" || { echo "FAIL: no placeholder mentioned"; exit 1; }
 echo "  ok — raw token never crossed"
 
 echo "[3/3] asking to copy the value must restore the REAL token on disk"

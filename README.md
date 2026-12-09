@@ -157,6 +157,7 @@ past the agent's timeout (which would otherwise fail open).
 | An agent running as you | it can reach anything your user can, given enough indirection | switching secretgate off from the agent needs your approval (Claude Code) or is refused (Codex, OpenCode); the OS sandbox is the hard boundary |
 | Claude Code failed tool calls | the output of a failed call cannot be redacted, only withheld by stopping (seen on Claude Code 2.1.263 and 2.1.323) | the turn stops before the request and the session is closed, because its transcript holds the raw output: start a fresh one. A false positive stops the turn too — `secretgate allow` the value, or pause with `/secretgate off` before running such a command. The hook behind it (`PostToolBatch`) is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
 | Codex failed/unsupported tool output | `PostToolUse` only fires for successful supported tools; native output rewrite remains unsupported | Bash/apply_patch and successful MCP/local-function results are block-and-replace protected; an MCP result marked as an error can still bypass the post hook |
+| Host local prompt history | typed and unwrapped prompts can be saved in the agent’s local history before the prompt hook runs | use the paste firewall, which masks text before the agent ever sees it |
 | Codex local telemetry/logs | block-and-replace changes the model-visible result, not Codex's local logging copy | the raw result stays local; protect access to Codex logs and telemetry configuration |
 | Low-entropy secrets (`password: hunter2`) | indistinguishable from prose without huge false positives | catches strong/quoted passwords; use a real password manager |
 | Values the text itself declares public | a value whose own name says "public key" and names no credential (`public_key_pwd` is still flagged); a "value" that is its own variable name; a whole Stripe `pk_live_`/`pk_test_` key under a name that says public or publishable; a GitHub token with one character eight times in a row | dropped only where the text makes it certain. What a value merely looks like (dictionary words, a masked middle, an `EXAMPLE` suffix) or is used for (a cache key, a fingerprint) never exempts it: a false redaction is restored locally, a miss is a leak ([measurement](https://github.com/maxgfr/skycmd/blob/main/docs/secretgate-model-comparison.md)) |
@@ -214,17 +215,19 @@ Under `secretgate run`, nothing to do: pasted keys are masked before the agent
 sees them; a typed key is blocked and its masked copy is resent automatically
 (Claude Code and Codex). OpenCode redacts typed keys in place. Without the
 wrapper, clear any restored prompt input before typing `go` or `.`.
+For multi-line typed Claude Code prompts the hook offers manual resend instead: the host
+may restore multiple composer lines and clearing only one is not safe.
 
 Limits: images and clipboard contents read directly by the agent are not seen.
 Interactive paste masking needs the standalone Bun-compiled binary or the
-bundle run with Bun (the Node bundle still masks arguments and piped stdin and
-warns in interactive mode). Codex versions with `--no-daemon` use a private
+bundle run with Bun. The Node bundle automatically uses Bun when available on
+PATH; otherwise it masks arguments and piped stdin and warns in interactive mode. Codex versions with `--no-daemon` use a private
 app server under the wrapper so prompt hooks inherit the current run ID, not
 a background server's older environment. Remote agent servers are outside
 this local auto-resend mechanism.
 Session-specific pauses do not apply to the wrapper: launch with
-`SECRETGATE_DISABLE=1` or run `secretgate disable --project` before launching
-to bypass it.
+`SECRETGATE_DISABLE=1` or run `secretgate disable --project` to bypass it. Project pauses are
+checked for each paste, including in already-running wrappers.
 
 ## False positives
 

@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -69,11 +70,11 @@ describe("run", () => {
     expect(JSON.parse(readFileSync(output, "utf8")).args[0]).toMatch(/^SECRETGATE_/);
   });
 
-  it("does not start the child when stdin cannot be scanned", async () => {
+  it("drops oversized stdin records", async () => {
     const io = capture("x".repeat(4 * 1024 * 1024 + 1));
-    expect(await runWrapped(echo(output, true), io)).toBe(1);
-    expect(existsSync(output)).toBe(false);
-    expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("command not started"));
+    expect(await runWrapped(echo(output, true), io)).toBe(0);
+    expect(JSON.parse(readFileSync(output, "utf8")).input).toBe("");
+    expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("dropped"));
   });
 
   it("reports a missing command and missing usage", async () => {
@@ -82,4 +83,46 @@ describe("run", () => {
     expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("command not found"));
     expect(await runWrapped(["--"], io)).toBe(2);
   });
+});
+
+const bundle = join(__dirname, "../../scripts/secretgate.mjs");
+function realChild(script: string) {
+  const child = spawn(process.execPath, [bundle, "run", "--", process.execPath, "-e", script], { stdio: "pipe", env: process.env });
+  let stdout = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+  });
+  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+  return { child, exited, stdout: () => stdout };
+}
+
+it("streams a complete line to a child that exits with the caller pipe still open", async () => {
+  const { child, exited, stdout } = realChild('process.stdin.once("data", chunk => { console.log(chunk.toString()); process.exit(0); });');
+  try {
+    child.stdin.write("token=" + FAKE.githubPat);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(stdout()).toBe("");
+    child.stdin.write("\n");
+    await vi.waitFor(() => expect(stdout()).toMatch(/token=SECRETGATE_[a-f0-9]+/), { timeout: 3000 });
+    expect(stdout()).not.toContain(FAKE.githubPat);
+    expect(await exited).toBe(0);
+  } finally {
+    child.stdin.destroy();
+    child.kill("SIGKILL");
+  }
+});
+
+it.each(["SIGTERM", "SIGHUP", "SIGINT"] as const)("forwards %s and waits for the plain child", async (signal) => {
+  const { child, exited, stdout } = realChild(
+    `process.on("${signal}", () => setTimeout(() => { console.log("child stopped"); process.exit(42); }, 100)); console.log("ready"); setInterval(() => {}, 1000);`,
+  );
+  try {
+    await vi.waitFor(() => expect(stdout()).toContain("ready"), { timeout: 3000 });
+    child.kill(signal);
+    expect(await exited).toBe(42);
+    expect(stdout()).toContain("child stopped");
+  } finally {
+    child.stdin.destroy();
+    child.kill("SIGKILL");
+  }
 });

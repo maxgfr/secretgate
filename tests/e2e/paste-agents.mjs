@@ -26,6 +26,119 @@ async function waitFor(predicate, label, ms = timeout) {
   throw new Error("Timed out: " + label);
 }
 
+// Transport regressions with a tiny raw-mode child, independent of the
+// agent versions: a redirected stdout must stay separate from the TTY,
+// and a Node launch must still get a Bun PTY with live pause checking.
+async function transport() {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "secretgate-transport-")));
+  const env = {
+    PATH: process.env.PATH,
+    HOME: scratch,
+    SHELL: "/bin/zsh",
+    TERM: "xterm-256color",
+    SECRETGATE_HOME: join(scratch, "vault"),
+    SECRETGATE_DISABLE: "0",
+  };
+  const cli = (...args) => execFileSync("node", [bundle, ...args], { cwd: scratch, env, stdio: "pipe" });
+  const captured = join(scratch, "stdout");
+  const raw = join(scratch, "raw");
+  let child;
+  let screen = "";
+  const terminal = {
+    cols: 80,
+    rows: 24,
+    data(_term, bytes) {
+      screen += Buffer.from(bytes).toString("utf8");
+    },
+  };
+  try {
+    // An old pinned binary must not win over the bundle just installed.
+    const bin = join(env.SECRETGATE_HOME, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "secretgate"), "#!/bin/sh\necho old version\n", { mode: 0o755 });
+    const rc = join(scratch, ".zshrc");
+    cli("install", "--shell", "--rc", rc);
+    assert(readFileSync(rc, "utf8").includes("'" + Bun.which("bun") + "'"));
+    assert.deepEqual(readFileSync(join(bin, "secretgate.mjs")), readFileSync(bundle));
+    console.log("PASS shell install pins current bundle and absolute Bun");
+
+    const redirect = [
+      "sh",
+      "-c",
+      'exec "$@" > "$CAPTURE"',
+      "sh",
+      "bun",
+      bundle,
+      "run",
+      "--",
+      "node",
+      "-e",
+      'console.log(JSON.stringify({input:process.stdin.isTTY, output:!!process.stdout.isTTY, arg:process.argv[1]})); console.error("separate stderr")',
+      fake,
+    ];
+    child = Bun.spawn(redirect, { cwd: scratch, env: { ...env, CAPTURE: captured }, terminal });
+    assert.equal(await child.exited, 0);
+    child.terminal.close();
+    const result = JSON.parse(readFileSync(captured, "utf8"));
+    assert.equal(result.input, true);
+    assert.equal(result.output, false);
+    assert.match(result.arg, placeholder);
+    assert(screen.includes("separate stderr"));
+    assert(!readFileSync(captured, "utf8").includes("separate stderr"));
+    console.log("PASS wrapper redirected stdout");
+
+    screen = "";
+    const node = Bun.which("node");
+    const command = join(scratch, "plain-child");
+    writeFileSync(command, "#!/bin/sh\nprintf 'plain child ready\\n'\n", { mode: 0o755 });
+    child = Bun.spawn([node, bundle, "run", "--", command], { cwd: scratch, env: { ...env, PATH: scratch }, terminal });
+    assert.equal(await child.exited, 0);
+    child.terminal.close();
+    assert(screen.includes("plain child ready"));
+    assert(screen.includes("paste masking needs"));
+    assert(!screen.includes(command), "fallback warning echoed command name");
+    console.log("PASS wrapper warning without Bun");
+
+    // Start paused, then re-enable without restarting. Node must transparently
+    // select Bun so the bracketed paste still gets intercepted.
+    cli("disable", "--project");
+    screen = "";
+    const script =
+      'const fs=require("node:fs");process.stdin.setRawMode(true);process.stdin.on("data", b=>fs.appendFileSync(process.argv[1],b));console.log("ready "+process.env.SECRETGATE_RUN)';
+    child = Bun.spawn(["node", bundle, "run", "--", "node", "-e", script, raw], { cwd: scratch, env, terminal });
+    await waitFor(() => screen.includes("ready 1"), "Node to Bun PTY");
+    child.terminal.write(paste);
+    await waitFor(() => existsSync(raw) && readFileSync(raw, "utf8").includes(fake), "paused paste");
+    cli("enable", "--project");
+    writeFileSync(raw, "");
+    child.terminal.write("\x1b[20");
+    await pause(50);
+    child.terminal.write("0~deploy with " + fake + " please\x1b[201~");
+    const recorded = () => readFileSync(raw, "utf8");
+    await waitFor(() => placeholder.test(recorded()), "delayed split paste masked after re-enable");
+    assert(!recorded().includes(fake));
+    assert.match(recorded(), /deploy with SECRETGATE_[a-f0-9]{12,16} please/);
+    writeFileSync(raw, "");
+    child.terminal.write("\x1b[200~" + fake);
+    await waitFor(() => recorded().includes("\x07"), "paste timeout", 5000);
+    child.terminal.write("\x03");
+    await waitFor(() => recorded().includes("\x03"), "interrupt after timeout");
+    child.terminal.write(fake + "\x1b[201~done");
+    await waitFor(() => recorded().includes("done"), "discarded paste tail and resumed keyboard");
+    assert(!recorded().includes(fake));
+    console.log("PASS wrapper Node fallback, live pause, split marker, timeout and discard");
+  } finally {
+    if (child && child.exitCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([child.exited, pause(2000)]);
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+      child.terminal.close();
+    }
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 async function fixture(agent) {
   const scratch = realpathSync(mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), "secretgate-paste-")));
   const cwd = join(scratch, "project");
@@ -173,9 +286,46 @@ async function fixture(agent) {
     }
     const version = execFileSync(command, ["--version"], { cwd, env, encoding: "utf8" }).trim();
     console.log(agent + " " + version);
+    let expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please/;
+    // A direct prompt is a user text block. For a blocked prompt, the
+    // user's "go" is the turn and the hook supplies the actual request as
+    // additional context (the host may encode it as a system message).
+    const submissions = () =>
+      Math.max(
+        0,
+        ...requests.map(({ body }) => {
+          const turns = body.messages ?? body.input ?? [];
+          if (!Array.isArray(turns)) return 0;
+          const direct = turns.filter((turn) => {
+            if (turn.role !== "user") return false;
+            const blocks = Array.isArray(turn.content) ? turn.content.map((b) => b.text) : [turn.content];
+            return blocks.some((value) => typeof value === "string" && expected.test(value) && value.match(expected)?.[0] === value);
+          }).length;
+          const replay = [...turns, { content: body.system }].some((turn) => {
+            const content = JSON.stringify(turn.content ?? "");
+            return content.includes("the user's previous message") && expected.test(content);
+          });
+          const go = turns.filter(
+            (turn) => turn.role === "user" && (turn.content === "go" || (Array.isArray(turn.content) && turn.content.some((block) => block.text === "go"))),
+          ).length;
+          return Math.max(direct, replay ? go : 0);
+        }),
+      );
+    const goCount = () =>
+      Math.max(
+        0,
+        ...requests.map(({ body }) => {
+          const turns = body.messages ?? body.input ?? [];
+          return Array.isArray(turns)
+            ? turns.filter(
+                (turn) => turn.role === "user" && (turn.content === "go" || (Array.isArray(turn.content) && turn.content.some((b) => b.text === "go"))),
+              ).length
+            : 0;
+        }),
+      );
     function check() {
       if (failure) throw failure;
-      return requests.some((r) => placeholder.test(r.raw));
+      return submissions() > 0;
     }
     function reset(restore = false) {
       requests.length = 0;
@@ -238,6 +388,7 @@ async function fixture(agent) {
       await waitFor(check, "masked paste request");
       assert(!screen().includes(fake), "raw paste reached the agent input");
       assert(!/nothing\s*was\s*sent/i.test(screen()), "paste fell through to the prompt hook");
+      assert.equal(submissions(), 1, "unexpected first submission count");
       pass("paste firewall");
       const path = join(cwd, "token.txt");
       await waitFor(() => {
@@ -246,6 +397,18 @@ async function fixture(agent) {
       }, "restore token.txt");
       pass("restore");
     });
+
+    // Check only the wrapped paste: a typed/unwrapped prompt can be stored
+    // locally by the host before its hook runs.
+    const history =
+      agent === "codex"
+        ? join(env.CODEX_HOME, "history.jsonl")
+        : agent === "opencode"
+          ? join(env.XDG_STATE_HOME, "opencode", "prompt-history.jsonl")
+          : join(env.CLAUDE_CONFIG_DIR, "history.jsonl");
+    assert(existsSync(history), "agent prompt history missing: " + history);
+    assert(!readFileSync(history, "utf8").includes(fake), "raw paste reached local prompt history");
+    assert.match(readFileSync(history, "utf8"), expected);
 
     reset();
     await tui(false, async (send, screen) => {
@@ -263,10 +426,12 @@ async function fixture(agent) {
         send("\r");
       }
       await waitFor(check, "masked prompt request");
+      assert.equal(submissions(), 1, "unexpected manual submission count");
       pass(agent === "opencode" ? "in-place prompt redaction" : "two-step");
     });
 
     reset();
+    expected = /Token SECRETGATE_[a-f0-9]{12,16}/;
     const result = Bun.spawn(["bun", bundle, "run", "--", command, ...noninteractive, "Token " + fake], {
       cwd,
       env,
@@ -283,8 +448,9 @@ async function fixture(agent) {
     pass("argv");
 
     reset();
+    expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please/;
     await tui(true, async (send, screen) => {
-      for (const char of "deploy with " + fake) {
+      for (const char of "deploy with " + fake + " please") {
         send(char);
         await pause(20);
       }
@@ -296,17 +462,73 @@ async function fixture(agent) {
         const signals = readdirSync(join(state, "run"));
         assert.equal(signals.length, 1, "hook did not signal this wrapper");
         assert.match(signals[0], /^[a-f0-9]{32}$/);
-        assert.match(readFileSync(join(state, "run", signals[0]), "utf8"), /^\d+$/);
+        assert.match(readFileSync(join(state, "run", signals[0]), "utf8"), /^\d{13} [a-f0-9]{64}$/);
       }
       await waitFor(check, "automatic masked request");
+      await pause(1000);
+      const count = requests.length;
+      await pause(5000);
+      assert.equal(requests.length, count, "automatic resend loop");
+      assert.equal(submissions(), 1, "unexpected typed submission count");
+      assert.equal(goCount(), agent === "opencode" ? 0 : 1, "unexpected go count");
       pass(agent === "opencode" ? "typed in-place redaction" : "auto-go");
     });
+    if (agent === "claude-code") {
+      reset();
+      await tui(true, async (send, screen) => {
+        for (const char of "deploy with " + fake + " please") {
+          send(char);
+          await pause(20);
+        }
+        send("\\");
+        send("\r");
+        await pause(200);
+        send("second line");
+        await pause(200);
+        send("\r");
+        await waitFor(() => /Type\s*`go`/i.test(screen()), "manual multiline fallback");
+        assert.equal(requests.length, 0, "blocked multiline prompt sent a request");
+        await pause(5000);
+        assert.equal(requests.length, 0, "multiline automatic resend loop");
+        assert.deepEqual(readdirSync(join(state, "run")), [], "multiline signalled an unsafe auto-go");
+        assert.equal(goCount(), 0);
+        check(); // Surface any raw-request failure, even if it was rejected.
+        assert.match(screen(), /second\s*line/i);
+        const pending = readdirSync(join(state, "pending"));
+        assert.equal(pending.length, 1);
+        const copy = JSON.parse(readFileSync(join(state, "pending", pending[0]), "utf8")).masked;
+        assert.match(copy, /deploy with SECRETGATE_[a-f0-9]{12,16} please\nsecond line/);
+        // Manual fallback is still a complete replay, not a partial prompt.
+        send("\x03");
+        await pause(300);
+        send("go");
+        await pause(200);
+        send("\r");
+        expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please\\nsecond line/;
+        await waitFor(check, "complete multiline replay");
+        assert.equal(goCount(), 1);
+        await pause(1000);
+        const count = requests.length;
+        await pause(5000);
+        assert.equal(requests.length, count, "multiline manual replay loop");
+        check();
+        expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please/;
+        pass("multiline safe fallback");
+      });
+    }
     assert.deepEqual(readdirSync(join(state, "run")), [], "wrapper left a stale signal");
   } finally {
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
     rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
+}
+
+try {
+  await transport();
+} catch (error) {
+  console.error("FAIL wrapper transport", error);
+  process.exitCode = 1;
 }
 
 for (const agent of agents) {

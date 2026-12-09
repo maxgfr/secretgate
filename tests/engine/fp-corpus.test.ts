@@ -1,6 +1,9 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { redactText } from "../../src/redact.js";
+import { Vault } from "../../src/vault/vault.js";
 import { scan } from "../../src/engine/scanner.js";
 
 const CORPUS_DIR = join(__dirname, "..", "fixtures", "fp-corpus");
@@ -15,6 +18,14 @@ describe("false-positive corpus", () => {
       const text = readFileSync(join(CORPUS_DIR, file), "utf8");
       const findings = scan(text);
       expect(findings.map((f) => `${f.ruleId}: ${f.secret.slice(0, 20)}…`)).toEqual([]);
+      const home = mkdtempSync(join(tmpdir(), "secretgate-fp-"));
+      try {
+        const result = redactText(text, new Vault(home), "fp-corpus");
+        expect(result.text).toBe(text);
+        expect(result.replaced).toEqual([]);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
     });
   }
 

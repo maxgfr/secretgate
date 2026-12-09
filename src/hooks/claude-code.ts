@@ -116,7 +116,11 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
   if (event === "user-prompt-submit") {
     const cfg = input ? load(str(input.cwd)) : undefined;
     const outOfScope = cfg && input ? promptScopeViolation(cfg.scopes, String(input.prompt ?? ""), str(input.cwd) ?? process.cwd()) : undefined;
-    if (outOfScope) return { stdout: JSON.stringify({ decision: "block", reason: outOfScope }), exit: 0 };
+    if (outOfScope)
+      return {
+        stdout: JSON.stringify({ decision: "block", reason: redactText(outOfScope, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+        exit: 0,
+      };
     if (!notices) return PASS;
     // Announced on every prompt, not on every tool call: once per turn is loud
     // enough to be impossible to forget, quiet enough to stay usable.
@@ -141,6 +145,7 @@ interface HookOptions {
   notices?: boolean;
   blockFallback?: boolean;
   suppressOriginalPrompt?: boolean;
+  autoResendMultiline?: boolean;
 }
 
 export async function handleClaudeCode(event: string, rawStdin: string, opts: HookOptions = {}): Promise<HookResult> {
@@ -214,7 +219,7 @@ async function handleEnabled(event: string, rawStdin: string, parsed: Record<str
   const cfg = loadConfig(str(input.cwd));
   switch (event) {
     case "user-prompt-submit":
-      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false);
+      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false, opts.autoResendMultiline === true);
     case "pre-tool-use":
       return preToolUse(input, cfg);
     case "post-tool-use":
@@ -226,7 +231,7 @@ async function handleEnabled(event: string, rawStdin: string, parsed: Record<str
   }
 }
 
-function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, suppressOriginalPrompt: boolean): HookResult {
+function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, suppressOriginalPrompt: boolean, autoResendMultiline: boolean): HookResult {
   const original = String(input.prompt ?? "");
   const session = str(input.session_id);
   const masked = session && isResend(original) ? takePendingPrompt(session) : undefined;
@@ -234,21 +239,28 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   // @file mentions inline file content without firing a tool hook.
   const cwd = str(input.cwd) ?? process.cwd();
   const outOfScope = promptScopeViolation(cfg.scopes, prompt, cwd);
-  if (outOfScope) return { stdout: JSON.stringify({ decision: "block", reason: outOfScope }), exit: 0 };
+  if (outOfScope)
+    return {
+      stdout: JSON.stringify({ decision: "block", reason: redactText(outOfScope, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+      exit: 0,
+    };
   if (masked === undefined && prompt.includes(ALLOW_TAG)) return PASS;
   // The host inlines an @-mentioned file with no tool call to deny: check the
   // mention itself (test fixtures are exempt, as for Read).
   const sensitive = promptMentions(prompt, cwd).find((m) => sensitivePathMatch(m.abs, cfg.allowlist, cwd));
   if (sensitive) {
     const reason = `secretgate blocked this prompt: @${sensitive.raw} looks sensitive, and mentioning it would send its content to the model. Reference the values as env vars instead, allow the file with \`secretgate allow --path '${sensitive.raw}'\`, or add ${ALLOW_TAG} to send it anyway.`;
-    return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
+    return {
+      stdout: JSON.stringify({ decision: "block", reason: redactText(reason, new Vault(), "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text }),
+      exit: 0,
+    };
   }
   if (masked !== undefined) {
     return {
       stdout: JSON.stringify({
         hookSpecificOutput: {
           hookEventName: "UserPromptSubmit",
-          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${masked}\n>>>`,
+          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${redactText(masked, new Vault(), "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS }).text}\n>>>`,
         },
       }),
       exit: 0,
@@ -262,7 +274,9 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   let automatic = false;
   if (session) {
     try {
-      automatic = savePendingPrompt(session, r.text);
+      // Claude restores the original multiline composer. Ctrl-U cannot
+      // reliably clear all its lines; in that case offer manual resend.
+      automatic = savePendingPrompt(session, r.text, autoResendMultiline || !/[\r\n]/.test(original));
       saved = true;
     } catch {
       // The copy is still safe to offer manually; never pass the original.
@@ -281,7 +295,7 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, sup
   return {
     stdout: JSON.stringify({
       decision: "block",
-      reason,
+      reason: redactText(reason, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
       ...(suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
     }),
     exit: 0,

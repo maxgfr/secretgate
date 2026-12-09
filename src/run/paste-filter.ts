@@ -2,6 +2,7 @@ const START = "\x1b[200~";
 const END = "\x1b[201~";
 
 export const MAX_PASTE = 4 * 1024 * 1024;
+export const PASTE_IDLE_MS = 3000;
 
 // Keep only the longest suffix that could become a marker on the next push.
 function partialMarker(text: string, marker: string): number {
@@ -13,75 +14,111 @@ function partialMarker(text: string, marker: string): number {
 
 export function createPasteFilter({ redact, maxPaste = MAX_PASTE }: { redact: (text: string) => string; maxPaste?: number }) {
   let pending = "";
-  let inside = false;
-  let dropped = false;
+  let mode: "normal" | "paste" | "discard" = "normal";
   let size = 0;
   let pieces: string[] = [];
+  let userEnter = false;
+  let depth = 0;
 
-  function append(text: string): void {
-    if (dropped) return;
+  function drop(): string {
+    mode = "discard";
+    pieces = [];
+    size = 0;
+    return "\x07";
+  }
+
+  function append(text: string): string {
+    if (mode === "discard") {
+      // A stream without an END cannot be distinguished from more keyboard
+      // input. Permit interrupt, but never forward the discarded payload.
+      return text.includes("\x03") ? "\x03" : "";
+    }
     size += Buffer.byteLength(text, "utf8");
-    if (size > maxPaste) {
-      dropped = true;
-      pieces = [];
-    } else if (text) pieces.push(text);
+    if (size > maxPaste) return drop();
+    if (text) pieces.push(text);
+    return "";
+  }
+
+  function reset(): void {
+    mode = "normal";
+    depth = 0;
+    size = 0;
+    pieces = [];
   }
 
   function finish(): string {
     try {
-      return dropped ? "\x07" : START + redact(pieces.join("")) + END;
+      return mode === "discard" ? "" : START + redact(pieces.join("")) + END;
     } catch {
       return "\x07";
     } finally {
-      inside = dropped = false;
-      size = 0;
-      pieces = [];
+      reset();
     }
   }
 
   return {
     push(chunk: string): string {
+      userEnter = false;
       let data = pending + chunk;
       pending = "";
       let out = "";
       while (data.length) {
-        const marker = inside ? END : START;
-        const at = data.indexOf(marker);
-        if (at < 0) {
-          const held = partialMarker(data, marker);
+        const markers = mode === "normal" ? [START] : [START, END];
+        const hits = markers
+          .map((marker) => ({ marker, at: data.indexOf(marker) }))
+          .filter((h) => h.at >= 0)
+          .sort((a, b) => a.at - b.at);
+        const hit = hits[0];
+        const held = hit ? 0 : Math.max(...markers.map((marker) => partialMarker(data, marker)));
+        const ready = data.slice(0, hit?.at ?? data.length - held);
+        if (mode === "normal") {
+          out += ready;
+          if (ready) userEnter = ready.endsWith("\r");
+        } else out += append(ready);
+        if (!hit) {
           pending = data.slice(data.length - held);
-          const ready = data.slice(0, data.length - held);
-          if (inside) append(ready);
-          else out += ready;
           break;
         }
-        const ready = data.slice(0, at);
-        if (inside) {
-          append(ready);
-          out += finish();
+        if (hit.marker === END) {
+          if (--depth === 0) out += finish();
+        } else if (mode === "normal") {
+          mode = "paste";
+          depth = 1;
+          userEnter = false;
         } else {
-          out += ready;
-          inside = true;
+          depth++;
+          if (mode === "paste") out += drop();
         }
-        data = data.slice(at + marker.length);
+        data = data.slice(hit.at + hit.marker.length);
       }
       return out;
     },
+    get userEnter(): boolean {
+      return userEnter && mode === "normal" && !pending;
+    },
+    get inPaste(): boolean {
+      return mode === "paste";
+    },
+    get releaseDelay(): number | undefined {
+      if (mode !== "normal") return undefined;
+      return pending === "\x1b" ? 15 : pending === "\x1b[" ? 100 : undefined;
+    },
     get hasHeldBytes(): boolean {
-      return !inside && pending.length > 0;
+      return mode === "normal" && pending.length > 0;
     },
     release(): string {
-      if (inside) return "";
+      if (mode !== "normal" || (pending !== "\x1b" && pending !== "\x1b[")) return "";
       const out = pending;
       pending = "";
       return out;
     },
+    expire(): string {
+      return mode === "paste" ? drop() : "";
+    },
     flush(): string {
-      const out = inside ? "\x07" : pending;
+      const out = mode === "paste" ? "\x07" : mode === "normal" ? pending : "";
       pending = "";
-      inside = dropped = false;
-      size = 0;
-      pieces = [];
+      reset();
       return out;
     },
   };

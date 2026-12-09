@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, rmSync, watch } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
@@ -8,12 +9,12 @@ function signalPath(id: string | undefined): string | undefined {
 }
 
 /** Called only after the pending masked prompt has been saved. */
-export function signalPendingPrompt(id = process.env.SECRETGATE_RUN_ID): boolean {
+export function signalPendingPrompt(session: string, id = process.env.SECRETGATE_RUN_ID): boolean {
   const path = signalPath(id);
   if (!path) return false;
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    writeFileAtomic(path, String(Date.now()), 0o600);
+    writeFileAtomic(path, Date.now() + " " + createHash("sha256").update(session).digest("hex"), 0o600);
     return true;
   } catch {
     return false;
@@ -21,7 +22,7 @@ export function signalPendingPrompt(id = process.env.SECRETGATE_RUN_ID): boolean
 }
 
 /** Watch the directory, not the inode: the hook replaces the file atomically. */
-export function watchPendingPrompt(id: string, send: (data: string) => void, debounceMs = 450, pollMs = 1000, submitMs = 150): () => void {
+export function watchPendingPrompt(id: string, send: (data: string) => void, debounceMs = 450, pollMs = 1000, submitMs = 150) {
   const path = signalPath(id);
   if (!path) throw new Error("invalid run id");
   const dir = dirname(path);
@@ -31,16 +32,28 @@ export function watchPendingPrompt(id: string, send: (data: string) => void, deb
   let seen: string | undefined;
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let submit: ReturnType<typeof setTimeout> | undefined;
+  let entered = 0;
+  let bound: string | undefined;
+  const cancel = () => {
+    clearTimeout(debounce);
+    clearTimeout(submit);
+    entered = 0;
+  };
   const check = () => {
     if (stopped) return;
     let identity: string;
+    let hash: string;
+    let timestamp: number;
     try {
       // Atomic replacement gives each signal a distinct inode, even if two
       // hook processes happen to record the same millisecond timestamp.
       const fd = openSync(path, "r");
       try {
         const stamp = readFileSync(fd, "utf8");
-        if (!/^\d+$/.test(stamp)) return;
+        const parts = /^(\d{13}) ([a-f0-9]{64})$/.exec(stamp);
+        if (!parts || parts[0] !== stamp) return;
+        timestamp = Number(parts[1]);
+        hash = parts[2] ?? "";
         identity = stamp + ":" + fstatSync(fd).ino;
       } finally {
         closeSync(fd);
@@ -50,11 +63,15 @@ export function watchPendingPrompt(id: string, send: (data: string) => void, deb
     }
     if (identity === seen) return;
     seen = identity;
+    if (!entered || Date.now() - entered > 5000 || timestamp < entered || timestamp > Date.now() || (bound && bound !== hash)) return;
     clearTimeout(debounce);
     debounce = setTimeout(() => {
       // Claude restores blocked text into the composer; Ctrl-U clears it.
       // Codex treats a rapid text + Enter burst as pasted text, not a submit.
       // Only the literal "go" is injected; the masked copy stays in the hook.
+      if (!entered || Date.now() - entered > 5000) return;
+      bound = hash;
+      entered = 0;
       send("\x15go");
       clearTimeout(submit);
       submit = setTimeout(() => send("\r"), submitMs);
@@ -68,12 +85,18 @@ export function watchPendingPrompt(id: string, send: (data: string) => void, deb
     // Filesystems without watch support still have the polling fallback.
   }
   const poll = setInterval(check, pollMs);
-  return () => {
-    stopped = true;
-    watcher?.close();
-    clearInterval(poll);
-    clearTimeout(debounce);
-    clearTimeout(submit);
-    rmSync(path, { force: true });
+  return {
+    userInput(enter: boolean) {
+      cancel();
+      if (enter) entered = Date.now();
+    },
+    stop() {
+      stopped = true;
+      watcher?.close();
+      clearInterval(poll);
+      clearTimeout(debounce);
+      clearTimeout(submit);
+      rmSync(path, { force: true });
+    },
   };
 }

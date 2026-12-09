@@ -1,4 +1,4 @@
-import { type Finding, type ScanConfig, scan } from "./engine/scanner.js";
+import { type Finding, type ScanConfig, scan, ScanBudgetError } from "./engine/scanner.js";
 import { PLACEHOLDER_LENGTHS, PLACEHOLDER_PREFIX, PLACEHOLDER_RE } from "./vault/placeholder.js";
 import type { Vault } from "./vault/vault.js";
 
@@ -61,6 +61,46 @@ export function redactText(text: string, vault: Vault, source: string, cfg: Scan
     for (const x of [...added].sort((a, b) => a.start - b.start)) if (disjoint.every((d) => x.start >= d.end || x.end <= d.start)) disjoint.push(x);
     if (disjoint.length > 0) findings = [...ruleFindings, ...disjoint].sort((a, b) => a.start - b.start);
   }
+  // Contextual rules recognize an assignment, but the same value can occur
+  // again in prose. Keep rule spans authoritative and extend to exact copies.
+  const expand = (t: string, detected: Finding[]): Finding[] => {
+    if (!detected.length) return detected;
+    const ordered = [...detected].sort((a, b) => a.start - b.start);
+    const candidates: Finding[] = [];
+    const unique = new Map(detected.map((f) => [f.secret, f]));
+    const budget = () => {
+      if (deadline !== undefined && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
+    };
+    for (const f of unique.values()) {
+      if (f.secret.length < 8) continue;
+      let i = 0;
+      for (let at = t.indexOf(f.secret); at >= 0; at = t.indexOf(f.secret, at + 1)) {
+        budget();
+        const end = at + f.secret.length;
+        while (i < ordered.length && ordered[i]!.end <= at) i++;
+        if (ordered[i] && ordered[i]!.start < end) continue;
+        candidates.push({ ...f, start: at, end, match: f.secret });
+      }
+      budget();
+    }
+    // Copies of different values can overlap each other. Prefer the longer
+    // copy at the same offset and otherwise keep the first disjoint span.
+    candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+    const added: Finding[] = [];
+    let line = 0;
+    let newline = t.indexOf("\n");
+    for (const f of candidates) {
+      budget();
+      if (added.length && added[added.length - 1]!.end > f.start) continue;
+      while (newline >= 0 && newline < f.start) {
+        line++;
+        newline = t.indexOf("\n", newline + 1);
+      }
+      added.push({ ...f, line });
+    }
+    return [...ordered, ...added].sort((a, b) => a.start - b.start);
+  };
+  findings = expand(text, findings);
   if (findings.length === 0) return { text, findings, replaced: [] };
   const replaced: RedactResult["replaced"] = [];
   let current = text;
@@ -79,7 +119,7 @@ export function redactText(text: string, vault: Vault, source: string, cfg: Scan
     });
     pieces.push(current.slice(at));
     current = pieces.join("");
-    found = scanNow(current);
+    found = expand(current, scanNow(current));
   }
   if (found.length > 0) throw new RedactionUnsettledError();
   return { text: current, findings, replaced };

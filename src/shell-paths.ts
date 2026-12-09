@@ -964,6 +964,17 @@ function unwrap(words: ShellWord[]): Unwrapped {
     while (k < words.length && (ASSIGNMENT.test(words[k]!.text) || KEYWORDS.has(words[k]!.text))) k++;
     if (k >= words.length) return { index: k, cwdWord };
     const name = basename(words[k]!.text);
+    const verb =
+      name === "secretgate" || name === "secretgate.mjs"
+        ? k + 1
+        : /^(?:node|nodejs|bun)$/.test(name) && basename(words[k + 1]?.text ?? "") === "secretgate.mjs"
+          ? k + 2
+          : -1;
+    if (verb >= 0 && words[verb]?.text === "run") {
+      k = verb + 1;
+      if (words[k]?.text === "--") k++;
+      continue;
+    }
     const spec = WRAPPERS[name];
     if (!spec) return { index: k, cwdWord };
     const p = parseArgs(words, k + 1, { ...spec, stopAtPositional: true });

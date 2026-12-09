@@ -1,8 +1,9 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, join } from "node:path";
+import { basename, join } from "node:path";
 import { rewriteFileAtomic } from "../fs-atomic.js";
-import { type Invocation, pinSelf, pinnedBinaryPath, pinnedBundlePath, selfInvocation } from "../self.js";
+import { currentContext, findBun, type Invocation, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation, selfForm, selfInvocation } from "../self.js";
 import { defaultVaultHome } from "../vault/vault.js";
 
 export type Shell = "zsh" | "bash";
@@ -13,7 +14,7 @@ export function loginShell(): Shell | undefined {
 }
 
 export function rcPath(shell: Shell): string {
-  return join(homedir(), shell === "zsh" ? ".zshrc" : ".bashrc");
+  return join(shell === "zsh" ? process.env.ZDOTDIR || homedir() : homedir(), shell === "zsh" ? ".zshrc" : ".bashrc");
 }
 
 function quote(word: string): string {
@@ -24,48 +25,91 @@ function prefix(inv: Invocation): string {
   return [inv.file, ...inv.args].map(quote).join(" ");
 }
 
-export function shellInvocation(fallback: Invocation): Invocation {
+function invocations(fallback: Invocation): Invocation[] {
   const binary = pinnedBinaryPath(defaultVaultHome());
-  if (existsSync(binary)) return { file: binary, args: [] };
   const bundle = pinnedBundlePath(defaultVaultHome());
-  if (existsSync(bundle)) {
-    for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-      try {
-        const candidate = join(dir, "bun");
-        accessSync(candidate, constants.X_OK);
-        if (statSync(candidate).isFile()) return { file: "bun", args: [bundle] };
-      } catch {
-        // Not an executable on PATH.
-      }
+  const bun = findBun();
+  return [...(existsSync(binary) ? [{ file: binary, args: [] }] : []), ...(bun && existsSync(bundle) ? [{ file: bun, args: [bundle] }] : []), fallback];
+}
+
+export function shellInvocation(fallback: Invocation): Invocation {
+  return invocations(fallback)[0]!;
+}
+
+// Parse only literal words. This is not a shell evaluator: substitutions,
+// operators, globbing and other shell syntax are deliberately unsupported.
+function words(text: string): string[] | undefined {
+  const result: string[] = [];
+  let word = "";
+  let active = false;
+  let quoted = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (/[;|&<>$`()*?[\]{}~!#\r\n]/.test(ch)) return undefined;
+    if (ch === "\\" && quoted !== "'") {
+      const next = text[++i];
+      if (!next || /[;|&<>$`()*?[\]{}~!#\r\n]/.test(next)) return undefined;
+      word += quoted === '"' && next !== '"' && next !== "\\" ? "\\" + next : next;
+      active = true;
+    } else if (quoted) {
+      if (ch === quoted) quoted = "";
+      else word += ch;
+    } else if (ch === "'" || ch === '"') {
+      quoted = ch;
+      active = true;
+    } else if (/\s/.test(ch)) {
+      if (active) result.push(word);
+      word = "";
+      active = false;
+    } else {
+      word += ch;
+      active = true;
     }
   }
-  return fallback;
+  if (quoted) return undefined;
+  if (active) result.push(word);
+  return result;
+}
+
+export function aliasWords(shell: Shell, alias: string): string | undefined {
+  // Bash 3.2 prints alias name='value' (with shell-escaped single quotes).
+  const raw = shell === "bash" ? words(alias.replace(/^alias [A-Za-z]+=/, "")) : [alias];
+  if (raw?.length !== 1) return undefined;
+  const argv = words(raw[0]!);
+  if (!argv?.length) return undefined;
+  const assignments = argv.findIndex((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
+  if (assignments < 0) return undefined;
+  if (assignments > 0) argv.unshift("env");
+  return argv.map(quote).join(" ");
 }
 
 export function shellInit(shell: Shell): string {
-  const run = prefix(shellInvocation(selfInvocation())) + " run --";
-  // The alias is shell syntax owned by the user. Put its words in an array so
-  // arguments stay separate, and a wrapper cannot turn into a pipeline.
-  // Bash 3.2 (macOS) has no BASH_ALIASES; alias prints a quoted assignment.
-  const capture =
-    shell === "zsh" ? `  _sg_target=\${aliases[$1]-}\n` : `  if _sg_alias=$(alias "$1" 2>/dev/null); then\n    eval "_sg_target=\${_sg_alias#*=}"\n  fi\n`;
+  // Generate from the program that actually answered shell-init. In
+  // particular, do not let an older pinned binary override a fresh bundle.
+  const inv = prefix(selfForm(currentContext().modulePath) === "dev" ? shellInvocation(selfInvocation()) : runningInvocation());
+  const run = inv + " run --";
+  const capture = shell === "zsh" ? `  _sg_target=\${aliases[$1]-}\n` : '  _sg_target=$(alias "$1" 2>/dev/null) || _sg_target=""\n';
   const functionCheck = shell === "zsh" ? "(( $+functions[$1] ))" : 'declare -F "$1" >/dev/null';
   return (
     "_secretgate_wrap() {\n" +
-    '  local _sg_target="" _sg_alias=""\n' +
+    '  local _sg_target="" _sg_words=""\n' +
     '  command -v "$1" >/dev/null 2>&1 || return 0\n' +
     capture +
     '  if [ -z "$_sg_target" ]; then\n' +
     `    ${functionCheck} && return 0\n` +
-    "    _sg_target=$1\n" +
+    "    _sg_words=$1\n" +
     "  else\n" +
+    `    if ! _sg_words=$(${inv} shell-alias ${shell} "$_sg_target"); then\n` +
+    '      printf "secretgate: complex alias for %s left unchanged; paste firewall not wired for it\\n" "$1" >&2\n' +
+    "      return 0\n" +
+    "    fi\n" +
     '    unalias "$1"\n' +
     "  fi\n" +
-    '  if ! eval "$1() { local -a _sg_words; _sg_words=( $_sg_target ); "' +
-    quote(run + ` "\${_sg_words[@]}" "$@"; }`) +
-    "; then\n" +
-    '    alias "$1=$_sg_target"\n' +
-    "  fi\n" +
+    // Only the fixed function name and individually quoted, parsed words
+    // reach eval; the original alias text never does.
+    '  eval "$1() { "' +
+    quote(run) +
+    ' " $_sg_words \\"\\$@\\"; }"\n' +
     "}\n" +
     "_secretgate_wrap claude\n_secretgate_wrap codex\n_secretgate_wrap opencode\nunset -f _secretgate_wrap\n"
   );
@@ -78,6 +122,11 @@ const SEPARATOR_NOTE = "# secretgate: preceding newline added by installer";
 const BLOCK = /(^|\n)# >>> secretgate shell >>>\r?\n([\s\S]*?)^# <<< secretgate shell <<<\r?(?:\n|$)/gm;
 
 function withoutBlock(text: string): string {
+  const starts = text.split(START).length - 1;
+  const ends = text.split(END).length - 1;
+  if (starts !== ends || starts > 1 || (starts && !new RegExp(BLOCK.source, "m").test(text))) {
+    throw new Error("unmatched or multiple secretgate shell markers; repair the rc file manually");
+  }
   return text.replace(BLOCK, (match: string, separator: string, body: string, offset: number) =>
     body.startsWith(SEPARATOR_NOTE + "\n") && offset + match.length === text.length ? "" : separator,
   );
@@ -85,7 +134,7 @@ function withoutBlock(text: string): string {
 
 function readRc(path: string): string {
   try {
-    return readFileSync(path, "utf8");
+    return readFileSync(path).toString("latin1");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw err;
@@ -100,7 +149,20 @@ export function shellWired(path: string): boolean {
 export function installShell(shell: Shell, path: string): boolean {
   const original = readRc(path);
   const rest = withoutBlock(original);
-  const inv = shellInvocation(pinSelf());
+  const pinned = pinSelf();
+  const form = selfForm(currentContext().modulePath);
+  const bun = findBun();
+  const candidates = form === "dev" ? invocations(pinned) : form === "bundle" && bun ? [{ file: bun, args: pinned.args }, pinned] : [pinned];
+  const inv = candidates.find((candidate) => {
+    const result = spawnSync(candidate.file, [...candidate.args, "shell-init", "zsh"], { encoding: "utf8", timeout: 5000 });
+    return (
+      result.status === 0 &&
+      result.stdout.includes("_secretgate_wrap() {") &&
+      result.stdout.includes("_secretgate_wrap claude") &&
+      result.stdout.includes("run --")
+    );
+  });
+  if (!inv) throw new Error("no secretgate program supports shell-init");
   const separator = rest && !rest.endsWith("\n");
   const next =
     rest +
@@ -109,14 +171,14 @@ export function installShell(shell: Shell, path: string): boolean {
     "\n" +
     (separator ? SEPARATOR_NOTE + "\n" : "") +
     'eval "$(' +
-    prefix(inv) +
+    Buffer.from(prefix(inv), "utf8").toString("latin1") +
     " shell-init " +
     shell +
     ')"\n' +
     END +
     "\n";
   if (next === original) return false;
-  rewriteFileAtomic(path, next);
+  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
   return true;
 }
 
@@ -124,6 +186,6 @@ export function uninstallShell(path: string): boolean {
   const original = readRc(path);
   const next = withoutBlock(original);
   if (next === original) return false;
-  rewriteFileAtomic(path, next);
+  rewriteFileAtomic(path, Buffer.from(next, "latin1"));
   return true;
 }

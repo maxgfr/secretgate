@@ -30,7 +30,7 @@ export function writeFileAtomic(path: string, content: string | Uint8Array, mode
 // symlink (a dotfiles checkout) is written through, not replaced by a copy the
 // checkout no longer sees. `mode` is for a file that does not exist yet. The
 // bits can only be narrowed by the umask, never widened.
-export function rewriteFileAtomic(path: string, content: string, mode = 0o644): void {
+export function rewriteFileAtomic(path: string, content: string | Uint8Array, mode = 0o644): void {
   let target = path;
   let keep = mode;
   try {
