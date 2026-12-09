@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addPause, sessionForCwd } from "../../src/disable.js";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
 import { handleCodex } from "../../src/hooks/codex.js";
+import * as pendingPrompt from "../../src/pending-prompt.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 
@@ -23,6 +24,8 @@ afterEach(() => {
 });
 
 const promptEvent = (prompt: string) => JSON.stringify({ session_id: "s1", hook_event_name: "UserPromptSubmit", cwd: "/tmp", prompt });
+
+const pendingPath = (session = "s1") => join(home, "pending", createHash("sha256").update(session).digest("hex") + ".json");
 
 const preToolEvent = (tool_name: string, tool_input: unknown) =>
   JSON.stringify({ session_id: "s1", hook_event_name: "PreToolUse", cwd: "/tmp", tool_name, tool_input });
@@ -43,6 +46,9 @@ describe("UserPromptSubmit", () => {
     const out = JSON.parse(r.stdout);
     expect(out.decision).toBe("block");
     expect(out.reason).toContain("github-pat");
+    expect(out.reason).toContain("secretgate masked 1 secret(s) in this prompt");
+    expect(out.reason).toContain("Type `go` (or `.`)");
+    expect(out.hookSpecificOutput).toEqual({ hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true });
     expect(out.reason).toMatch(/SECRETGATE_[0-9a-f]{12,16}/);
     expect(out.reason).not.toContain(FAKE.githubPat);
     // mappings are recorded AT BLOCK TIME so a re-pasted redacted prompt restores later
@@ -56,6 +62,115 @@ describe("UserPromptSubmit", () => {
     const copy = (blocked.reason as string).split("\n").find((l) => l.includes("SECRETGATE_"))!;
     expect(copy).toMatch(/^deploy with token: SECRETGATE_[0-9a-f]{12}\.$/);
     expect((await handleClaudeCode("user-prompt-submit", promptEvent(copy))).stdout).toBe("");
+  });
+
+  it.each(["go", "  GO  ", "."])("saves a private masked copy, then consumes it once on %j", async (resend) => {
+    const session = "../session/with/slashes";
+    const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: session, cwd: home, prompt }));
+    const blocked = await send(`deploy with ${FAKE.githubPat}`);
+    expect(JSON.parse(blocked.stdout).decision).toBe("block");
+    const path = pendingPath(session);
+    expect(readdirSync(join(home, "pending"))).toEqual([createHash("sha256").update(session).digest("hex") + ".json"]);
+    expect(statSync(join(home, "pending")).mode & 0o777).toBe(0o700);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const raw = readFileSync(path, "utf8");
+    expect(raw).not.toContain(FAKE.githubPat);
+    const pending = JSON.parse(raw);
+    expect(pending).toEqual({ masked: expect.stringMatching(/^deploy with SECRETGATE_[0-9a-f]{12,16}$/), createdAt: expect.any(Number) });
+    const replay = await send(resend);
+    expect(replay.exit).toBe(0);
+    expect(JSON.parse(replay.stdout)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: expect.stringContaining(`<<<\n${pending.masked}\n>>>`),
+      },
+    });
+    expect(replay.stdout).not.toContain(FAKE.githubPat);
+    expect(existsSync(path)).toBe(false);
+    expect(await send("go")).toEqual({ stdout: "", exit: 0 });
+  });
+
+  it("keeps pending copies isolated by session", async () => {
+    await handleClaudeCode("user-prompt-submit", promptEvent(FAKE.githubPat));
+    expect((await handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "other", prompt: "go" }))).stdout).toBe("");
+    expect(existsSync(pendingPath())).toBe(true);
+    expect(JSON.parse((await handleClaudeCode("user-prompt-submit", promptEvent("go"))).stdout).hookSpecificOutput.additionalContext).toContain("SECRETGATE_");
+  });
+
+  it.each(["go ahead", "[allow-secret] continue", "/secretgate off"])("clears a pending copy on a different prompt: %s", async (other) => {
+    await handleClaudeCode("user-prompt-submit", promptEvent(FAKE.githubPat));
+    await handleClaudeCode("user-prompt-submit", promptEvent(other));
+    expect(existsSync(pendingPath())).toBe(false);
+    expect((await handleClaudeCode("user-prompt-submit", promptEvent("/secretgate on"))).stdout).not.toContain("additionalContext");
+    expect((await handleClaudeCode("user-prompt-submit", promptEvent("go"))).stdout).toBe("");
+  });
+
+  it.each(["expired", "invalid JSON", "invalid shape"])("removes %s pending entries without replaying", async (kind) => {
+    await handleClaudeCode("user-prompt-submit", promptEvent(FAKE.githubPat));
+    const path = pendingPath();
+    const entry = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, kind === "expired" ? JSON.stringify({ ...entry, createdAt: Date.now() - 30 * 60_000 }) : kind === "invalid JSON" ? "{" : "{}");
+    expect((await handleClaudeCode("user-prompt-submit", promptEvent("go"))).stdout).toBe("");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("without a session id offers only the manual redacted copy", async () => {
+    const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ cwd: home, prompt }));
+    const blocked = await send(FAKE.githubPat);
+    expect(JSON.parse(blocked.stdout)).toMatchObject({ decision: "block", reason: expect.stringContaining("A redacted copy you can resend") });
+    expect(blocked.stdout).not.toContain("Type `go`");
+    expect(blocked.stdout).not.toContain(FAKE.githubPat);
+    expect(existsSync(join(home, "pending"))).toBe(false);
+    expect((await send("go")).stdout).toBe("");
+  });
+
+  it("rechecks scope before replaying the masked prompt", async () => {
+    const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: home, prompt }));
+    writeFileSync(join(home, "notes.md"), "notes");
+    expect(JSON.parse((await send(`use ${FAKE.githubPat} with @notes.md`)).stdout).reason).toContain("Type `go`");
+    writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ scope: { deny: ["notes.md"], temp: false } }));
+    const replay = JSON.parse((await send("go")).stdout);
+    expect(replay).toMatchObject({ decision: "block", reason: expect.stringContaining("secretgate scope") });
+    expect(replay.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(existsSync(pendingPath())).toBe(false);
+  });
+
+  it("rechecks sensitive mentions before replaying the masked prompt", async () => {
+    const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: home, prompt }));
+    expect(JSON.parse((await send(`use ${FAKE.githubPat} with @.env`)).stdout).reason).toContain("Type `go`");
+    writeFileSync(join(home, ".env"), "");
+    const replay = JSON.parse((await send("go")).stdout);
+    expect(replay).toMatchObject({ decision: "block", reason: expect.stringContaining("@.env looks sensitive") });
+    expect(replay.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(existsSync(pendingPath())).toBe(false);
+  });
+
+  it("blocks a secret even when pending storage fails, but lets an ordinary go through", async () => {
+    mkdirSync(pendingPath(), { recursive: true });
+    const blocked = await handleClaudeCode("user-prompt-submit", promptEvent(FAKE.githubPat));
+    expect(JSON.parse(blocked.stdout).decision).toBe("block");
+    expect(blocked.stdout).not.toContain(FAKE.githubPat);
+    expect((await handleClaudeCode("user-prompt-submit", promptEvent("go"))).stdout).toBe("");
+  });
+
+  it("still blocks with a manual copy when saving fails after redaction", async () => {
+    const save = vi.spyOn(pendingPrompt, "savePendingPrompt").mockImplementation(() => {
+      throw new Error("pending storage unavailable");
+    });
+    try {
+      const blocked = await handleClaudeCode("user-prompt-submit", promptEvent(FAKE.githubPat));
+      expect(save).toHaveBeenCalledOnce();
+      expect(JSON.parse(blocked.stdout)).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("A redacted copy you can resend"),
+        hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true },
+      });
+      expect(blocked.stdout).not.toContain(FAKE.githubPat);
+      expect(blocked.stdout).not.toContain("Type `go`");
+      expect((await handleClaudeCode("user-prompt-submit", promptEvent("go"))).stdout).toBe("");
+    } finally {
+      save.mockRestore();
+    }
   });
 
   it("honors the [allow-secret] bypass tag", async () => {

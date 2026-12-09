@@ -7,7 +7,7 @@ agent writes them back. Works with **Claude Code**, **OpenAI Codex CLI** and
 **OpenCode 2**. 100% local — no proxy, no network calls, no keys.
 
 ```
-you paste a token in a prompt        -> BLOCKED, with a redacted copy to resend
+you paste a token in a prompt        -> BLOCKED, then type go to send the masked copy
 the agent reads .env                 -> DENIED (the value never enters the model)
 a bash command prints a credential   -> the model sees SECRETGATE_a1b2c3d4e5f6
 the agent writes that placeholder
@@ -120,13 +120,21 @@ anything per-use.
 
 | Surface | Claude Code | Codex CLI | OpenCode |
 |---|---|---|---|
-| Secret pasted in a prompt | ✅ blocked + redacted copy | ✅ blocked + redacted copy | ✅ redacted in place |
+| Secret pasted in a prompt | ✅ blocked, then `go` sends the masked copy | ✅ blocked, then `go` sends the masked copy | ✅ redacted in place |
 | Agent reads a sensitive file | ✅ hook deny + `permissions.deny` | ✅ hook deny | ✅ hook deny (`.env` also needs approval in OpenCode itself) |
 | Secret in tool/bash/MCP output | ✅ redacted — PostToolUse fires on **every** tool (`*`); a **failed** call's output cannot be rewritten, so the turn is stopped before it is sent | ✅ successful supported tools: raw result blocked, redacted result substituted | ✅ redacted (incl. grep/glob) |
 | Placeholder written to a file | ✅ real value restored (built-in file tools; never through MCP tools, which may write remotely) | ✅ real value restored (`apply_patch`) | ✅ real value restored (built-in file tools) |
 | Oversized / un-scannable output | ✅ **withheld** (fail-closed), never passed raw | ✅ **withheld** via block-and-replace | ✅ withheld on scan failure |
 | Agent leaves the project [scope](#scope) | ✅ Read/Edit/Write/LS/Glob/Grep/Bash/MCP denied, search results filtered, `@path` blocked | ✅ shell/`apply_patch` denied | ✅ tools denied, glob/grep/list filtered, attachments removed |
 | Agent tries to switch secretgate off | ✅ **asks you** first | ✅ refused — you run it | ✅ refused — you run it |
+
+On Claude Code and Codex, a secret-bearing prompt is blocked before it reaches
+the model. Review the masked copy and type `go` (or `.`) in the same session
+to send it. Pending copies are valid for 30 minutes and stored locally in
+`~/.secretgate/pending` (or under `SECRETGATE_HOME`), with detected secrets
+replaced by placeholders. They are removed on resend, on a different prompt,
+or when their expiry is checked. Without a session ID, copy and resend the
+masked text manually.
 
 **Scan failures are explicit.** Supported output envelopes are replaced with a
 withholding notice. If Claude Code cannot accept a safe replacement, Secretgate
@@ -158,12 +166,12 @@ past the agent's timeout (which would otherwise fail open).
 | Secrets already in context before install | history is not rewritten | start a fresh session |
 | A disabled run (see below) | you asked for it — nothing is scanned while it lasts | pauses expire on their own (60 min default, 24 h at most for a session pause), `status` leads with a banner, and no in-repo file can trigger one |
 
-> A blocked prompt is never sent to the LLM, but Claude Code still echoes your
-> `Original prompt:` back to your **local** terminal — that's your own input on
-> your own screen, not exfiltration. The credential does not reach the API.
-> The same echo lands in headless output (`claude -p --output-format json`,
-> `result` field), so treat that output as sensitive before piping it to other
-> systems.
+> A blocked prompt is never sent to the LLM. Secretgate asks Claude Code to
+> suppress the original prompt when offering a pending masked copy. Other
+> block paths or hosts that do not honor suppression may still echo your
+> `Original prompt:` in the **local** terminal or headless output
+> (`claude -p --output-format json`, `result` field), so treat that output as
+> sensitive before piping it to other systems.
 
 ## False positives
 

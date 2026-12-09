@@ -56,7 +56,10 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
 ## Everyday behavior
 
 - Claude Code/Codex prompts containing detected secrets are blocked with a
-  redacted copy to resend. OpenCode rewrites prompt text in place.
+  masked copy. The user can type `go` or `.` in the same session to send that
+  copy within 30 minutes; any other prompt discards it. Without a session ID,
+  the user must resend the masked text manually. OpenCode rewrites prompt
+  text in place.
 - Supported tool results are masked automatically. Claude Code uses a native
   output rewrite; Codex replaces the result with redacted hook feedback;
   OpenCode redacts tool results and restored arguments in model-bound history.
@@ -204,7 +207,9 @@ to Fable 5.1. Distinguish these checks in reports.
   malformed input omits the session ID, automatic resume protection is unavailable.
 - A process killed or timed out by the host can still fail open. Hook checks
   cannot provide an OS-level guarantee against all ways of reading a file.
-- Claude can echo blocked prompts in local terminal/headless output. Treat that
+- Secretgate asks Claude Code to suppress the original prompt when offering a
+  pending masked copy. Other block paths or hosts that do not honor suppression
+  can still echo blocked prompts in local terminal/headless output. Treat that
   output as sensitive; it is not evidence of a model request.
 
 `uninstall --<agent>` removes owned wiring and preserves unrelated settings and

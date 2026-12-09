@@ -10,7 +10,8 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
   // `notices: false`: the "secretgate is DISABLED" banner is a bare
   // `systemMessage`, a Claude Code output field. Codex has no equivalent, so it
   // stays silent there rather than handing Codex JSON it has no field for.
-  const r = await handleClaudeCode(event, rawStdin, { notices: false, blockFallback: true });
+  // Codex also rejects the Claude-only suppressOriginalPrompt field.
+  const r = await handleClaudeCode(event, rawStdin, { notices: false, blockFallback: true, suppressOriginalPrompt: false });
   if (event === "pre-tool-use" && r.stdout.trim()) {
     const output = JSON.parse(r.stdout);
     if (output.hookSpecificOutput?.permissionDecision === "ask") {

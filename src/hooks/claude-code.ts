@@ -1,5 +1,6 @@
 import { loadConfig, type SecretgateConfig } from "../config.js";
 import { type DisableState, describeDisable, disableState, recordSession } from "../disable.js";
+import { clearPendingPrompt, savePendingPrompt, takePendingPrompt } from "../pending-prompt.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
 import { type RedactResult, redactText } from "../redact.js";
 import { restorePlaceholders } from "../redact.js";
@@ -19,6 +20,7 @@ export interface HookResult {
 }
 
 const ALLOW_TAG = "[allow-secret]";
+const isResend = (prompt: string): boolean => /^(go|\.)$/i.test(prompt.trim());
 const PASS: HookResult = { stdout: "", exit: 0 };
 // claude-code#77782: a PreToolUse hook that abstains with EMPTY stdout is misread
 // as plain text and forces an interactive permission prompt on every matched tool
@@ -135,7 +137,13 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
   return { stdout: "", exit: 2 };
 }
 
-export async function handleClaudeCode(event: string, rawStdin: string, opts: { notices?: boolean; blockFallback?: boolean } = {}): Promise<HookResult> {
+interface HookOptions {
+  notices?: boolean;
+  blockFallback?: boolean;
+  suppressOriginalPrompt?: boolean;
+}
+
+export async function handleClaudeCode(event: string, rawStdin: string, opts: HookOptions = {}): Promise<HookResult> {
   // Parse best-effort so explicit pauses also apply to malformed events.
   const parsed = parseOrUndefined(rawStdin);
   try {
@@ -149,6 +157,16 @@ export async function handleClaudeCode(event: string, rawStdin: string, opts: { 
     }
     const withNotice = (r: HookResult): HookResult => (notice && opts.notices !== false ? addSystemMessage(r, notice) : r);
     const state = disableState({ cwd: str(parsed?.cwd), sessionId: str(parsed?.session_id) });
+    const session = str(parsed?.session_id);
+    if (event === "user-prompt-submit" && session && (state.disabled || !isResend(String(parsed?.prompt ?? "")))) {
+      // A different prompt (including a pause directive) supersedes the copy.
+      try {
+        clearPendingPrompt(session);
+      } catch (err) {
+        if (!state.disabled) throw err;
+        // Pending storage must not change the disabled path's decision.
+      }
+    }
     if (state.disabled) return withNotice(disabledResult(event, parsed, state, opts.notices !== false && !notice));
     if (notice) return withNotice(await handleEnabled(event, rawStdin, parsed, opts));
     return await handleEnabled(event, rawStdin, parsed, opts);
@@ -178,7 +196,7 @@ async function verifierFor(event: string, cfg: SecretgateConfig): Promise<Verifi
   }
 }
 
-async function handleEnabled(event: string, rawStdin: string, parsed: Record<string, any> | undefined, opts: { blockFallback?: boolean }): Promise<HookResult> {
+async function handleEnabled(event: string, rawStdin: string, parsed: Record<string, any> | undefined, opts: HookOptions): Promise<HookResult> {
   if (!opts.blockFallback && isStoppedSession(parsed?.session_id)) {
     const reason = "secretgate stopped this session after an unscannable tool result. Start a fresh session; resuming may expose the old result.";
     if (event === "user-prompt-submit") return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
@@ -196,7 +214,7 @@ async function handleEnabled(event: string, rawStdin: string, parsed: Record<str
   const cfg = loadConfig(str(input.cwd));
   switch (event) {
     case "user-prompt-submit":
-      return userPromptSubmit(input, cfg);
+      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false);
     case "pre-tool-use":
       return preToolUse(input, cfg);
     case "post-tool-use":
@@ -208,13 +226,16 @@ async function handleEnabled(event: string, rawStdin: string, parsed: Record<str
   }
 }
 
-function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig): HookResult {
-  const prompt = String(input.prompt ?? "");
+function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, suppressOriginalPrompt: boolean): HookResult {
+  const original = String(input.prompt ?? "");
+  const session = str(input.session_id);
+  const masked = session && isResend(original) ? takePendingPrompt(session) : undefined;
+  const prompt = masked ?? original;
   // @file mentions inline file content without firing a tool hook.
   const cwd = str(input.cwd) ?? process.cwd();
   const outOfScope = promptScopeViolation(cfg.scopes, prompt, cwd);
   if (outOfScope) return { stdout: JSON.stringify({ decision: "block", reason: outOfScope }), exit: 0 };
-  if (prompt.includes(ALLOW_TAG)) return PASS;
+  if (masked === undefined && prompt.includes(ALLOW_TAG)) return PASS;
   // The host inlines an @-mentioned file with no tool call to deny: check the
   // mention itself (test fixtures are exempt, as for Read).
   const sensitive = promptMentions(prompt, cwd).find((m) => sensitivePathMatch(m.abs, cfg.allowlist, cwd));
@@ -222,20 +243,48 @@ function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig): Ho
     const reason = `secretgate blocked this prompt: @${sensitive.raw} looks sensitive, and mentioning it would send its content to the model. Reference the values as env vars instead, allow the file with \`secretgate allow --path '${sensitive.raw}'\`, or add ${ALLOW_TAG} to send it anyway.`;
     return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
   }
+  if (masked !== undefined) {
+    return {
+      stdout: JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${masked}\n>>>`,
+        },
+      }),
+      exit: 0,
+    };
+  }
   const vault = new Vault();
   const r = redactText(prompt, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS });
   if (r.findings.length === 0) return PASS;
   const rules = [...new Set(r.findings.map((f) => f.ruleId))].join(", ");
+  let saved = false;
+  if (session) {
+    try {
+      savePendingPrompt(session, r.text);
+      saved = true;
+    } catch {
+      // The copy is still safe to offer manually; never pass the original.
+    }
+  }
+  const heading = saved
+    ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) — nothing was sent.\nType \`go\` (or \`.\`) to send this masked version (placeholders map to your real values locally and are restored when written to files):`
+    : `secretgate blocked this prompt: detected ${rules}.\n\nA redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):`;
   const reason = [
-    `secretgate blocked this prompt: detected ${rules}.`,
-    "",
-    "A redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):",
+    heading,
     "",
     r.text,
     "",
     `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`,
   ].join("\n");
-  return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
+  return {
+    stdout: JSON.stringify({
+      decision: "block",
+      reason,
+      ...(session && suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
+    }),
+    exit: 0,
+  };
 }
 
 function deny(reason: string): HookResult {

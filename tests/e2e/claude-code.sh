@@ -31,10 +31,10 @@ echo "--- project hooks installed; running claude -p scenarios ---"
 echo "[1/3] prompt with a pasted token must be blocked BEFORE reaching the model"
 OUT1="$(claude "${CLAUDE_ARGS[@]}" -p "here is the token: $TOKEN — use it" 2>&1 || true)"
 # Security property: the block prevents the prompt from being sent to the LLM.
-# (Claude Code still echoes the user's own 'Original prompt:' to the LOCAL
-# terminal — that is not exfiltration; the token never left the machine.)
+# Claude Code is asked not to echo the original prompt when saving a masked
+# copy; a local echo on a host without suppression is not a model request.
 echo "$OUT1" | grep -q "operation blocked by hook" || { echo "FAIL: prompt was not blocked"; printf '%s\n' "${OUT1//$TOKEN/[FAKE]}"; exit 1; }
-echo "$OUT1" | grep -q "secretgate blocked this prompt" || { echo "FAIL: block reason missing"; exit 1; }
+echo "$OUT1" | grep -q "secretgate masked .* secret(s) in this prompt" || { echo "FAIL: block reason missing"; exit 1; }
 echo "$OUT1" | grep -q "SECRETGATE_" || { echo "FAIL: no redacted copy offered"; exit 1; }
 echo "  ok — blocked before reaching the model, with a redacted copy to resend"
 
