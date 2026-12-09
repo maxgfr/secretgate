@@ -176,6 +176,7 @@ it.each(["SIGTERM", "SIGHUP", "SIGINT"] as const)("forwards %s and waits for the
 
 it.each([
   ["codex", ["--add-dir", ".", "app-server"]],
+  ["codex-local", ["--add-dir", ".", "app-server"]],
   ["codex", ["-c", "k=v", "mcp-server"]],
   ["opencode", ["acp"]],
   ["claudfeine", ["-p", "--input-format", "stream-json"]],
@@ -254,11 +255,13 @@ it.each([
   ],
   ["opencode", ["--port", "--hostname", "--model", "-m", "--agent", "--log-level"]],
 ] as const)("skips each known value-taking option of %s", (agent, options) => {
-  for (const option of options) {
-    expect(machineProtocol(agent, [option, "value", "mcp"])).toBe(true);
-    expect(machineProtocol(agent, [option, "mcp", "exec"])).toBe(false);
-    expect(machineProtocol(agent, [option, "mcp"])).toBe(false);
-    expect(machineProtocol(agent, [option + "=value", "mcp"])).toBe(true);
+  for (const name of [agent, "codex-local"]) {
+    for (const option of options) {
+      expect(machineProtocol(name, [option, "value", "mcp"])).toBe(true);
+      expect(machineProtocol(name, [option, "mcp", "exec"])).toBe(false);
+      expect(machineProtocol(name, [option, "mcp"])).toBe(false);
+      expect(machineProtocol(name, [option + "=value", "mcp"])).toBe(true);
+    }
   }
 });
 

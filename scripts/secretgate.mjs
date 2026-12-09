@@ -18039,7 +18039,6 @@ init_config2();
 import { randomBytes as randomBytes3 } from "crypto";
 import { spawn as spawn2 } from "child_process";
 import { constants as constants2 } from "os";
-import { basename as basename10 } from "path";
 init_vault();
 
 // src/run/codex.ts
@@ -18255,7 +18254,7 @@ function plain(cmd, args, io, env, input) {
     }
   });
 }
-var CODEX_VALUE_OPTIONS = /* @__PURE__ */ new Set([
+var VALUE_OPTIONS = /* @__PURE__ */ new Set([
   "-c",
   "--config",
   "-m",
@@ -18274,17 +18273,18 @@ var CODEX_VALUE_OPTIONS = /* @__PURE__ */ new Set([
   "--enable",
   "--disable",
   "--remote",
-  "--local-provider"
+  "--local-provider",
+  "--port",
+  "--hostname",
+  "--agent",
+  "--log-level"
 ]);
-var OPENCODE_VALUE_OPTIONS = /* @__PURE__ */ new Set(["--port", "--hostname", "--model", "-m", "--agent", "--log-level"]);
-function machineProtocol(cmd, args) {
+function machineProtocol(_cmd, args) {
   if (args.some((arg, i) => arg === "--input-format=stream-json" || arg === "--input-format" && args[i + 1] === "stream-json")) return true;
-  const name = basename10(cmd).toLowerCase().replace(/\.exe$/, "");
-  const values = name === "codex" ? CODEX_VALUE_OPTIONS : name === "opencode" ? OPENCODE_VALUE_OPTIONS : void 0;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") return ["app-server", "mcp", "mcp-server", "acp"].includes(args[i + 1] ?? "");
-    if (values?.has(arg)) i++;
+    if (VALUE_OPTIONS.has(arg)) i++;
     else if (!arg.startsWith("-") || arg === "-") return ["app-server", "mcp", "mcp-server", "acp"].includes(arg);
   }
   return false;
