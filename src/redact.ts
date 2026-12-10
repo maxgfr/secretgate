@@ -54,16 +54,19 @@ export function expandCopies(text: string, detected: readonly Finding[], seeds =
   );
   // A large alternation can take seconds to compile on Node 20, even
   // when every occurrence is already covered by an authoritative finding.
-  // Search only the uncovered spans, using a prefix index instead.
-  const prefixes = new Map<string, Finding[]>();
-  for (const f of unique.values()) {
+  // Search only the uncovered spans, using a prefix index instead. The index
+  // holds the distinct lengths under each prefix, longest first, not the
+  // values: thousands of values can share a prefix, and walking them all at
+  // every position is quadratic. One hash lookup per length decides instead.
+  const prefixes = new Map<string, number[]>();
+  for (const secret of unique.keys()) {
     budget();
-    const prefix = f.secret.slice(0, 6);
-    const list = prefixes.get(prefix);
-    if (list) list.push(f);
-    else prefixes.set(prefix, [f]);
+    const prefix = secret.slice(0, 6);
+    const lengths = prefixes.get(prefix);
+    if (!lengths) prefixes.set(prefix, [secret.length]);
+    else if (!lengths.includes(secret.length)) lengths.push(secret.length);
   }
-  for (const list of prefixes.values()) list.sort((a, b) => b.secret.length - a.secret.length);
+  for (const lengths of prefixes.values()) lengths.sort((a, b) => b - a);
   const word = (pos: number) => /[A-Za-z0-9_]/.test(text[pos] ?? "");
   const added: Finding[] = [];
   let at = 0;
@@ -73,12 +76,14 @@ export function expandCopies(text: string, detected: readonly Finding[], seeds =
     for (; at + 6 <= span.start; at++) {
       if (word(at - 1)) continue;
       budget();
-      const list = prefixes.get(text.slice(at, at + 6));
-      if (!list) continue;
-      for (const f of list) {
+      const lengths = prefixes.get(text.slice(at, at + 6));
+      if (!lengths) continue;
+      for (const length of lengths) {
         budget();
-        const end = at + f.secret.length;
-        if (end > span.start || word(end) || !text.startsWith(f.secret, at)) continue;
+        const end = at + length;
+        if (end > span.start || word(end)) continue;
+        const f = unique.get(text.slice(at, end));
+        if (!f) continue;
         while (newline >= 0 && newline < at) {
           line++;
           newline = text.indexOf("\n", newline + 1);

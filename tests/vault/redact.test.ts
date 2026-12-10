@@ -301,6 +301,120 @@ it("expands 10k distinct findings in about 1 MB within a generous time bound", (
   expect(performance.now() - begin).toBeLessThan(1500);
 });
 
+it("expands 5k values sharing one prefix, copied 16 times, well within the scan deadline", () => {
+  // Every value starts with "value0": a search that walks all values under a
+  // prefix at each position is quadratic here, and hit the 5 s deadline.
+  const values = Array.from({ length: 5000 }, (_, i) => "value" + i.toString(36).padStart(6, "0"));
+  const text = Array(17).fill(values.join("\n")).join("\n");
+  let start = 0;
+  const seeds = values.map((secret) => {
+    const f = { secret, start, end: start + secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
+    start += secret.length + 1;
+    return f;
+  });
+  const begin = performance.now();
+  const found = expandCopies(text, seeds);
+  expect(performance.now() - begin).toBeLessThan(1000);
+  expect(found).toHaveLength(85000);
+  expect(found.every((f) => text.slice(f.start, f.end) === f.secret)).toBe(true);
+  expect(found.at(-1)).toMatchObject({ secret: values.at(-1), line: 84999 });
+});
+
+describe("expandCopies against a reference", () => {
+  type F = { secret: string; start: number; end: number; match: string; ruleId: string; line: number; entropy: number };
+  const word = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/.test(c);
+
+  // Obviously correct, and slow: at each position, the longest value that
+  // matches there, is bounded by non-identifier characters, and overlaps no
+  // finding or placeholder is a copy; the scan resumes after it.
+  function reference(text: string, detected: F[], seeds: F[] = detected): F[] {
+    const values = new Map<string, F>();
+    for (const f of seeds)
+      for (const v of [f.secret, f.secret.replace(/[.,;:!?]+$/, "")]) if (v.length >= 6 && !values.has(v)) values.set(v, { ...f, secret: v });
+    const ordered = [...detected].sort((a, b) => a.start - b.start);
+    if (!values.size) return ordered;
+    const spans = [...ordered, ...Array.from(text.matchAll(/SECRETGATE_[0-9a-f]{12,16}/g), (m) => ({ start: m.index, end: m.index + m[0].length }))];
+    const byLength = [...values.values()].sort((a, b) => b.secret.length - a.secret.length);
+    const added: F[] = [];
+    for (let at = 0; at < text.length; at++) {
+      if (word(text[at - 1])) continue;
+      for (const f of byLength) {
+        const end = at + f.secret.length;
+        if (!text.startsWith(f.secret, at) || word(text[end]) || spans.some((s) => s.start < end && at < s.end)) continue;
+        added.push({ ...f, start: at, end, line: text.slice(0, at).split("\n").length - 1, match: f.secret });
+        at = end - 1;
+        break;
+      }
+    }
+    return [...ordered, ...added].sort((a, b) => a.start - b.start);
+  }
+
+  // mulberry32: a fixed seed keeps every run on the same cases.
+  function rng(seed: number) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  it("agrees on random texts with shared prefixes, nested values, placeholders and boundaries", () => {
+    const random = rng(0x5ec2e7);
+    const int = (n: number) => Math.floor(random() * n);
+    const pick = <T>(xs: readonly T[]): T => xs[int(xs.length)]!;
+    const separators = ["/", " ", "\n", "-", ".", "=", ":", "!", '"', "\t", ""];
+    let copies = 0;
+    for (let n = 0; n < 3000; n++) {
+      // Few letters, so values share prefixes and some are prefixes of others;
+      // a value can start and end outside [A-Za-z0-9_], so copies can abut,
+      // and can start with a newline, which a copy's line must not count.
+      const stems = ["abcdef", "abcdeg", "value0", "SECRETGATE_", "x_1234", "-.key9", "\nkey_9"];
+      const placeholder = () => `SECRETGATE_${Array.from({ length: 12 + int(5) }, () => pick([..."0123456789abcdef"])).join("")}`;
+      const values = Array.from({ length: 1 + int(6) }, () => {
+        let v = pick(stems).slice(0, 3 + int(9));
+        for (let k = int(6); k > 0; k--) v += pick(["a", "b", "1", "_", "f", "0"]);
+        return v + (int(4) === 0 ? pick([".", "!", ",", "-", "/"]) : "");
+      });
+      for (let k = int(3); k > 0; k--) {
+        const base = pick(values);
+        values.push(base + pick(["a", "1", "_", ".", "-"]).repeat(1 + int(3)));
+      }
+      const pieces: string[] = [];
+      const detected: F[] = [];
+      let length = 0;
+      for (let k = 2 + int(14); k > 0; k--) {
+        const roll = int(10);
+        let piece: string;
+        if (roll < 5) piece = pick(values);
+        // A finding that holds a placeholder: the spans to skip then nest.
+        else if (roll < 6) piece = placeholder() + pick(separators) + pick(values);
+        else if (roll < 7) piece = placeholder();
+        else if (roll < 8) piece = pick(values).slice(0, 2 + int(10));
+        else piece = pick(["X", "_", "9", "ab", "a1"]);
+        const sep = pick(separators);
+        if ((roll < 5 && int(3) === 0) || roll === 5) {
+          const start = length + sep.length;
+          detected.push({ secret: piece, start, end: start + piece.length, match: piece, ruleId: `r${k}`, line: 0, entropy: k });
+        }
+        pieces.push(sep, piece);
+        length += sep.length + piece.length;
+      }
+      if (int(2) === 0) pieces.push(pick(separators));
+      const text = pieces.join("");
+      // Sometimes the values come from elsewhere (as a reason is redacted with
+      // the whole prompt's findings), sometimes from the findings themselves.
+      const seeds =
+        int(3) === 0 ? values.map((secret, i) => ({ secret, start: 0, end: secret.length, match: secret, ruleId: `s${i}`, line: 0, entropy: i })) : detected;
+      const expected = reference(text, detected, seeds);
+      expect(expandCopies(text, detected, seeds), JSON.stringify({ text, detected, seeds })).toEqual(expected);
+      copies += expected.length - detected.length;
+    }
+    // The cases do exercise copies, not only empty results.
+    expect(copies).toBeGreaterThan(3000);
+  });
+});
+
 it("does not expand a detected value over an existing placeholder span", () => {
   const secret = "SECRETGATE_" + "abcdef123456";
   const seed = { secret, start: 0, end: secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
