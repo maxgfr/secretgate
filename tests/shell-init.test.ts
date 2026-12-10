@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
+import { findTrustedExecutable } from "../src/self.js";
 import { aliasWords, shellInvocation } from "../src/install/shell.js";
 
 let home: string;
@@ -55,8 +56,9 @@ describe("shell wrappers", () => {
     expect(shellInvocation(fallback)).toEqual(fallback);
   });
 
-  for (const shell of ["bash", "zsh"] as const)
-    it.skipIf(!existsSync("/bin/" + shell))(`prints and runs ${shell} wrappers, preserving aliases`, async () => {
+  for (const shell of ["bash", "zsh"] as const) {
+    const executable = findTrustedExecutable(shell);
+    it.skipIf(!executable)(`prints and runs ${shell} wrappers, preserving aliases${executable ? "" : " (shell not installed)"}`, async () => {
       const { io, text } = capture();
       expect(await run(["shell-init", shell], io)).toBe(0);
       expect(text()).toContain(pinned);
@@ -67,10 +69,9 @@ describe("shell wrappers", () => {
       for (const name of ["claudfeine", "codex"]) writeFileSync(join(home, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
       const script = join(home, "wrappers");
       writeFileSync(script, text());
-      const executable = "/bin/" + shell;
 
       const actual = execFileSync(
-        executable,
+        executable!,
         [
           "-c",
           `
@@ -92,6 +93,7 @@ describe("shell wrappers", () => {
       );
       expect(actual).toBe("<run>\n<--env>\n<MODE=dev>\n<-->\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
     });
+  }
 
   it.each(["alias claude=claudfeine\n", "alias claude=claudfeine", ""])("installs idempotently and removes only the block (%j)", async (original) => {
     const rc = join(home, "custom rc");

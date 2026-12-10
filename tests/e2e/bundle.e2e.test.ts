@@ -4,8 +4,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { findBun } from "../../src/self.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 
+const bun = findBun();
+const bunSkipReason = bun ? "" : " (requires Bun on PATH)";
 const BUNDLE = join(__dirname, "..", "..", "scripts", "secretgate.mjs");
 
 // End-to-end over the COMMITTED bundle (what agents actually invoke). CI runs
@@ -25,7 +28,7 @@ afterEach(() => {
 function runBundle(args: string[], stdin?: string): Promise<{ stdout: string; stderr: string; code: number; ms: number }> {
   return new Promise((resolvePromise) => {
     const t0 = performance.now();
-    const child = execFile("node", [BUNDLE, ...args], { env }, (err, stdout, stderr) => {
+    const child = execFile(process.execPath, [BUNDLE, ...args], { env }, (err, stdout, stderr) => {
       resolvePromise({ stdout, stderr, code: child.exitCode ?? (err ? 1 : 0), ms: performance.now() - t0 });
     });
     if (stdin !== undefined) child.stdin!.end(stdin);
@@ -138,7 +141,7 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     symlinkSync(join(__dirname, "..", ".."), linkDir);
     const linkedBundle = join(linkDir, "scripts", "secretgate.mjs");
     const r = await new Promise<{ stdout: string; code: number }>((res) => {
-      const child = execFile("node", [linkedBundle, "hook", "claude-code", "user-prompt-submit"], { env }, (_e, stdout) => {
+      const child = execFile(process.execPath, [linkedBundle, "hook", "claude-code", "user-prompt-submit"], { env }, (_e, stdout) => {
         res({ stdout, code: child.exitCode ?? 0 });
       });
       child.stdin!.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", cwd: home, prompt: `token ${FAKE.githubPat}` }));
@@ -231,9 +234,10 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(JSON.parse((await runBundle(["hook", "claude-code", "user-prompt-submit"], here)).stdout).decision).toBe("block");
   });
 
-  it("init --shell also installs the auto-detected agent", async () => {
+  it.skipIf(!bun)("init --shell also installs the auto-detected agent" + bunSkipReason, async () => {
     const { mkdirSync } = await import("node:fs");
     mkdirSync(join(home, ".claude"), { recursive: true });
+    env.SHELL = "bash";
     env.CODEX_HOME = join(home, ".codex");
     env.XDG_CONFIG_HOME = join(home, "config");
     delete env.OPENCODE_CONFIG_DIR;
@@ -246,9 +250,10 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
   });
 
-  it("init --shell respects explicit agent choices", async () => {
+  it.skipIf(!bun)("init --shell respects explicit agent choices" + bunSkipReason, async () => {
     const { mkdirSync } = await import("node:fs");
     mkdirSync(join(home, ".claude"), { recursive: true });
+    env.SHELL = "bash";
     env.CODEX_HOME = join(home, ".codex");
     mkdirSync(env.CODEX_HOME);
     const r = await runBundle(["init", "--claude-code", "--shell", "--rc", join(home, "rc")]);

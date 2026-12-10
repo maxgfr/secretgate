@@ -43,18 +43,7 @@ import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, un
 import { runWrapped } from "./run/run.js";
 import { redactText } from "./redact.js";
 import { readHiddenLine } from "./secret-prompt.js";
-import {
-  findTrustedExecutable,
-  commandLine,
-  hookProgram,
-  hookRuntime,
-  pinSelf,
-  pinnedBinaryPath,
-  pinnedBundlePath,
-  runningInvocation,
-  selfInvocation,
-  trustedExecutable,
-} from "./self.js";
+import { findTrustedExecutable, commandLine, hookProgram, hookRuntime, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation } from "./self.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
 import { Vault, defaultVaultHome } from "./vault/vault.js";
 import { VERSION } from "./version.js";
@@ -986,15 +975,13 @@ function detectAgents(): AgentFlags {
   };
 }
 
-// Run the wired program (binary or bundle) as a hook, exactly as the agent will.
+// Exercise the running version's hook entrypoint (binary or bundle).
 function spawnHook(agent: "claude-code" | "codex", event: string, payload: unknown, env: NodeJS.ProcessEnv): string {
-  const self = selfInvocation();
-  const runtime = trustedExecutable(self.file);
-  if (!runtime) throw new Error("untrusted hook runtime");
-  return execFileSync(runtime, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
+  const self = runningInvocation();
+  return execFileSync(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
 }
 
-// End-to-end self-test: spawn the EXACT wired program with a synthetic event and
+// End-to-end self-test: spawn this version with a synthetic event and
 // confirm it (1) blocks a secret-bearing prompt and (2) redacts a secret in
 // tool output. Runs against a throwaway vault so the real one stays clean.
 function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
@@ -1205,9 +1192,7 @@ function verifyOpencodeBundle(io: Io): boolean {
     copyFileSync(plugin, verificationModule);
     const env = { ...process.env, SECRETGATE_HOME: scratch, SECRETGATE_DISABLE: "0" };
     const self = runningInvocation();
-    const runtime = trustedExecutable(self.file);
-    if (!runtime) throw new Error("untrusted verification runtime");
-    execFileSync(runtime, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15000 });
+    execFileSync(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15000 });
     io.stdout("  ✓ opencode: installed plugin passes prompt, MCP and patch-restore checks.\n");
     return true;
   } catch {

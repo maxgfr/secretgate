@@ -74,7 +74,7 @@ describe("pinSelf / selfInvocation — binary form", () => {
     expect(readFileSync(target, "utf8")).toBe("binary v1");
   });
 
-  it("self-tests run the pinned binary once it exists, the running one before", () => {
+  it("selfInvocation prefers the pinned binary once it exists", () => {
     const ctx = binaryContext();
     expect(selfInvocation(ctx)).toEqual({ file: ctx.execPath, args: [] });
     pinSelf(ctx);

@@ -9065,26 +9065,40 @@ function expandCopies(text, detected, seeds = detected, budget = () => {
   const excluded = [...ordered, ...Array.from(text.matchAll(PLACEHOLDER_RE), (m) => ({ start: m.index, end: m.index + m[0].length }))].sort(
     (a, b) => a.start - b.start
   );
-  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(
-    "(?<![A-Za-z0-9_])(?:" + [...unique.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join("|") + ")(?![A-Za-z0-9_])",
-    "g"
-  );
+  const prefixes = /* @__PURE__ */ new Map();
+  for (const f of unique.values()) {
+    budget();
+    const prefix = f.secret.slice(0, 6);
+    const list = prefixes.get(prefix);
+    if (list) list.push(f);
+    else prefixes.set(prefix, [f]);
+  }
+  for (const list of prefixes.values()) list.sort((a, b) => b.secret.length - a.secret.length);
+  const word = (pos) => /[A-Za-z0-9_]/.test(text[pos] ?? "");
   const added = [];
-  let i = 0;
+  let at = 0;
   let line = 0;
   let newline = text.indexOf("\n");
-  for (const match of text.matchAll(pattern)) {
-    budget();
-    const start = match.index;
-    const end = start + match[0].length;
-    while (excluded[i] && excluded[i].end <= start) i++;
-    if (excluded[i] && excluded[i].start < end) continue;
-    while (newline >= 0 && newline < start) {
-      line++;
-      newline = text.indexOf("\n", newline + 1);
+  for (const span of [...excluded, { start: text.length, end: text.length }]) {
+    for (; at + 6 <= span.start; at++) {
+      if (word(at - 1)) continue;
+      budget();
+      const list = prefixes.get(text.slice(at, at + 6));
+      if (!list) continue;
+      for (const f of list) {
+        budget();
+        const end = at + f.secret.length;
+        if (end > span.start || word(end) || !text.startsWith(f.secret, at)) continue;
+        while (newline >= 0 && newline < at) {
+          line++;
+          newline = text.indexOf("\n", newline + 1);
+        }
+        added.push({ ...f, start: at, end, line, match: f.secret });
+        at = end - 1;
+        break;
+      }
     }
-    added.push({ ...unique.get(match[0]), start, end, line, match: match[0] });
+    at = Math.max(at, span.end);
   }
   budget();
   return [...ordered, ...added].sort((a, b) => a.start - b.start);

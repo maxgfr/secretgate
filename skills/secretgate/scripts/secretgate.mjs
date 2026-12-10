@@ -4120,8 +4120,7 @@ import { basename as basename3, delimiter, dirname as dirname4, isAbsolute as is
 import { fileURLToPath } from "url";
 function currentContext() {
   const modulePath = fileURLToPath(import.meta.url);
-  const execPath = selfForm(modulePath) === "binary" ? process.execPath : trustedRuntime(process.execPath) ?? process.execPath;
-  return { modulePath, execPath, home: defaultVaultHome() };
+  return { modulePath, execPath: process.execPath, home: defaultVaultHome() };
 }
 function stableRuntime(execPath, pathEnv = process.env.PATH ?? "", stableDirs = STABLE_BIN_DIRS) {
   let real;
@@ -4195,15 +4194,19 @@ function selfInvocation(ctx = currentContext()) {
   const form = selfForm(ctx.modulePath);
   const pinned = form === "binary" ? pinnedBinaryPath(ctx.home) : form === "bundle" ? pinnedBundlePath(ctx.home) : void 0;
   if (pinned && existsSync2(pinned)) return form === "binary" ? { file: pinned, args: [] } : { file: ctx.execPath, args: [pinned] };
-  return runningInvocation(ctx);
+  const invocation = runningInvocation(ctx);
+  if (form === "dev") {
+    const runtime = trustedRuntime(invocation.file);
+    if (!runtime) throw new Error("untrusted runtime; run secretgate with a trusted runtime outside the project");
+    invocation.file = runtime;
+  }
+  return invocation;
 }
 function runningInvocation(ctx = currentContext()) {
   const form = selfForm(ctx.modulePath);
   if (form === "binary") return { file: ctx.execPath, args: [] };
   if (form === "bundle") return { file: ctx.execPath, args: [ctx.modulePath] };
-  const runtime = trustedExecutable(ctx.execPath);
-  if (!runtime) throw new Error("untrusted runtime; run secretgate with a trusted runtime outside the project");
-  return { file: runtime, args: [join5(dirname4(ctx.modulePath), "main.ts")] };
+  return { file: ctx.execPath, args: [join5(dirname4(ctx.modulePath), "main.ts")] };
 }
 function samePath(a, b) {
   try {
@@ -16220,26 +16223,40 @@ function expandCopies(text, detected, seeds = detected, budget = () => {
   const excluded = [...ordered, ...Array.from(text.matchAll(PLACEHOLDER_RE), (m) => ({ start: m.index, end: m.index + m[0].length }))].sort(
     (a, b) => a.start - b.start
   );
-  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(
-    "(?<![A-Za-z0-9_])(?:" + [...unique.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join("|") + ")(?![A-Za-z0-9_])",
-    "g"
-  );
+  const prefixes = /* @__PURE__ */ new Map();
+  for (const f of unique.values()) {
+    budget();
+    const prefix2 = f.secret.slice(0, 6);
+    const list = prefixes.get(prefix2);
+    if (list) list.push(f);
+    else prefixes.set(prefix2, [f]);
+  }
+  for (const list of prefixes.values()) list.sort((a, b) => b.secret.length - a.secret.length);
+  const word = (pos) => /[A-Za-z0-9_]/.test(text[pos] ?? "");
   const added = [];
-  let i = 0;
+  let at = 0;
   let line = 0;
   let newline = text.indexOf("\n");
-  for (const match of text.matchAll(pattern)) {
-    budget();
-    const start = match.index;
-    const end = start + match[0].length;
-    while (excluded[i] && excluded[i].end <= start) i++;
-    if (excluded[i] && excluded[i].start < end) continue;
-    while (newline >= 0 && newline < start) {
-      line++;
-      newline = text.indexOf("\n", newline + 1);
+  for (const span of [...excluded, { start: text.length, end: text.length }]) {
+    for (; at + 6 <= span.start; at++) {
+      if (word(at - 1)) continue;
+      budget();
+      const list = prefixes.get(text.slice(at, at + 6));
+      if (!list) continue;
+      for (const f of list) {
+        budget();
+        const end = at + f.secret.length;
+        if (end > span.start || word(end) || !text.startsWith(f.secret, at)) continue;
+        while (newline >= 0 && newline < at) {
+          line++;
+          newline = text.indexOf("\n", newline + 1);
+        }
+        added.push({ ...f, start: at, end, line, match: f.secret });
+        at = end - 1;
+        break;
+      }
     }
-    added.push({ ...unique.get(match[0]), start, end, line, match: match[0] });
+    at = Math.max(at, span.end);
   }
   budget();
   return [...ordered, ...added].sort((a, b) => a.start - b.start);
@@ -19365,10 +19382,8 @@ function detectAgents() {
   };
 }
 function spawnHook(agent, event, payload, env) {
-  const self = selfInvocation();
-  const runtime = trustedExecutable(self.file);
-  if (!runtime) throw new Error("untrusted hook runtime");
-  return execFileSync2(runtime, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
+  const self = runningInvocation();
+  return execFileSync2(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
 }
 function verifyClaudeCodeWiring(io, batchWired) {
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
@@ -19561,9 +19576,7 @@ function verifyOpencodeBundle(io) {
     copyFileSync5(plugin, verificationModule);
     const env = { ...process.env, SECRETGATE_HOME: scratch, SECRETGATE_DISABLE: "0" };
     const self = runningInvocation();
-    const runtime = trustedExecutable(self.file);
-    if (!runtime) throw new Error("untrusted verification runtime");
-    execFileSync2(runtime, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15e3 });
+    execFileSync2(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15e3 });
     io.stdout("  \u2713 opencode: installed plugin passes prompt, MCP and patch-restore checks.\n");
     return true;
   } catch {

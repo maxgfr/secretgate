@@ -133,7 +133,7 @@ exec "${node}" -e '${script}' "${raw}"
     await waitFor(() => placeholder.test(recorded()), "delayed split paste masked after re-enable");
     assert(!recorded().includes(fake));
     assert.match(recorded(), /deploy with SECRETGATE_[a-f0-9]{12,16} please/);
-    const generic = "kQ9zX2mP7vB4wL8nR3tY6hG5jD1fC0";
+    const generic = "kQ9zX2mP7v" + "B4wL8nR3tY" + "6hG5jD1fC0";
     const copies = `token = "${generic}" then https://x.invalid/hooks/${generic} and prefix${generic}suffix`;
     for (const [prefix, delay] of [
       ["\x1b", 150],

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addPause } from "../../src/disable.js";
@@ -297,7 +297,7 @@ it.each(["SIGHUP", "SIGINT"] as const)("bounds shutdown when the plain child ign
     pid = Number(stdout().match(/ready (\d+)/)![1]);
     const start = Date.now();
     child.kill(signal);
-    expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 2700))])).toBe(137);
+    expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 2700))])).toBe(128 + constants.signals.SIGKILL);
     expect(Date.now() - start).toBeGreaterThanOrEqual(1900);
     expect(() => process.kill(pid!, 0)).toThrow();
   } finally {

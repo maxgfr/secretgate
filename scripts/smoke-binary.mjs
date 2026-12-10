@@ -7,7 +7,7 @@
 // wired hook command really blocks a secret. A hook that silently prints
 // nothing is fail-open, so every check reads the actual output.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,8 +36,8 @@ const check = (ok, message, detail) => {
     if (detail) console.log(String(detail).replace(/^/gm, "       "));
   }
 };
-const exec = (file, args, input) => {
-  const r = spawnSync(file, args, { env, input, encoding: "utf8", timeout: 60000, cwd: home, maxBuffer: 64 * 1024 * 1024 });
+const exec = (file, args, input, cwd = home) => {
+  const r = spawnSync(file, args, { env, input, encoding: "utf8", timeout: 60000, cwd, maxBuffer: 64 * 1024 * 1024 });
   if (r.error) throw new Error(`could not run ${file}: ${r.error.message}`);
   return r;
 };
@@ -55,6 +55,21 @@ try {
   check(!out.includes("✗"), "no init self-test failed", out);
   for (const probe of ["a secret pasted in a prompt is blocked", "codex: a secret pasted in a prompt is blocked", "opencode: installed plugin passes"])
     check(out.includes(`✓ ${probe}`), `init self-test ran: ${probe}`, out);
+
+  // A developer can run a freshly compiled binary from inside its own repo.
+  // The project-runtime discovery policy must not reject that running process.
+  const project = join(home, "project");
+  const localBinary = join(project, "dist", "secretgate");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  mkdirSync(dirname(localBinary), { recursive: true });
+  copyFileSync(binary, localBinary);
+  chmodSync(localBinary, 0o755);
+  const localInit = exec(localBinary, ["init", "--opencode"], undefined, project);
+  check(
+    localInit.status === 0 && localInit.stdout.includes("✓ opencode: installed plugin passes"),
+    "init verifies the running binary inside the current project",
+    localInit.stdout + localInit.stderr,
+  );
 
   const pinned = join(home, ".secretgate", "bin", "secretgate");
   check(existsSync(pinned), `the binary is pinned at ${pinned}`);

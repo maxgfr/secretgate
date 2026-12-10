@@ -1,14 +1,18 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { findTrustedExecutable } from "../../src/self.js";
+
+const bash = findTrustedExecutable("bash");
 
 // Exercise the manual script's assertions with a deterministic mock host:
 // an answer without a placeholder is not evidence of a successful redaction.
-it("the manual Claude script rejects a missing placeholder", () => {
+it.skipIf(!bash)("the manual Claude script rejects a missing placeholder" + (bash ? "" : " (requires Bash)"), () => {
   const home = mkdtempSync(join(tmpdir(), "secretgate-e2e-script-"));
   try {
+    symlinkSync(process.execPath, join(home, "node"));
     writeFileSync(
       join(home, "claude"),
       `#!/bin/sh
@@ -21,7 +25,7 @@ esac
 `,
       { mode: 0o755 },
     );
-    const result = spawnSync("/bin/bash", [join(__dirname, "../e2e/claude-code.sh")], {
+    const result = spawnSync(bash!, [join(__dirname, "../e2e/claude-code.sh")], {
       env: { ...process.env, HOME: home, PATH: home + ":" + process.env.PATH },
       encoding: "utf8",
     });

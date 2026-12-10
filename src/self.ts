@@ -29,8 +29,7 @@ export interface Invocation {
 
 export function currentContext(): SelfContext {
   const modulePath = fileURLToPath(import.meta.url);
-  const execPath = selfForm(modulePath) === "binary" ? process.execPath : (trustedRuntime(process.execPath) ?? process.execPath);
-  return { modulePath, execPath, home: defaultVaultHome() };
+  return { modulePath, execPath: process.execPath, home: defaultVaultHome() };
 }
 
 // Where package managers keep a version-independent link to node. PATH can
@@ -136,19 +135,24 @@ export function selfInvocation(ctx: SelfContext = currentContext()): Invocation 
   const form = selfForm(ctx.modulePath);
   const pinned = form === "binary" ? pinnedBinaryPath(ctx.home) : form === "bundle" ? pinnedBundlePath(ctx.home) : undefined;
   if (pinned && existsSync(pinned)) return form === "binary" ? { file: pinned, args: [] } : { file: ctx.execPath, args: [pinned] };
-  return runningInvocation(ctx);
+  const invocation = runningInvocation(ctx);
+  if (form === "dev") {
+    const runtime = trustedRuntime(invocation.file);
+    if (!runtime) throw new Error("untrusted runtime; run secretgate with a trusted runtime outside the project");
+    invocation.file = runtime;
+  }
+  return invocation;
 }
 
 // The running program itself, whatever is pinned. For checks that need this
 // version's commands: the pinned copy can be older when `init` did not re-pin
-// it (`init --opencode` wires no hook).
+// it (`init --opencode` wires no hook). Use the actual process executable,
+// not a PATH-discovered or persisted runtime; it is already executing.
 export function runningInvocation(ctx: SelfContext = currentContext()): Invocation {
   const form = selfForm(ctx.modulePath);
   if (form === "binary") return { file: ctx.execPath, args: [] };
   if (form === "bundle") return { file: ctx.execPath, args: [ctx.modulePath] };
-  const runtime = trustedExecutable(ctx.execPath);
-  if (!runtime) throw new Error("untrusted runtime; run secretgate with a trusted runtime outside the project");
-  return { file: runtime, args: [join(dirname(ctx.modulePath), "main.ts")] };
+  return { file: ctx.execPath, args: [join(dirname(ctx.modulePath), "main.ts")] };
 }
 
 function samePath(a: string, b: string): boolean {
