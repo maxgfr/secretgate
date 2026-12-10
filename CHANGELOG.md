@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+# [1.11.0](https://github.com/maxgfr/secretgate/compare/v1.10.1...v1.11.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** stabilize verifier deadline tests and validate Codex 0.174 ([7848595](https://github.com/maxgfr/secretgate/commit/78485957d77bd5f9d1352c0ab5ad8a45692a45a3))
+* harden the paste firewall, auto-resend and shell wiring after review; mask every copy of a detected secret ([1962b33](https://github.com/maxgfr/secretgate/commit/1962b33275d7214f81189b1a45c110691893173b))
+* mask copies across URL boundaries, keep delayed and stalled pastes closed, bound shutdown and refuse split secrets ([74c20a6](https://github.com/maxgfr/secretgate/commit/74c20a6cc16357e8fe9568beb925620213c7b785))
+* positional protocol detection, never swallow typing after Escape, recheck the rc before writing ([c9bc403](https://github.com/maxgfr/secretgate/commit/c9bc4039c6c2ecc67d662a5b647026bed45eb2ff))
+* **run:** detect protocol subcommands whatever the executable is called; document a fragmented paste marker ([264d7a7](https://github.com/maxgfr/secretgate/commit/264d7a73eba73f93e41760e29c17d68b07ef0294))
+* simplify stdin and auto-resend, never keep a raw value in a pending copy, fail closed without a PTY runtime ([7cd4a97](https://github.com/maxgfr/secretgate/commit/7cd4a9727ee96f02ae9ba3105138607293bdcbdd))
+* verify with the running program, keep copy masking fast on Node 20, portable tests ([6c3c579](https://github.com/maxgfr/secretgate/commit/6c3c579107ccada665c12f814e4bb141520febf2))
+
+
+### Features
+
+* encrypt the local vault with PQBox without changing placeholders ([8ed050d](https://github.com/maxgfr/secretgate/commit/8ed050d98687a621833913218450addb8cd9e159))
+* **prompt:** masked two-step resend with `go` instead of a copy-paste on Claude Code and Codex ([f856f33](https://github.com/maxgfr/secretgate/commit/f856f33ffdb437c1a77ffe299fcbb850e57c215e))
+* **run:** paste firewall — mask secrets in terminal pastes, arguments and stdin before the agent sees them ([9aba6b1](https://github.com/maxgfr/secretgate/commit/9aba6b1e37756a2856d5d0a49adee79819d202db))
+* **run:** resend a typed secret masked automatically under the wrapper; e2e on the real Claude Code, Codex and OpenCode TUIs ([f378b7b](https://github.com/maxgfr/secretgate/commit/f378b7bf5988b1d6885fc69a643b12ed76ce5d3d))
+
+
+### Performance Improvements
+
+* **redact:** index copies by prefix and length so many look-alike secrets stay linear ([9ecc18b](https://github.com/maxgfr/secretgate/commit/9ecc18b90a854a392df7e66eb0aa9dcd4e4bf806))
+
 ## [1.10.1](https://github.com/maxgfr/secretgate/compare/v1.10.0...v1.10.1) (2026-12-02)
 
 
