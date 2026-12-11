@@ -10333,7 +10333,7 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   }
   return { status: "done", results: all };
 }
-var AUTO_PASS_FLAG = "--auto";
+var AUTO_PASS_FLAG = "--background";
 
 // src/hooks/policy.ts
 import { basename as basename7, relative as relative5, resolve as resolve8 } from "path";

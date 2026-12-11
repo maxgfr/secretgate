@@ -4,7 +4,7 @@ import { getPriority, hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { run } from "../../src/cli.js";
-import { backgroundScrub, claudeTranscripts, historyFiles, setScrubSpawner, tryLock, unlock } from "../../src/history/agents.js";
+import { AUTO_PASS_FLAG, backgroundScrub, claudeTranscripts, historyFiles, setScrubSpawner, tryLock, unlock } from "../../src/history/agents.js";
 import { readScrubState } from "../../src/history/scrub.js";
 import {
   initialScrub,
@@ -245,21 +245,24 @@ describe("one sweeper at a time, and the hooks start it again", () => {
     expect(sweepers).toBe(1);
   });
 
-  it("the hooks' pass (scrub-history --auto) starts the sweeper again when a sweep is pending, unless history scrubbing is off", async () => {
-    expect(await run(["scrub-history", "--auto"], capture().io)).toBe(0);
+  it("the hooks' pass (scrub-history --background) starts the sweeper again when a sweep is pending, unless history scrubbing is off", async () => {
+    expect(await run(["scrub-history", "--background"], capture().io)).toBe(0);
     expect(sweepers).toBe(0);
     transcript("a", 50_000, SECRET);
     requestSweep();
     expect(sweepers).toBe(1);
     process.env.SECRETGATE_NO_HISTORY_SCRUB = "1";
-    expect(await run(["scrub-history", "--auto"], capture().io)).toBe(0);
+    expect(await run(["scrub-history", "--background"], capture().io)).toBe(0);
     expect(sweepers).toBe(1);
     delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
     const out = capture();
-    expect(await run(["scrub-history", "--auto"], out.io)).toBe(0);
+    expect(await run(["scrub-history", "--background"], out.io)).toBe(0);
     expect(out.text() + out.errText()).toBe("");
     expect(sweepers).toBe(2);
-    expect(await run(["scrub-history", "--sweep"], capture().io)).toBe(0);
+    // `--auto` is another name for the same pass.
+    expect(await run(["scrub-history", "--auto"], capture().io)).toBe(0);
+    expect(sweepers).toBe(3);
+    expect(await run(["scrub-history", "--sweeper"], capture().io)).toBe(0);
     expect(readSweepMarker()).toBeUndefined();
   });
 
@@ -296,11 +299,30 @@ describe("one sweeper at a time, and the hooks start it again", () => {
 });
 
 describe("scrub-history", () => {
-  it("--background hands the full pass to the sweeper: prompt histories first, then the transcripts", async () => {
+  // Hooks and OpenCode plugins installed by v1.12.0 start exactly this
+  // command line: it must stay the hooks' incremental pass, never a sweep.
+  it("--background, as v1.12.0's hooks and plugin run it, is the incremental pass and starts no transcript sweep when none is pending", async () => {
+    expect(AUTO_PASS_FLAG).toBe("--background");
     const t = transcript("a", 50_000, SECRET);
     const codex = seedCodex();
     const out = capture();
     expect(await run(["scrub-history", "--background"], out.io)).toBe(0);
+    expect(out.text() + out.errText()).toBe("");
+    // The incremental pass: the prompt history is masked, and the pass recorded.
+    expect(has(codex)).toBe(false);
+    expect(readScrubState(join(home(), "scrub-state.json")).last).toBeDefined();
+    // No sweep asked for, none started; the transcripts are left to their own sessions' hooks.
+    expect(readSweepMarker()).toBeUndefined();
+    expect(sweepers).toBe(0);
+    expect(sweeperRunning()).toBe(false);
+    expect(has(t)).toBe(true);
+  });
+
+  it("--sweep hands the full pass to the sweeper: prompt histories first, then the transcripts", async () => {
+    const t = transcript("a", 50_000, SECRET);
+    const codex = seedCodex();
+    const out = capture();
+    expect(await run(["scrub-history", "--sweep"], out.io)).toBe(0);
     expect(out.text()).toMatch(
       /^history: a low-priority background pass goes over the prompt history, the logs and \d+ KB of Claude Code transcripts; `secretgate status` shows progress\.\n$/,
     );
@@ -315,11 +337,11 @@ describe("scrub-history", () => {
     expect(has(codex)).toBe(false);
     expect(has(t)).toBe(false);
     // Asked again while one is pending: the same sweep, now with the other agents.
-    expect(await run(["scrub-history", "--background", "--codex"], capture().io)).toBe(0);
+    expect(await run(["scrub-history", "--sweep", "--codex"], capture().io)).toBe(0);
     const again = capture();
-    expect(await run(["scrub-history", "--background"], again.io)).toBe(0);
+    expect(await run(["scrub-history", "--sweep"], again.io)).toBe(0);
     expect(again.text()).toContain("a background pass is already under way");
-    expect(await run(["scrub-history", "--background", "--dry-run"], capture().io)).toBe(2);
+    expect(await run(["scrub-history", "--sweep", "--dry-run"], capture().io)).toBe(2);
   });
 
   it("over many transcripts the foreground pass says so on stderr, and a pending sweep is then done", async () => {
@@ -381,7 +403,7 @@ describe("a real sweeper process", () => {
       if (process.platform !== "win32") expect(getPriority(pid)).toBe(19);
       // A second one finds the first at work and leaves at once.
       const self = childInvocation();
-      const second = spawn(self.file, [...self.args, "scrub-history", "--sweep"], { env: process.env, stdio: "ignore" });
+      const second = spawn(self.file, [...self.args, "scrub-history", "--sweeper"], { env: process.env, stdio: "ignore" });
       expect(await new Promise<number | null>((resolve) => second.on("exit", resolve))).toBe(0);
       expect(resumeSweep()).toBe(false);
       // Once it has a unit behind it, the hook's pass.

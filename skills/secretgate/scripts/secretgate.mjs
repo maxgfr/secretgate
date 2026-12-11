@@ -18014,7 +18014,8 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   }
   return { status: "done", results: all };
 }
-var AUTO_PASS_FLAG = "--auto";
+var AUTO_PASS_FLAG = "--background";
+var AUTO_PASS_ALIAS = "--auto";
 var spawnDetached = (cwd, env) => {
   const self = childInvocation();
   const child = spawn2(self.file, [...self.args, "scrub-history", AUTO_PASS_FLAG], {
@@ -18063,7 +18064,7 @@ import { closeSync as closeSync6, existsSync as existsSync6, constants as fsCons
 import { homedir as homedir9, constants as osConstants, setPriority } from "os";
 import { join as join12 } from "path";
 var SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
-var SWEEP_FLAG = "--sweep";
+var SWEEP_FLAG = "--sweeper";
 function sweepSyncBytes(env = process.env) {
   const raw = (env.SECRETGATE_SWEEP_SYNC_BYTES ?? "").trim();
   return /^\d+$/.test(raw) ? Number(raw) : SWEEP_SYNC_BYTES;
@@ -22103,7 +22104,7 @@ Commands:
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path\u2026>\` exits 1 if a path is outside it
   vault       Manage the placeholder vault (list | clear) \u2014 never prints secrets
-  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --background: in a low-priority background process)
+  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --sweep: in a low-priority background process)
   verifier    The experimental, opt-in ML verifier (status | fetch | on [--threshold f1|f05|f2] | off)
   disable     Turn the firewall off for this run (--minutes N | --forever | --session, --project, --session <id>; --scope also lifts the project scope)
   enable      Turn it back on (--project, --session [id], --all)
@@ -23247,7 +23248,7 @@ function historySummary({ status: status2, results }) {
   return `history: ${secrets > 0 ? `${secrets} secret occurrence(s) masked in ${files}` : `${files} checked, nothing to mask`}${failed > 0 ? ` (${failed} could not be finished: run \`secretgate scrub-history\`)` : ""}`;
 }
 async function cmdScrubHistory(args, io) {
-  if (args.includes(AUTO_PASS_FLAG)) {
+  if (args.includes(AUTO_PASS_FLAG) || args.includes(AUTO_PASS_ALIAS)) {
     try {
       backgroundScrub();
     } catch {
@@ -23262,31 +23263,31 @@ async function cmdScrubHistory(args, io) {
     }
     return 0;
   }
-  const usage = "Usage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run | --background]\n";
+  const usage = "Usage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run | --sweep]\n";
   const agents = /* @__PURE__ */ new Set();
   let dryRun = false;
-  let background = false;
+  let sweep2 = false;
   for (const a of args) {
     if (a === "--claude-code") agents.add("claude-code");
     else if (a === "--codex") agents.add("codex");
     else if (a === "--opencode") agents.add("opencode");
     else if (a === "--all") for (const x of HISTORY_AGENTS) agents.add(x);
     else if (a === "--dry-run") dryRun = true;
-    else if (a === "--background") background = true;
+    else if (a === "--sweep") sweep2 = true;
     else {
       io.stderr(`unknown option: ${a}
 ${usage}`);
       return 2;
     }
   }
-  if (dryRun && background) {
-    io.stderr(`--dry-run and --background do not go together
+  if (dryRun && sweep2) {
+    io.stderr(`--dry-run and --sweep do not go together
 ${usage}`);
     return 2;
   }
   const chosen = agents.size > 0 ? HISTORY_AGENTS.filter((a) => agents.has(a)) : [...HISTORY_AGENTS];
   if (disableState({ cwd: process.cwd() }).disabled) io.stdout("note: secretgate is paused here; scrubbing anyway, as asked.\n");
-  if (background) {
+  if (sweep2) {
     const claude = chosen.includes("claude-code");
     const r = requestSweep({ agents: chosen, transcripts: claude });
     const what = claude ? `the prompt history, the logs and ${formatBytes(r.bytes)} of Claude Code transcripts` : "the prompt history and the logs";
@@ -23602,7 +23603,7 @@ async function cmdStatus(args, io) {
   return 0;
 }
 function sweepLine(m, running) {
-  const state = running ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --background`)";
+  const state = running ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --sweep`)";
   if (m.agents && m.agents.length > 0 && !m.historiesDone) return `background pass ${state}: prompt history and logs first`;
   if (!m.transcripts) return `background pass ${state}`;
   const done = Math.min(m.total, m.done + (m.started ?? []).reduce((n, s) => n + s.detected, 0));

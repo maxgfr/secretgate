@@ -24,6 +24,7 @@ import { gitleaksPath, scanWithGitleaks } from "./engine/gitleaks-bin.js";
 import type { Finding } from "./engine/scanner.js";
 import { isNonSecret, isNonSecretInContext, scan, sensitiveFileNameRule } from "./engine/scanner.js";
 import {
+  AUTO_PASS_ALIAS,
   AUTO_PASS_FLAG,
   type HistoryScrubOutcome,
   backgroundScrub,
@@ -114,7 +115,7 @@ Commands:
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path…>\` exits 1 if a path is outside it
   vault       Manage the placeholder vault (list | clear) — never prints secrets
-  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --background: in a low-priority background process)
+  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --sweep: in a low-priority background process)
   verifier    The experimental, opt-in ML verifier (status | fetch | on [--threshold f1|f05|f2] | off)
   disable     Turn the firewall off for this run (--minutes N | --forever | --session, --project, --session <id>; --scope also lifts the project scope)
   enable      Turn it back on (--project, --session [id], --all)
@@ -1484,13 +1485,15 @@ function historySummary({ status, results }: HistoryScrubOutcome): string {
 // Claude Code transcript and every OpenCode log, unbounded. The user asked for
 // it: it runs even while secretgate is paused (and says so). Prints counts
 // (per file; the transcripts as one line), never a value, and, over many
-// transcripts, how far it got (stderr). `--background` hands the same pass to
-// the low-priority sweeper (history/sweep.ts) and returns. Internal: `--auto`
-// is the pass the hooks and the plugin start (every agent, a budget, no
-// output, exit 0 whatever happens), which also starts the sweeper again when
-// a sweep is pending; `--sweep` is the sweeper.
+// transcripts, how far it got (stderr). `--sweep` hands the same pass to the
+// low-priority sweeper (history/sweep.ts) and returns. Internal:
+// `--background` (alias `--auto`) is the pass the hooks and the plugin start
+// (every agent, a budget, no output, exit 0 whatever happens), which also
+// starts the sweeper again when a sweep is pending; hooks and plugins
+// installed by earlier releases run it under that name, so it keeps it.
+// `--sweeper` is the sweeper.
 async function cmdScrubHistory(args: string[], io: Io): Promise<number> {
-  if (args.includes(AUTO_PASS_FLAG)) {
+  if (args.includes(AUTO_PASS_FLAG) || args.includes(AUTO_PASS_ALIAS)) {
     try {
       backgroundScrub();
     } catch {
@@ -1507,29 +1510,29 @@ async function cmdScrubHistory(args: string[], io: Io): Promise<number> {
     }
     return 0;
   }
-  const usage = "Usage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run | --background]\n";
+  const usage = "Usage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run | --sweep]\n";
   const agents = new Set<HistoryAgent>();
   let dryRun = false;
-  let background = false;
+  let sweep = false;
   for (const a of args) {
     if (a === "--claude-code") agents.add("claude-code");
     else if (a === "--codex") agents.add("codex");
     else if (a === "--opencode") agents.add("opencode");
     else if (a === "--all") for (const x of HISTORY_AGENTS) agents.add(x);
     else if (a === "--dry-run") dryRun = true;
-    else if (a === "--background") background = true;
+    else if (a === "--sweep") sweep = true;
     else {
       io.stderr(`unknown option: ${a}\n${usage}`);
       return 2;
     }
   }
-  if (dryRun && background) {
-    io.stderr(`--dry-run and --background do not go together\n${usage}`);
+  if (dryRun && sweep) {
+    io.stderr(`--dry-run and --sweep do not go together\n${usage}`);
     return 2;
   }
   const chosen = agents.size > 0 ? HISTORY_AGENTS.filter((a) => agents.has(a)) : [...HISTORY_AGENTS];
   if (disableState({ cwd: process.cwd() }).disabled) io.stdout("note: secretgate is paused here; scrubbing anyway, as asked.\n");
-  if (background) {
+  if (sweep) {
     const claude = chosen.includes("claude-code");
     const r = requestSweep({ agents: chosen, transcripts: claude });
     const what = claude ? `the prompt history, the logs and ${formatBytes(r.bytes)} of Claude Code transcripts` : "the prompt history and the logs";
@@ -1856,7 +1859,7 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
 
 // The background sweep, as `status` shows it: counts only.
 function sweepLine(m: NonNullable<ReturnType<typeof readSweepMarker>>, running: boolean): string {
-  const state = running ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --background`)";
+  const state = running ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --sweep`)";
   if (m.agents && m.agents.length > 0 && !m.historiesDone) return `background pass ${state}: prompt history and logs first`;
   if (!m.transcripts) return `background pass ${state}`;
   const done = Math.min(m.total, m.done + (m.started ?? []).reduce((n, s) => n + s.detected, 0));

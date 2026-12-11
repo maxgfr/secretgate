@@ -197,7 +197,7 @@ asked:
 
 The hooks never do the work themselves: once the prompt hook has decided (or
 at Stop), it starts one detached background pass (`secretgate scrub-history
---auto`, an internal option) and answers at once, so a prompt waits no longer than without
+--background`, an internal option) and answers at once, so a prompt waits no longer than without
 it (measured: within 1 ms of the baseline with a 3 MB history). That pass
 covers every agent's files. The OpenCode plugin starts the same pass with the
 program `init` pinned and wrote into the installed plugin; a plugin without
@@ -345,7 +345,7 @@ An explicit `scrub-history` always runs, and says so when secretgate is paused.
 secretgate scrub-history --dry-run     # what would change, per file
 secretgate scrub-history               # every agent, no time limit
 secretgate scrub-history --codex       # one agent
-secretgate scrub-history --background  # the same, in a low-priority background process
+secretgate scrub-history --sweep       # the same, in a low-priority background process
 ```
 
 `secretgate status` shows when the last pass ran and how many occurrences it
@@ -389,7 +389,7 @@ history   transcript sweep running: 1.2 GB of 8.7 GB (14%), 3 secret occurrence(
 history   last full transcript sweep completed 2026-12-11T13:02:41.118Z: 4120 transcript(s), 8.7 GB, 12 secret occurrence(s) masked
 ```
 
-`secretgate scrub-history --background` asks for the same pass as
+`secretgate scrub-history --sweep` asks for the same pass as
 `scrub-history` (the prompt histories and logs first, then the transcripts)
 and returns at once; `scrub-history` itself still runs in the foreground, and
 over more than 64 MiB of transcripts says how far it got on stderr every ten
@@ -654,7 +654,7 @@ secretgate uninstall  (same flags — removes exactly what install added)
 secretgate status     doctor: wiring, engines, vault health, limitations
 secretgate scan       <file|dir|-> [--json] [--exclude <glob>] [--no-gitleaks]   exit 1 on findings
 secretgate pipe       stdin -> stdout, secrets redacted
-secretgate scrub-history  [--claude-code|--codex|--opencode|--all] [--dry-run | --background]   mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs, in place (--background: in a low-priority background process; `status` shows progress)
+secretgate scrub-history  [--claude-code|--codex|--opencode|--all] [--dry-run | --sweep]   mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs, in place (--sweep: in a low-priority background process; `status` shows progress)
 secretgate allow      [<value> | - | --placeholder SECRETGATE_…] | --rule <id> | --path <glob>   no value: hidden prompt
 secretgate trust      [--revoke]   let the hooks honor this repo's .secretgate.json allowlist
 secretgate scope      [check <path…>]   show the project scope / exit 1 if a path is outside it

@@ -36,7 +36,7 @@ import { recordScrubPass, recordSweep, runSteps } from "./scrub.js";
 // part itself (the prompt histories, OpenCode's logs, and the transcripts when
 // they weigh SWEEP_SYNC_BYTES at most); past that it leaves a marker,
 // `scrub/sweep.json`, and starts ONE detached sweeper (`scrub-history
-// --sweep`), and returns.
+// --sweeper`), and returns.
 //
 // The sweeper runs at the lowest priority the system offers, and in units of
 // about a second of work: it takes the scrub lock for a unit, then lets go of
@@ -65,7 +65,7 @@ import { recordScrubPass, recordSweep, runSteps } from "./scrub.js";
 export const SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
 
 /** The internal option of `scrub-history` that runs the sweeper. */
-export const SWEEP_FLAG = "--sweep";
+export const SWEEP_FLAG = "--sweeper";
 
 /** The threshold, which `SECRETGATE_SWEEP_SYNC_BYTES` overrides (tests). */
 export function sweepSyncBytes(env: NodeJS.ProcessEnv = process.env): number {
@@ -98,7 +98,7 @@ export interface SweepMarker {
   claudeConfigDir: string;
   /** the first visit of each file ignores the incremental state */
   full: boolean;
-  /** `scrub-history --background`: these agents' prompt histories and logs go first, in full */
+  /** `scrub-history --sweep`: these agents' prompt histories and logs go first, in full */
   agents?: HistoryAgent[];
   historiesDone?: boolean;
   /** whether the Claude Code transcripts are swept */
@@ -255,7 +255,7 @@ export const transcriptBytes = (env: NodeJS.ProcessEnv = process.env): number =>
 export interface SweepRequest {
   env?: NodeJS.ProcessEnv;
   home?: string;
-  /** `scrub-history --background`: these agents' prompt histories and logs too, first */
+  /** `scrub-history --sweep`: these agents' prompt histories and logs too, first */
   agents?: readonly HistoryAgent[];
   /** sweep the transcripts (default true) */
   transcripts?: boolean;
@@ -387,7 +387,7 @@ interface Unit {
 }
 
 /**
- * The sweeper (`scrub-history --sweep`): goes over what the marker asks for,
+ * The sweeper (`scrub-history --sweeper`): goes over what the marker asks for,
  * unit by unit, until it is done, and removes the marker. Never prints.
  */
 export function runSweeper(opts: SweepOptions = {}): SweepOutcome {

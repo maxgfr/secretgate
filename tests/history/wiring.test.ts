@@ -57,7 +57,7 @@ beforeEach(() => {
   delete process.env.SECRETGATE_DISABLE;
   delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
   spawned = [];
-  // As the detached `scrub-history --auto` runs: from the hook's directory.
+  // As the detached `scrub-history --background` runs: from the hook's directory.
   setScrubSpawner((cwd) => {
     spawned.push({ cwd });
     const back = process.cwd();
@@ -467,15 +467,15 @@ describe("secretgate scrub-history", () => {
     expect(readFileSync(codex, "utf8")).not.toContain(SECRET);
   });
 
-  it("--auto (the hooks' pass) is silent, covers every agent, and honors SECRETGATE_NO_HISTORY_SCRUB", async () => {
+  it("--background (the hooks' pass) is silent, covers every agent, and honors SECRETGATE_NO_HISTORY_SCRUB", async () => {
     const codex = seed("codex");
     process.env.SECRETGATE_NO_HISTORY_SCRUB = "1";
     const off = capture();
-    expect(await run(["scrub-history", "--auto"], off.io)).toBe(0);
+    expect(await run(["scrub-history", "--background"], off.io)).toBe(0);
     expect(readFileSync(codex, "utf8")).toContain(SECRET);
     delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
     const on = capture();
-    expect(await run(["scrub-history", "--auto"], on.io)).toBe(0);
+    expect(await run(["scrub-history", "--background"], on.io)).toBe(0);
     expect(on.text() + on.errText()).toBe("");
     expect(readFileSync(codex, "utf8")).not.toContain(SECRET);
   });
@@ -528,10 +528,10 @@ describe("a project's allowlist never reaches the history", () => {
     expect(readFileSync(claude, "utf8")).not.toContain(SECRET);
   });
 
-  it("CLI: scrub-history and its --auto pass, run from that project", async () => {
+  it("CLI: scrub-history and its --background pass, run from that project", async () => {
     process.chdir(project);
     const codex = seed("codex");
-    expect(await run(["scrub-history", "--auto"], capture().io)).toBe(0);
+    expect(await run(["scrub-history", "--background"], capture().io)).toBe(0);
     expect(readFileSync(codex, "utf8")).not.toContain(SECRET);
     const stash = historyFiles("opencode")[1]!;
     mkdirSync(join(stash, ".."), { recursive: true });

@@ -95,7 +95,7 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
   at once; the sweep works in short units that let the hooks' passes in
   between, resumes after sleep or a crash (the next hook restarts it), and
   `secretgate status` shows its progress. `secretgate scrub-history
-  --background` starts the same full pass that way. Nothing is
+  --sweep` starts the same full pass that way. Nothing is
   scrubbed automatically while protection is paused or
   `SECRETGATE_NO_HISTORY_SCRUB=1` is set.
 - File writes and edits restore known `SECRETGATE_…` placeholders locally,

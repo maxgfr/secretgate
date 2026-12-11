@@ -695,7 +695,7 @@ describe("concurrency", () => {
     delete env.SECRETGATE_NO_HISTORY_SCRUB;
     const runOne = () =>
       new Promise<number>((resolve) => {
-        const child = spawn(self.file, [...self.args, "scrub-history", "--auto"], { env, stdio: "ignore" });
+        const child = spawn(self.file, [...self.args, "scrub-history", "--background"], { env, stdio: "ignore" });
         child.on("exit", (code) => resolve(code ?? -1));
       });
     expect(await Promise.all([runOne(), runOne()])).toEqual([0, 0]);
@@ -1004,7 +1004,7 @@ describe("queue and lock, round 5", () => {
           XDG_STATE_HOME: join(base, "xdg"),
         };
         delete env.SECRETGATE_NO_HISTORY_SCRUB;
-        const child = spawn(self.file, [...self.args, "scrub-history", "--auto"], { env, stdio: "ignore" });
+        const child = spawn(self.file, [...self.args, "scrub-history", "--background"], { env, stdio: "ignore" });
         child.on("exit", (code) => resolve(code ?? -1));
       });
     expect(await Promise.all(Array.from({ length: 6 }, (_, i) => runOne(i)))).toEqual([0, 0, 0, 0, 0, 0]);

@@ -1013,8 +1013,14 @@ export function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: Hist
 /** How a hook starts the background pass (tests: in-process, or recorded). */
 export type ScrubSpawner = (cwd: string | undefined, env: NodeJS.ProcessEnv) => void;
 
-/** The internal option of `scrub-history` that runs the pass the hooks and the plugin start. */
-export const AUTO_PASS_FLAG = "--auto";
+/**
+ * The internal option of `scrub-history` that runs the pass the hooks and the
+ * plugin start. Hooks and OpenCode plugins installed by earlier releases run
+ * `scrub-history --background`: the name keeps meaning that pass.
+ */
+export const AUTO_PASS_FLAG = "--background";
+/** Another name for the same pass. */
+export const AUTO_PASS_ALIAS = "--auto";
 
 // The running program again (the pinned copy a hook runs, the binary, or the
 // bundle under its own node; never a program found in the project), detached
@@ -1062,7 +1068,7 @@ export function requestBackgroundScrub(cwd?: string, env: NodeJS.ProcessEnv = pr
 }
 
 /**
- * The background pass itself (`scrub-history --auto`): every agent, one
+ * The background pass itself (`scrub-history --background`): every agent, one
  * generous budget, coalesced through the lock. Wherever it was started from,
  * only the user's own allowlist applies (see HistoryScrubOptions.allowlist).
  */

@@ -237,7 +237,7 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(scrub.stderr).toBe(
       "secretgate: history not scrubbed: the secretgate vault cannot be read (vault.key missing or not the one it was written with).\n",
     );
-    const background = await runBundle(["scrub-history", "--auto"]);
+    const background = await runBundle(["scrub-history", "--background"]);
     expect([background.code, background.stdout, background.stderr]).toEqual([0, "", ""]);
     for (const out of [init.stdout, init.stderr, scrub.stdout, scrub.stderr]) expect(out).not.toMatch(/^\s+at /m);
   });

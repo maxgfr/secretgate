@@ -54,7 +54,7 @@ beforeEach(() => {
   delete process.env.SECRETGATE_DISABLE;
   delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
   spawned = 0;
-  // The detached `scrub-history --auto`, run here in-process.
+  // The detached `scrub-history --background`, run here in-process.
   setScrubSpawner(() => {
     spawned++;
     backgroundScrub();
@@ -421,7 +421,7 @@ describe("an unreadable vault", () => {
     expect(readFileSync(codex, "utf8")).toContain(SECRET);
   });
 
-  it("scrub-history prints one clear line and fails; --auto exits 0 in silence; the hooks still answer", async () => {
+  it("scrub-history prints one clear line and fails; --background exits 0 in silence; the hooks still answer", async () => {
     const codex = seedCodex();
     breakVault();
     const r = capture();
@@ -429,7 +429,7 @@ describe("an unreadable vault", () => {
     expect(r.errText()).toBe("secretgate: history not scrubbed: the secretgate vault cannot be read (vault.key missing or not the one it was written with).\n");
     expect(r.text()).toBe("");
     const bg = capture();
-    expect(await run(["scrub-history", "--auto"], bg.io)).toBe(0);
+    expect(await run(["scrub-history", "--background"], bg.io)).toBe(0);
     expect(bg.text() + bg.errText()).toBe("");
     expect(await handleClaudeCode("stop", event("Stop"))).toEqual({ stdout: "", exit: 0 });
     expect(readFileSync(codex, "utf8")).toContain(SECRET);
