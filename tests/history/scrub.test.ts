@@ -491,6 +491,13 @@ describe("concurrency", () => {
     writeFileSync(p, line(text));
     return p;
   };
+  // An empty history file: the queue only takes one that is there.
+  const empty = (...parts: string[]) => {
+    const p = join(dir, ...parts, "history.jsonl");
+    mkdirSync(join(p, ".."), { recursive: true });
+    writeFileSync(p, "");
+    return p;
+  };
 
   it("serializes scrubbers: one holding the lock takes over the files of the next", () => {
     writeFileSync(file, line(`first ${SECRET}`));
@@ -579,17 +586,17 @@ describe("concurrency", () => {
 
   it("queues each path once, holds at most QUEUE_CAP entries, and still takes a new profile below the cap", () => {
     holdLock();
-    const four = ["a", "b", "c", "d"].map((x) => ({ agent: "codex" as const, path: join(dir, x, "history.jsonl") }));
+    const four = ["a", "b", "c", "d"].map((x) => ({ agent: "codex" as const, path: empty(x) }));
     for (let i = 0; i < 50; i++) expect(scrubTargets(four).status).toBe("queued");
     expect(entries()).toHaveLength(4);
     // Many distinct profiles, up to one below the cap.
-    for (let i = 0; entries().length < QUEUE_CAP - 1; i++) scrubTargets([{ agent: "codex", path: join(dir, "many", String(i), "history.jsonl") }]);
+    for (let i = 0; entries().length < QUEUE_CAP - 1; i++) scrubTargets([{ agent: "codex", path: empty("many", String(i)) }]);
     // A profile never seen before still gets its entry, and is drained.
     const custom = profile("custom");
     scrubTargets([{ agent: "codex", path: custom }]);
     expect(entries()).toHaveLength(QUEUE_CAP);
     // Past the cap a submission is dropped: the directory stays bounded.
-    for (let i = 0; i < 100; i++) scrubTargets([{ agent: "codex", path: join(dir, "over", String(i), "history.jsonl") }]);
+    for (let i = 0; i < 100; i++) scrubTargets([{ agent: "codex", path: empty("over", String(i)) }]);
     expect(entries()).toHaveLength(QUEUE_CAP);
     expect(readdirSync(queueDir())).toHaveLength(QUEUE_CAP);
     rmSync(join(scrubDir(), "lock"));
@@ -928,6 +935,13 @@ describe("queue and lock, round 5", () => {
     writeFileSync(p, line(text));
     return p;
   };
+  // An empty history file: the queue only takes one that is there.
+  const empty = (...parts: string[]) => {
+    const p = join(dir, ...parts, "history.jsonl");
+    mkdirSync(join(p, ".."), { recursive: true });
+    writeFileSync(p, "");
+    return p;
+  };
   const posix = process.platform !== "win32";
   const root = typeof process.getuid === "function" && process.getuid() === 0;
 
@@ -953,7 +967,7 @@ describe("queue and lock, round 5", () => {
 
   it("reports `dropped`, not `queued`, when the queue is full or the entry cannot be written", () => {
     holdLock();
-    for (let i = 0; entries().length < QUEUE_CAP; i++) scrubTargets([{ agent: "codex", path: join(dir, "many", String(i), "history.jsonl") }]);
+    for (let i = 0; entries().length < QUEUE_CAP; i++) scrubTargets([{ agent: "codex", path: empty("many", String(i)) }]);
     const extra = profile("extra");
     expect(scrubTargets([{ agent: "codex", path: extra }]).status).toBe("dropped");
     expect(existsSync(entryFor(extra))).toBe(false);
@@ -972,12 +986,16 @@ describe("queue and lock, round 5", () => {
 
   it("stays within QUEUE_CAP when several processes submit at once", async () => {
     holdLock();
-    for (let i = 0; entries().length < QUEUE_CAP - 4; i++) scrubTargets([{ agent: "codex", path: join(dir, "many", String(i), "history.jsonl") }]);
+    for (let i = 0; entries().length < QUEUE_CAP - 4; i++) scrubTargets([{ agent: "codex", path: empty("many", String(i)) }]);
     const self = childInvocation();
     // Each process submits its four history files (Claude Code, Codex, two OpenCode).
     const runOne = (i: number) =>
       new Promise<number>((resolve) => {
         const base = join(dir, `racer${i}`);
+        empty(`racer${i}`, "claude");
+        empty(`racer${i}`, "codex");
+        mkdirSync(join(base, "xdg", "opencode"), { recursive: true });
+        for (const name of ["prompt-history.jsonl", "prompt-stash.jsonl"]) writeFileSync(join(base, "xdg", "opencode", name), "");
         const env: NodeJS.ProcessEnv = {
           ...process.env,
           SECRETGATE_HOME: join(dir, "state"),

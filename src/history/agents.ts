@@ -11,6 +11,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -19,7 +20,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadUserAllowlist } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { childInvocation } from "../self.js";
@@ -248,11 +249,15 @@ export const HISTORY_BASENAMES: ReadonlySet<string> = new Set(HISTORY_AGENTS.fla
 // POSIX; made 0700). A directory that fails that, or a link anywhere there, is
 // refused, never written through. Inside it, only the user can write: so a
 // regular entry naming any file called history.jsonl (or an OpenCode history
-// file), wherever it is, is the user's own request and is scrubbed. A
-// transcript or a log is held to its place as well, checked against the
-// environment of the scrubber that takes it (resolved, links included): a
-// `.jsonl` file somewhere under <CLAUDE_CONFIG_DIR or ~/.claude>/projects/, a
-// `.log` file directly inside OpenCode's log directory. Anything else goes.
+// file), wherever it is, is the user's own request and is scrubbed, as long as
+// it is a regular file under that very name (a link is followed only to
+// another file of the same name). A transcript or a log is held to its place
+// as well, checked against the environment of the scrubber that takes it
+// (resolved, links included): a `.jsonl` file somewhere under
+// <CLAUDE_CONFIG_DIR or ~/.claude>/projects/, a `.log` file directly inside
+// OpenCode's log directory. Anything else goes. A path a hook was given (Claude
+// Code's `transcript_path`) is not the user's request: it is queued only as a
+// transcript, never as a prompt history (see requestBackgroundScrub).
 const LOCK_STALE_MS = 60_000;
 const LOCK_MAX_MS = 10 * 60_000;
 const LOCK_WAIT_MS = 60_000;
@@ -489,22 +494,69 @@ const inside = (path: string, dir: string): boolean => {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
+// A path an entry may hold at all.
+const entryPath = (path: string): boolean => isAbsolute(path) && !path.includes("\n") && Buffer.byteLength(path) <= ENTRY_MAX_BYTES;
+
+// Links followed one hop at a time, at most this many (as the OS does).
+const MAX_HOPS = 40;
+
+// Does `path` lead, through links named `name` only, to a regular file named
+// `name`? A link to another name (history.jsonl -> notes.sh) is not a history.
+function historyAt(path: string, name: string): boolean {
+  let at = path;
+  for (let hop = 0; ; hop++) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(at);
+    } catch {
+      return false;
+    }
+    if (!st.isSymbolicLink()) break;
+    if (hop >= MAX_HOPS) return false;
+    try {
+      at = resolve(dirname(at), readlinkSync(at));
+    } catch {
+      return false;
+    }
+    if (basename(at) !== name) return false;
+  }
+  const real = resolved(path);
+  if (real === undefined || basename(real) !== name) return false;
+  try {
+    return statSync(real).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * What a queued path may be, or undefined (the entry goes). A prompt history,
- * by its name, wherever it is; a Claude Code transcript, a `.jsonl` file that
- * resolves inside <CLAUDE_CONFIG_DIR or ~/.claude>/projects/ (or will: Claude
- * Code may create it only after its prompt hook ran); an OpenCode log, an
- * existing `.log` file that resolves directly inside its log directory. The
- * agent is only the label detection records under.
+ * A Claude Code transcript: a `.jsonl` file that resolves inside
+ * <CLAUDE_CONFIG_DIR or ~/.claude>/projects/ (or will: Claude Code may create
+ * it only after its prompt hook ran). A link that leads nowhere is none.
+ */
+export function transcriptTarget(path: string, env: NodeJS.ProcessEnv = process.env): HistoryTarget | undefined {
+  if (!entryPath(path) || !basename(path).endsWith(".jsonl")) return undefined;
+  if (isLink(path) && resolved(path) === undefined) return undefined;
+  const file = resolvedAhead(path);
+  const root = resolvedAhead(claudeProjectsDir(env));
+  return file && root && inside(file, root) ? { agent: "claude-code", path, kind: "transcript" } : undefined;
+}
+
+/**
+ * What a queued path may be, or undefined (the entry goes). A Claude Code
+ * transcript (see transcriptTarget); a prompt history, by its name, wherever
+ * it is, as long as it is a regular file under that name (see historyAt); an
+ * OpenCode log, an existing `.log` file that resolves directly inside its log
+ * directory. The agent is only the label detection records under.
  */
 export function queuedTarget(path: string, env: NodeJS.ProcessEnv = process.env): HistoryTarget | undefined {
-  if (!isAbsolute(path) || path.includes("\n") || Buffer.byteLength(path) > ENTRY_MAX_BYTES) return undefined;
+  if (!entryPath(path)) return undefined;
   const name = basename(path);
-  if (HISTORY_BASENAMES.has(name)) return { agent: name.startsWith("prompt-") ? "opencode" : /claude/i.test(path) ? "claude-code" : "codex", path };
-  if (name.endsWith(".jsonl")) {
-    const file = resolvedAhead(path);
-    const root = resolvedAhead(claudeProjectsDir(env));
-    return file && root && inside(file, root) ? { agent: "claude-code", path, kind: "transcript" } : undefined;
+  const transcript = transcriptTarget(path, env);
+  if (transcript) return transcript;
+  if (HISTORY_BASENAMES.has(name)) {
+    if (!historyAt(path, name)) return undefined;
+    return { agent: name.startsWith("prompt-") ? "opencode" : /claude/i.test(path) ? "claude-code" : "codex", path };
   }
   if (name.endsWith(".log")) {
     const file = resolved(path);
@@ -530,6 +582,8 @@ function queue(targets: readonly HistoryTarget[], home: string, env: NodeJS.Proc
     if (seen.has(path)) continue;
     seen.add(path);
     if (!queuedTarget(path, env)) {
+      // A prompt history that is not there holds nothing to mask: no entry, nothing dropped.
+      if ((target.kind ?? "history") === "history" && !existsSync(path)) continue;
       dropped.push(target);
       continue;
     }
@@ -753,7 +807,7 @@ function* passOver(
   const run = (group: readonly HistoryTarget[], full: boolean | undefined): Steps<ScrubResult[]> =>
     ticking(
       scrubFilesSteps(
-        group.map(({ agent, path, kind }) => ({ path, source: `${agent}:${kind ?? "history"}` })),
+        group.map(({ agent, path, kind }) => ({ path, source: `${agent}:${kind ?? "history"}`, ...(kind === "transcript" ? { keepThinking: true } : {}) })),
         vault,
         {
           allowlist,
@@ -962,14 +1016,16 @@ export function setScrubSpawner(s: ScrubSpawner | undefined): void {
 
 /**
  * Start a background pass over every agent's history, unless disabled, and
- * queue `extra` for it first (a Claude Code session's transcript: see
- * queuedTarget for what is accepted). Queueing is a few small writes in
- * secretgate's own directory. Never throws, never waits.
+ * queue `extra` for it first: Claude Code session transcripts, each one held
+ * to transcriptTarget. They come from a hook's input, not from the user: a
+ * path named like a prompt history (which queuedTarget takes wherever it is)
+ * is not queued, nor anything outside <config>/projects/. Queueing is a few
+ * small writes in secretgate's own directory. Never throws, never waits.
  */
 export function requestBackgroundScrub(cwd?: string, env: NodeJS.ProcessEnv = process.env, extra: readonly string[] = []): void {
   if (historyScrubDisabled(env)) return;
   try {
-    const targets = extra.map((path) => queuedTarget(path, env)).filter((t): t is HistoryTarget => t !== undefined);
+    const targets = extra.map((path) => transcriptTarget(path, env)).filter((t): t is HistoryTarget => t !== undefined);
     if (targets.length > 0) queue(targets, defaultVaultHome(), env);
   } catch {
     // The session's own transcript waits for the next hook, or `scrub-history`.

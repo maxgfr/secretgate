@@ -3611,6 +3611,7 @@ import {
   mkdirSync as mkdirSync6,
   openSync as openSync4,
   readdirSync as readdirSync3,
+  readlinkSync,
   readSync as readSync2,
   realpathSync as realpathSync5,
   renameSync as renameSync4,
@@ -3619,7 +3620,7 @@ import {
   writeSync as writeSync3
 } from "fs";
 import { homedir as homedir6, hostname } from "os";
-import { basename as basename4, dirname as dirname6, isAbsolute as isAbsolute4, join as join8, relative as relative3, sep as sep3 } from "path";
+import { basename as basename4, dirname as dirname6, isAbsolute as isAbsolute4, join as join8, relative as relative3, resolve as resolve5, sep as sep3 } from "path";
 
 // src/self.ts
 import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
@@ -8693,7 +8694,7 @@ async function runStepsSliced(steps, sliceMs = SLICE_MS) {
     const r = steps.next();
     if (r.done) return r.value;
     if (performance.now() - start >= sliceMs) {
-      await new Promise((resolve8) => setImmediate(resolve8));
+      await new Promise((resolve9) => setImmediate(resolve9));
       start = performance.now();
     }
   }
@@ -8944,11 +8945,69 @@ function* tokenize2(buf, start, end, structural) {
   }
   return { strings: strings2, escapes };
 }
+var THINKING_TYPES = /* @__PURE__ */ new Set(["thinking", "redacted_thinking"]);
+var THINKING_FIELDS = /* @__PURE__ */ new Set(["thinking", "signature", "data"]);
+var NAME_MAX = 64;
+function* thinkingLiterals(buf, start, end, strings2) {
+  const locked = /* @__PURE__ */ new Set();
+  const stack = [];
+  const name = (open2, close) => {
+    if (close - open2 > NAME_MAX) return "";
+    try {
+      const v = JSON.parse(buf.toString("utf8", open2 - 1, close + 1));
+      return typeof v === "string" ? v : "";
+    } catch {
+      return "";
+    }
+  };
+  const done = (frame, complete) => {
+    if (!frame.object || !frame.element) return;
+    if (frame.type === void 0 ? !complete : THINKING_TYPES.has(frame.type)) for (const f of frame.fields) locked.add(f);
+  };
+  let mark = start;
+  function* structure(a, b) {
+    for (let k = a; k < b; k++) {
+      const c = buf[k];
+      const top = stack.at(-1);
+      if (c === 123 || c === 91) stack.push({ object: c === 123, element: top !== void 0 && !top.object, expectKey: c === 123, fields: [] });
+      else if (c === 125 || c === 93) {
+        const frame = stack.pop();
+        if (frame) done(frame, true);
+      } else if (c === 44 && top?.object) {
+        top.expectKey = true;
+        top.key = void 0;
+      }
+      if (k - mark >= TOKENIZE_STEP) {
+        mark = k;
+        yield;
+      }
+    }
+  }
+  let at = start;
+  for (const [open2, close] of strings2) {
+    yield* structure(at, open2 - 1);
+    const top = stack.at(-1);
+    if (top?.object) {
+      if (top.expectKey) {
+        top.key = name(open2, close);
+        top.expectKey = false;
+      } else if (top.key === "type") top.type = name(open2, close);
+      else if (top.key !== void 0 && THINKING_FIELDS.has(top.key)) top.fields.push(open2);
+    }
+    at = close + 1;
+  }
+  const unclosed = buf.indexOf(34, at);
+  yield* structure(at, unclosed !== -1 && unclosed < end ? unclosed : end);
+  for (const frame of stack) done(frame, false);
+  return locked;
+}
 var Lines = class {
-  constructor(buf) {
+  constructor(buf, keepThinking = false) {
     this.buf = buf;
+    this.keepThinking = keepThinking;
   }
   buf;
+  keepThinking;
   shapes = /* @__PURE__ */ new Map();
   // The line looked up last: most lookups fall in it again.
   last;
@@ -9005,7 +9064,13 @@ var Lines = class {
           }
         }
         const tokens = json ? yield* tokenize2(buf, start, end, complete && end - start > PARSE_MAX) : void 0;
-        if (tokens) Object.assign(shape, tokens);
+        if (tokens) {
+          Object.assign(shape, tokens);
+          if (this.keepThinking) {
+            const locked = yield* thinkingLiterals(buf, start, end, tokens.strings);
+            if (locked.size > 0) shape.locked = locked;
+          }
+        }
       }
       this.shapes.set(start, shape);
     }
@@ -9037,7 +9102,8 @@ function* allows(lines, start, end) {
     }
     return true;
   }
-  return literalAt(line, start, end) !== void 0;
+  const literal = literalAt(line, start, end);
+  return literal !== void 0 && !line.locked?.has(literal[0]);
 }
 var SIMPLE_BYTES = { 34: 34, 92: 92, 47: 47, 98: 8, 102: 12, 110: 10, 114: 13, 116: 9 };
 var REPLACEMENT = Buffer.from("\uFFFD", "utf8");
@@ -9301,14 +9367,14 @@ function* scrubFilesSteps(targets, realVault, opts = {}) {
     return unreadable();
   }
   try {
-    for (const { path, source } of targets) {
+    for (const { path, source, keepThinking } of targets) {
       const result = { path, status: "scanned", lines: 0, secrets: 0, skipped: 0, partial: false, known: 0 };
       results.push(result);
       const file = openTarget(path, !!opts.dryRun, result);
       if (!file) continue;
       fds.push(file.fd);
       try {
-        opened.push(yield* detectOpen(file, state, vault, { ...opts, ...source ? { source } : {} }, deadline, result));
+        opened.push(yield* detectOpen({ ...file, keepThinking: !!keepThinking }, state, vault, { ...opts, ...source ? { source } : {} }, deadline, result));
       } catch {
         result.status = "error";
       }
@@ -9427,7 +9493,7 @@ function* maskOpen(file, all, opts) {
   const known = all.filter((k) => !/^\**$/.test(k.secret));
   out.known = all.length;
   const sameVault = verified && prev.vaultCount <= all.length && vaultHashOf(all, prev.vaultCount) === prev.vaultHash;
-  const lines = new Lines(buf);
+  const lines = new Lines(buf, file.keepThinking);
   const deadline = opts.dryRun ? void 0 : opts.maskDeadline;
   let covered;
   let complete = true;
@@ -9856,14 +9922,49 @@ var inside = (path, dir) => {
   const rel = relative3(dir, path);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep3}`) && !isAbsolute4(rel);
 };
+var entryPath = (path) => isAbsolute4(path) && !path.includes("\n") && Buffer.byteLength(path) <= ENTRY_MAX_BYTES;
+var MAX_HOPS = 40;
+function historyAt(path, name) {
+  let at = path;
+  for (let hop = 0; ; hop++) {
+    let st;
+    try {
+      st = lstatSync2(at);
+    } catch {
+      return false;
+    }
+    if (!st.isSymbolicLink()) break;
+    if (hop >= MAX_HOPS) return false;
+    try {
+      at = resolve5(dirname6(at), readlinkSync(at));
+    } catch {
+      return false;
+    }
+    if (basename4(at) !== name) return false;
+  }
+  const real = resolved(path);
+  if (real === void 0 || basename4(real) !== name) return false;
+  try {
+    return statSync7(real).isFile();
+  } catch {
+    return false;
+  }
+}
+function transcriptTarget(path, env = process.env) {
+  if (!entryPath(path) || !basename4(path).endsWith(".jsonl")) return void 0;
+  if (isLink(path) && resolved(path) === void 0) return void 0;
+  const file = resolvedAhead(path);
+  const root = resolvedAhead(claudeProjectsDir(env));
+  return file && root && inside(file, root) ? { agent: "claude-code", path, kind: "transcript" } : void 0;
+}
 function queuedTarget(path, env = process.env) {
-  if (!isAbsolute4(path) || path.includes("\n") || Buffer.byteLength(path) > ENTRY_MAX_BYTES) return void 0;
+  if (!entryPath(path)) return void 0;
   const name = basename4(path);
-  if (HISTORY_BASENAMES.has(name)) return { agent: name.startsWith("prompt-") ? "opencode" : /claude/i.test(path) ? "claude-code" : "codex", path };
-  if (name.endsWith(".jsonl")) {
-    const file = resolvedAhead(path);
-    const root = resolvedAhead(claudeProjectsDir(env));
-    return file && root && inside(file, root) ? { agent: "claude-code", path, kind: "transcript" } : void 0;
+  const transcript = transcriptTarget(path, env);
+  if (transcript) return transcript;
+  if (HISTORY_BASENAMES.has(name)) {
+    if (!historyAt(path, name)) return void 0;
+    return { agent: name.startsWith("prompt-") ? "opencode" : /claude/i.test(path) ? "claude-code" : "codex", path };
   }
   if (name.endsWith(".log")) {
     const file = resolved(path);
@@ -9883,6 +9984,7 @@ function queue(targets, home, env) {
     if (seen.has(path)) continue;
     seen.add(path);
     if (!queuedTarget(path, env)) {
+      if ((target.kind ?? "history") === "history" && !existsSync3(path)) continue;
       dropped.push(target);
       continue;
     }
@@ -10050,7 +10152,7 @@ function* passOver(targets, opts, deadlines, sliced, home) {
   let refreshed = performance.now();
   const run = (group, full) => ticking(
     scrubFilesSteps(
-      group.map(({ agent, path, kind }) => ({ path, source: `${agent}:${kind ?? "history"}` })),
+      group.map(({ agent, path, kind }) => ({ path, source: `${agent}:${kind ?? "history"}`, ...kind === "transcript" ? { keepThinking: true } : {} })),
       vault,
       {
         allowlist,
@@ -10188,13 +10290,13 @@ function* scrubTargetsSteps(targets, opts, sliced) {
 }
 
 // src/hooks/policy.ts
-import { basename as basename7, relative as relative5, resolve as resolve7 } from "path";
+import { basename as basename7, relative as relative5, resolve as resolve8 } from "path";
 
 // src/install/shell.ts
 import { spawnSync } from "child_process";
 import { closeSync as closeSync5, existsSync as existsSync4, fstatSync as fstatSync3, lstatSync as lstatSync3, mkdirSync as mkdirSync7, openSync as openSync5, readFileSync as readFileSync7 } from "fs";
 import { homedir as homedir7 } from "os";
-import { basename as basename5, join as join9, resolve as resolve5 } from "path";
+import { basename as basename5, join as join9, resolve as resolve6 } from "path";
 var rcState = () => join9(defaultVaultHome(), "shell-rc.json");
 function installedRcPaths() {
   try {
@@ -10207,19 +10309,19 @@ function installedRcPaths() {
 
 // src/scope.ts
 import { homedir as homedir8, tmpdir } from "os";
-import { basename as basename6, dirname as dirname7, isAbsolute as isAbsolute5, join as join10, relative as relative4, resolve as resolve6, sep as sep4 } from "path";
+import { basename as basename6, dirname as dirname7, isAbsolute as isAbsolute5, join as join10, relative as relative4, resolve as resolve7, sep as sep4 } from "path";
 var isOutside = (rel) => rel === ".." || rel.startsWith(`..${sep4}`) || rel.startsWith("../") || isAbsolute5(rel);
 var toPosix = (p) => p.replaceAll("\\", "/");
 function absolute(path, cwd) {
-  return canonical(resolve6(cwd, expandHome(path)));
+  return canonical(resolve7(cwd, expandHome(path)));
 }
 function relToRoot(scope, abs) {
   const rel = relative4(scope.root, abs);
   if (rel === "") return "";
   if (!isOutside(rel)) return toPosix(rel);
   if (!CASE_INSENSITIVE_FS) return void 0;
-  const root = resolve6(scope.root).split(sep4).filter(Boolean);
-  const parts = resolve6(abs).split(sep4).filter(Boolean);
+  const root = resolve7(scope.root).split(sep4).filter(Boolean);
+  const parts = resolve7(abs).split(sep4).filter(Boolean);
   if (parts.length < root.length || !root.every((seg, i) => fold(seg) === fold(parts[i]))) return void 0;
   return parts.slice(root.length).join("/");
 }
@@ -10425,7 +10527,7 @@ function searchAdvice(scope, refused) {
   return " \u2014 narrow it to files or subdirectories that are entirely in scope";
 }
 function shellViolation(scope, cwd, workdir, analysis) {
-  const base = workdir ? resolve6(cwd, expandHome(workdir)) : cwd;
+  const base = workdir ? resolve7(cwd, expandHome(workdir)) : cwd;
   if (workdir) {
     const v = accessViolation(scope, base, cwd, "list");
     if (v) return `working directory ${v}`;
@@ -10463,14 +10565,14 @@ function refViolation(scope, ref, cwd) {
   return v;
 }
 function searchRootOf(call2, cwd) {
-  const root = resolve6(cwd, expandHome(call2.searchRoot ?? "."));
+  const root = resolve7(cwd, expandHome(call2.searchRoot ?? "."));
   const pattern = call2.pattern ? expandHome(call2.pattern) : "";
   if (!/[*?[{]/.test(pattern) || !pattern.slice(0, pattern.search(/[*?[{]/)).includes("/")) return root;
-  return resolve6(root, globStaticDir(pattern) || "/");
+  return resolve7(root, globStaticDir(pattern) || "/");
 }
 function toolCallScopeViolation(scopes, call2, cwd, analysis) {
   if (scopes.length === 0) return void 0;
-  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve6(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
+  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve7(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
   for (const scope of scopes) {
     const v = oneScope(scope, call2, cwd, shell);
     if (v) return `secretgate scope (${scope.file}): ${v}.`;
@@ -10506,7 +10608,7 @@ function oneScope(scope, call2, cwd, shell) {
       return call2.command === void 0 || !shell ? void 0 : shellViolation(scope, cwd, call2.workdir, shell);
     default:
       for (const p of call2.paths) {
-        const abs = resolve6(cwd, expandHome(p));
+        const abs = resolve7(cwd, expandHome(p));
         if (!exists(abs)) continue;
         const v = accessViolation(scope, p, cwd, isDirectory(abs) ? "list" : "read");
         if (v) return v;
@@ -10537,7 +10639,7 @@ function findPathOfLine(line, cwd) {
   for (const cut of cuts.sort((a, b) => b - a)) {
     const candidate = trimmed.slice(0, cut).trim();
     if (!candidate) continue;
-    const abs = resolve6(cwd, expandHome(candidate));
+    const abs = resolve7(cwd, expandHome(candidate));
     if (exists(abs)) return abs;
   }
   return void 0;
@@ -10638,7 +10740,7 @@ function filterValue(scopes, value, cwd) {
     let changed = false;
     const next = [];
     for (const item of value) {
-      const whole = typeof item === "string" ? resolve6(cwd, expandHome(item)) : void 0;
+      const whole = typeof item === "string" ? resolve7(cwd, expandHome(item)) : void 0;
       const out = whole !== void 0 && exists(whole) ? entryOutOfScope(scopes, whole, cwd) : typeof item === "string" && lineOutOfScope(scopes, item, cwd) === true;
       if (out) {
         changed = true;
@@ -10668,7 +10770,7 @@ function promptMentions(prompt, cwd) {
   for (const m of prompt.matchAll(/(?:^|[\s(])@("[^"]+"|[^\s,;)'"`]+)/g)) {
     const raw = m[1].replace(/^"|"$/g, "").replace(/[.:]+$/, "");
     const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
-    const abs = resolve6(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
+    const abs = resolve7(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
     if (!explicit && !exists(abs)) continue;
     if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
     out.push({ raw, abs });
@@ -10689,7 +10791,7 @@ function promptScopeViolation(scopes, prompt, cwd) {
 // src/hooks/policy.ts
 function touchesOnly(call2, file, cwd) {
   if (call2.kind !== "read" && call2.kind !== "write" && call2.kind !== "patch") return false;
-  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve7(cwd, expandHome(p))) === canonical(file));
+  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve8(cwd, expandHome(p))) === canonical(file));
 }
 var GUARDED = /* @__PURE__ */ new Set(["disable", "allow", "uninstall", "trust", "vault clear", "verifier on", "verifier off", "verifier fetch"]);
 function tamperReason(call2, cwd, analysis) {
@@ -10708,14 +10810,14 @@ function tamperReason(call2, cwd, analysis) {
   }
   if (call2.kind === "write" || call2.kind === "patch") {
     for (const p of call2.paths)
-      if (isPolicyFile(canonical(resolve7(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
+      if (isPolicyFile(canonical(resolve8(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
   }
   return void 0;
 }
 function patternLooksSensitive(pattern, root, allowlist, cwd) {
   const name = basename7(pattern);
   for (const probe of [name.replace(/[*?]/g, ""), name.replace(/[*?]/g, "x")]) {
-    if (probe && sensitivePathMatch(resolve7(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
+    if (probe && sensitivePathMatch(resolve8(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
   }
   return void 0;
 }
@@ -10753,7 +10855,7 @@ function sensitiveReason(call2, cfg, cwd, analysis) {
       return void 0;
   }
 }
-var shellCwd = (call2, cwd) => call2.workdir ? resolve7(cwd, expandHome(call2.workdir)) : cwd;
+var shellCwd = (call2, cwd) => call2.workdir ? resolve8(cwd, expandHome(call2.workdir)) : cwd;
 function preToolPolicy(call2, cfg, cwd, opts) {
   return withPathCache(() => {
     if (cfg.error && !touchesOnly(call2, cfg.error.file, cwd)) {
@@ -11262,14 +11364,14 @@ var SecretgatePlugin = {
           stdio: "ignore",
           windowsHide: true
         });
-        const exited = new Promise((resolve8) => {
+        const exited = new Promise((resolve9) => {
           child.on("error", () => {
             fallBack();
-            resolve8();
+            resolve9();
           });
           child.on("exit", (code) => {
             if (code !== 0 && code !== null) fallBack();
-            resolve8();
+            resolve9();
           });
         });
         children.add(exited);

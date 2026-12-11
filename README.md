@@ -159,6 +159,7 @@ past the agent's timeout (which would otherwise fail open).
 | Claude Code failed tool calls | the output of a failed call cannot be redacted, only withheld by stopping (seen on Claude Code 2.1.263 and 2.1.323) | the turn stops before the request and the session is closed, because its transcript holds the raw output: start a fresh one. A false positive stops the turn too — `secretgate allow` the value, or pause with `/secretgate off` before running such a command. The hook behind it (`PostToolBatch`) is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
 | Codex failed/unsupported tool output | `PostToolUse` only fires for successful supported tools; native output rewrite remains unsupported | Bash/apply_patch and successful MCP/local-function results are block-and-replace protected; an MCP result marked as an error can still bypass the post hook |
 | Host prompt history, before the hook runs | Codex and OpenCode save a typed or unwrapped prompt as typed, a few milliseconds before any hook sees it; Claude Code copies it into the session transcript, and OpenCode logs `opencode run`'s command line; OpenCode also keeps its last 50 prompts in memory and rewrites the file from them when it overflows | a background pass (started by the prompt hook, then every prompt, Stop/idle and wrapper exit) masks it in place with placeholders — see [Local prompt history](#local-prompt-history); paste under the wrapper to keep it off disk entirely; Codex users can also set `history.persistence = "none"` |
+| A secret inside a Claude Code thinking block | the API checks a `thinking` block's `signature` (and a `redacted_thinking` block's `data`) when `--resume` or `--continue` sends it back, so masking a byte there would break the session | the transcript scrub leaves those blocks' `thinking`, `signature` and `data` byte for byte; the same value anywhere else in the transcript is still masked, and prompt histories are masked in full |
 | A value pasted alone after typing its key context (e.g. `api_key = "` then paste) | the paste filter sees only the value, so contextual detection happens at submit time; the raw value appears in the composer and, until the hooks scrub it, in the host's prompt history | the prompt hook blocks or auto-resends the masked prompt before it reaches the model; paste the key and value together to mask before the composer |
 | Fragmented paste-start marker | the terminal writes `ESC[200~` in a single write; transport fragmentation into three or more reads with delays after a released Escape can prevent paste recognition, leaving the raw text in the composer | none needed for local terminals; the prompt hook still blocks the prompt before it reaches the model, then the wrapper automatically resends it masked |
 | Nested agent auto-resend | a nested agent launched under the same wrapper and blocked within 5 seconds of your Enter can cause the wrapper to submit a harmless `go` to the foreground conversation | the nested session’s pending prompt is not replayed into the foreground session |
@@ -223,18 +224,20 @@ Codex (0.177: its log is a SQLite table that holds no prompt, even under
 
 A transcript is masked like a history file (every record stays valid JSON, so
 `claude --resume` and `--continue` load it as before: the masked turn reads
-`Token **** deploy`). Claude Code creates a session's transcript only once
-its prompt hook has returned (under `-p` at least), so the scrubber waits for a
-queued transcript that does not exist yet, ten seconds at most. Cost, measured
-on synthetic transcripts (records shaped like 2.1.345's, tool results filled
-with source code): detection reads about 2 MB/s, so `init` or `scrub-history`
-over 60 MB of transcripts takes about 27 s. The background pass gives detection
-10 s per run and goes on from where it stopped at the next prompt or Stop,
-while every value the vault already knows (what the prompt hook just masked)
-is masked across the whole file in that same first run: a 20 MB transcript
-took 9 s the first time, then about 0.1 s per pass (only what was appended is
-detected). The hooks themselves only write a queue entry and start the pass
-(40–50 ms for the whole hook process).
+`Token **** deploy`), except inside its `thinking` and `redacted_thinking`
+content blocks, which the API verifies when the session is resumed: their
+`thinking`, `signature` and `data` are left as they are. Claude Code creates a
+session's transcript only once its prompt hook has returned (under `-p` at
+least), so the scrubber waits for a queued transcript that does not exist yet,
+ten seconds at most. Cost, measured on synthetic transcripts (records shaped
+like 2.1.345's, tool results filled with source code): detection reads about 2
+MB/s, so `init` or `scrub-history` over 60 MB of transcripts takes about 27 s.
+The background pass gives detection 10 s per run and goes on from where it
+stopped at the next prompt or Stop, while every value the vault already knows
+(what the prompt hook just masked) is masked across the whole file in that same
+first run: a 20 MB transcript took 9 s the first time, then about 0.1 s per
+pass (only what was appended is detected). The hooks themselves only write a
+queue entry and start the pass (40–50 ms for the whole hook process).
 
 How it masks: the file is never rewritten, renamed or truncated. Each
 occurrence of a secret is overwritten **in place** with as many `*` as it has
@@ -296,12 +299,15 @@ handful of profiles, so the cap only bounds a runaway. The lock and the queue
 must belong to you and be writable by no one else (they are created `0700`;
 anything else is refused), are never followed through a symlink, and only a
 file named like an agent's history is ever taken from the queue: since only
-you can write there, an entry naming any such file is your own request. A
-transcript or a log is held to its place as well, checked (links resolved)
-against the environment of the scrubber that takes it: a `.jsonl` file under
-`<CLAUDE_CONFIG_DIR or ~/.claude>/projects/`, a `.log` file directly inside
-OpenCode's log directory; any other entry is dropped. A transcript queued under
-one `CLAUDE_CONFIG_DIR` and taken by a scrubber started under another is
+you can write there, an entry naming any such file is your own request, as
+long as it is a regular file under that name (a symlink to a file of another
+name is refused). A transcript or a log is held to its place as well, checked
+(links resolved) against the environment of the scrubber that takes it: a
+`.jsonl` file under `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/`, a `.log` file
+directly inside OpenCode's log directory; any other entry is dropped. The
+transcript path a Claude Code hook receives is queued only as such a
+transcript, never as a history file, whatever its name. A transcript queued
+under one `CLAUDE_CONFIG_DIR` and taken by a scrubber started under another is
 dropped too: the session's next hook queues it again.
 
 A vault that cannot be read (its `vault.key` missing, or not the one the vault

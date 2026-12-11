@@ -196,12 +196,65 @@ describe("Claude Code transcripts", () => {
     expect(spawned).toBe(cases.length);
   });
 
+  // A hook's `transcript_path` is a transcript or nothing: never a prompt
+  // history, which is taken by its name wherever it is.
+  it.each([
+    ["a link named like a prompt history, leading to a project file", true],
+    ["a project file named like a prompt history", false],
+  ])("a transcript_path that is %s is not queued, and the file is left alone", async (_, linked) => {
+    new Vault().recordSecret(SECRET, "github-pat", "test");
+    const proj = join(dir, "proj");
+    mkdirSync(join(proj, "sub"), { recursive: true });
+    const notes = join(proj, "notes.sh");
+    writeFileSync(notes, `export TOKEN=${SECRET}\n`);
+    let given = join(proj, "history.jsonl");
+    if (linked) {
+      given = join(proj, "sub", "history.jsonl");
+      symlinkSync(notes, given);
+    } else writeFileSync(given, `${JSON.stringify({ display: `deploy ${SECRET}` })}\n`);
+    const before = [notes, given].map((p) => readFileSync(p, "utf8"));
+    for (const [hookEvent, name] of [
+      ["user-prompt-submit", "UserPromptSubmit"],
+      ["stop", "Stop"],
+    ] as const) {
+      await handleClaudeCode(hookEvent, event(name, { prompt: "hello", transcript_path: given }));
+      expect(queueEntries()).toEqual([]);
+    }
+    expect(spawned).toBe(2);
+    expect([notes, given].map((p) => readFileSync(p, "utf8"))).toEqual(before);
+  });
+
+  it("queuedTarget: a prompt history must be a regular file, never reached through a link to another name", () => {
+    const real = join(dir, "anywhere", "history.jsonl");
+    mkdirSync(dirname(real), { recursive: true });
+    writeFileSync(real, "{}\n");
+    const other = join(dir, "anywhere", "notes.sh");
+    writeFileSync(other, "x\n");
+    const same = join(dir, "same", "history.jsonl");
+    const renamed = join(dir, "renamed", "history.jsonl");
+    const hop = join(dir, "hop", "history.jsonl");
+    const dirNamed = join(dir, "dir", "history.jsonl");
+    const dangling = join(dir, "dangling", "history.jsonl");
+    for (const p of [same, renamed, hop, dangling]) mkdirSync(dirname(p), { recursive: true });
+    mkdirSync(dirNamed, { recursive: true });
+    symlinkSync(real, same);
+    symlinkSync(other, renamed);
+    // history.jsonl -> notes-link -> history.jsonl: one hop under another name.
+    symlinkSync(real, join(dir, "hop", "notes-link"));
+    symlinkSync(join(dir, "hop", "notes-link"), hop);
+    symlinkSync(join(dir, "nowhere", "history.jsonl"), dangling);
+    expect(queuedTarget(same)).toEqual({ agent: "codex", path: same });
+    for (const bad of [renamed, hop, dirNamed, dangling, join(dir, "missing", "history.jsonl")]) expect(queuedTarget(bad), bad).toBeUndefined();
+  });
+
   it("queuedTarget: histories by name anywhere; transcripts only under projects/; logs only directly in OpenCode's log directory", () => {
     const logDir = join(dir, "xdg-data", "opencode", "log");
     mkdirSync(join(logDir, "nested"), { recursive: true });
     for (const f of [join(logDir, "opencode.log"), join(logDir, "nested", "old.log"), join(logDir, "x.txt"), join(logDir, "x.jsonl")]) writeFileSync(f, "x\n");
     const t = transcript();
     const sub = transcript(join(projects(), "p", "s1", "subagents", "agent-a.jsonl"));
+    mkdirSync(join(dir, "anywhere"), { recursive: true });
+    writeFileSync(join(dir, "anywhere", "history.jsonl"), "{}\n");
     expect(queuedTarget(join(dir, "anywhere", "history.jsonl"))).toEqual({ agent: "codex", path: join(dir, "anywhere", "history.jsonl") });
     expect(queuedTarget(t)).toEqual({ agent: "claude-code", path: t, kind: "transcript" });
     expect(queuedTarget(sub)).toEqual({ agent: "claude-code", path: sub, kind: "transcript" });
@@ -239,6 +292,46 @@ describe("Claude Code transcripts", () => {
     expect(r.text() + r.errText()).not.toContain(SECRET);
     for (const [i, p] of [a, b, c].entries()) expectMasked(p, before[i]!);
     expect(readFileSync(linked, "utf8")).toBe(before[3]);
+  });
+
+  // The API checks a thinking block's signature when a resumed session sends it back.
+  it("leaves thinking and redacted_thinking blocks byte for byte, and masks the same value elsewhere in the record", () => {
+    new Vault().recordSecret(SECRET, "github-pat", "test");
+    const thinking = { type: "thinking", thinking: `The user gave ${SECRET} to deploy.`, signature: `Eq${SECRET}Sg==` };
+    // Keys in another order, and a block long enough to be tokenized rather than parsed.
+    const late = { thinking: `${"step\\n".repeat(60_000)}${SECRET}`, signature: "EqLate==", type: "thinking" };
+    const redacted = { type: "redacted_thinking", data: `Er${SECRET}Dt==` };
+    const records = [
+      { type: "assistant", message: { role: "assistant", content: [thinking, redacted, { type: "text", text: `Using ${SECRET} now` }] }, note: SECRET },
+      { type: "assistant", message: { role: "assistant", content: [late, { type: "tool_use", input: { command: `echo ${SECRET}` } }] } },
+    ];
+    const text = records.map((r) => `${JSON.stringify(r)}\n`).join("");
+    const kept = [thinking, late, redacted].map((b) => JSON.stringify(b));
+    for (const b of kept) expect(text).toContain(b);
+    const path = join(projects(), "p", "s1.jsonl");
+    const copy = join(dir, "codex", "history.jsonl");
+    for (const p of [path, copy]) {
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, text);
+    }
+    const out = scrubTargets([
+      { agent: "claude-code", path, kind: "transcript" },
+      { agent: "codex", path: copy },
+    ]);
+    expect(out.status).toBe("done");
+    const after = readFileSync(path, "utf8");
+    expect(after).toHaveLength(text.length);
+    for (const b of kept) expect(after).toContain(b);
+    // Everything else in the record: masked.
+    let rest = after;
+    for (const b of kept) rest = rest.replace(b, "");
+    expect(rest).not.toContain(SECRET);
+    expect(rest).toContain(`Using ${MASK} now`);
+    expect(rest).toContain(`echo ${MASK}`);
+    expect(JSON.parse(after.split("\n")[0]!).note).toBe(MASK);
+    for (const l of after.split("\n").filter(Boolean)) expect(() => JSON.parse(l)).not.toThrow();
+    // A prompt history keeps nothing raw: only a transcript is resumed against the API.
+    expect(readFileSync(copy, "utf8")).toBe(text.replaceAll(SECRET, MASK));
   });
 
   it("a full pass over more transcripts than one group holds masks, in the earlier groups, a value a later group gives context to", async () => {

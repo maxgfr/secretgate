@@ -481,6 +481,8 @@ interface LineShape {
   strings?: Array<[number, number]>;
   /** offsets of the backslashes that start escape sequences in those literals, ascending */
   escapes?: number[];
+  /** literals (by their start) never masked: a Claude Code transcript's thinking blocks (see thinkingLiterals) */
+  locked?: Set<number>;
 }
 
 const isSpace = (b: number | undefined): boolean => b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a;
@@ -565,11 +567,98 @@ function* tokenize(buf: Buffer, start: number, end: number, structural: boolean)
   return { strings, escapes };
 }
 
+// Claude Code transcripts only: the content blocks the API verifies. A
+// `thinking` block carries a `signature` over its text, and a
+// `redacted_thinking` block's `data` is opaque, encrypted by the API. A resumed
+// session (`--resume`, `--continue`) sends them back as they are, and a block
+// with a single byte masked fails that check, so the session could not go on.
+// Their `thinking`, `signature` and `data` string values are left byte for
+// byte; detection still reads them, so a value they hold is masked everywhere
+// else in the file.
+const THINKING_TYPES: ReadonlySet<string> = new Set(["thinking", "redacted_thinking"]);
+const THINKING_FIELDS: ReadonlySet<string> = new Set(["thinking", "signature", "data"]);
+/** A key or a `type` longer than this, in raw bytes, is none of those names. */
+const NAME_MAX = 64;
+
+// The literals of a JSON line (complete ones, from tokenize) that are the
+// `thinking`, `signature` or `data` string of a content block (an object in an
+// array) whose `type` is "thinking" or "redacted_thinking", wherever its keys
+// sit. In a record still being written, an object not closed yet whose type
+// has not come yet keeps those strings too: the next pass reads it whole.
+function* thinkingLiterals(buf: Buffer, start: number, end: number, strings: ReadonlyArray<[number, number]>): Steps<Set<number>> {
+  interface Frame {
+    object: boolean;
+    /** an element of an array: a content block */
+    element: boolean;
+    expectKey: boolean;
+    key?: string;
+    type?: string;
+    fields: number[];
+  }
+  const locked = new Set<number>();
+  const stack: Frame[] = [];
+  const name = (open: number, close: number): string => {
+    if (close - open > NAME_MAX) return "";
+    try {
+      const v: unknown = JSON.parse(buf.toString("utf8", open - 1, close + 1));
+      return typeof v === "string" ? v : "";
+    } catch {
+      return "";
+    }
+  };
+  const done = (frame: Frame, complete: boolean) => {
+    if (!frame.object || !frame.element) return;
+    if (frame.type === undefined ? !complete : THINKING_TYPES.has(frame.type)) for (const f of frame.fields) locked.add(f);
+  };
+  let mark = start;
+  // The bytes between two literals: JSON's punctuation, numbers and keywords.
+  function* structure(a: number, b: number): Steps<void> {
+    for (let k = a; k < b; k++) {
+      const c = buf[k];
+      const top = stack.at(-1);
+      if (c === 0x7b || c === 0x5b) stack.push({ object: c === 0x7b, element: top !== undefined && !top.object, expectKey: c === 0x7b, fields: [] });
+      else if (c === 0x7d || c === 0x5d) {
+        const frame = stack.pop();
+        if (frame) done(frame, true);
+      } else if (c === 0x2c && top?.object) {
+        top.expectKey = true;
+        top.key = undefined;
+      }
+      if (k - mark >= TOKENIZE_STEP) {
+        mark = k;
+        yield;
+      }
+    }
+  }
+  let at = start;
+  for (const [open, close] of strings) {
+    yield* structure(at, open - 1);
+    const top = stack.at(-1);
+    if (top?.object) {
+      if (top.expectKey) {
+        top.key = name(open, close);
+        top.expectKey = false;
+      } else if (top.key === "type") top.type = name(open, close);
+      else if (top.key !== undefined && THINKING_FIELDS.has(top.key)) top.fields.push(open);
+    }
+    at = close + 1;
+  }
+  // Past the last complete literal: up to one the line has not closed yet, if any.
+  const unclosed = buf.indexOf(0x22, at);
+  yield* structure(at, unclosed !== -1 && unclosed < end ? unclosed : end);
+  for (const frame of stack) done(frame, false);
+  return locked;
+}
+
 class Lines {
   private readonly shapes = new Map<number, LineShape>();
   // The line looked up last: most lookups fall in it again.
   private last: LineShape | undefined;
-  constructor(private readonly buf: Buffer) {}
+  constructor(
+    private readonly buf: Buffer,
+    /** a Claude Code transcript: its thinking blocks are never masked */
+    private readonly keepThinking = false,
+  ) {}
 
   private cached(pos: number): LineShape | undefined {
     const l = this.last;
@@ -629,7 +718,13 @@ class Lines {
           }
         }
         const tokens = json ? yield* tokenize(buf, start, end, complete && end - start > PARSE_MAX) : undefined;
-        if (tokens) Object.assign(shape, tokens);
+        if (tokens) {
+          Object.assign(shape, tokens);
+          if (this.keepThinking) {
+            const locked = yield* thinkingLiterals(buf, start, end, tokens.strings);
+            if (locked.size > 0) shape.locked = locked;
+          }
+        }
       }
       this.shapes.set(start, shape);
     }
@@ -667,7 +762,8 @@ function* allows(lines: Lines, start: number, end: number): Steps<boolean> {
     }
     return true;
   }
-  return literalAt(line, start, end) !== undefined;
+  const literal = literalAt(line, start, end);
+  return literal !== undefined && !line.locked?.has(literal[0]);
 }
 
 // ── Decoded text ─────────────────────────────────────────────────────────────
@@ -965,6 +1061,8 @@ function spansOf(buf: Buffer, occurrences: Occurrence[]): Span[] {
 export interface ScrubTarget {
   path: string;
   source?: string;
+  /** A Claude Code transcript: its thinking blocks are left as they are (see thinkingLiterals). */
+  keepThinking?: boolean;
 }
 
 // A file opened and detected, waiting for the masking phase.
@@ -982,6 +1080,8 @@ interface Opened {
   moved: boolean;
   /** values shorter than MIN_VALUE_BYTES detection found, with the raw range of the record (or slice) it found them in */
   found: Finding[];
+  /** a Claude Code transcript: its thinking blocks are never masked */
+  keepThinking: boolean;
 }
 
 interface Finding {
@@ -1039,14 +1139,14 @@ export function* scrubFilesSteps(targets: readonly ScrubTarget[], realVault: Vau
   }
   try {
     // 1. Detection, over every file: record in the vault what is secret.
-    for (const { path, source } of targets) {
+    for (const { path, source, keepThinking } of targets) {
       const result: ScrubResult = { path, status: "scanned", lines: 0, secrets: 0, skipped: 0, partial: false, known: 0 };
       results.push(result);
       const file = openTarget(path, !!opts.dryRun, result);
       if (!file) continue;
       fds.push(file.fd);
       try {
-        opened.push(yield* detectOpen(file, state, vault, { ...opts, ...(source ? { source } : {}) }, deadline, result));
+        opened.push(yield* detectOpen({ ...file, keepThinking: !!keepThinking }, state, vault, { ...opts, ...(source ? { source } : {}) }, deadline, result));
       } catch {
         result.status = "error";
       }
@@ -1118,7 +1218,7 @@ function openTarget(path: string, dryRun: boolean, result: ScrubResult): { path:
 const validCursor = (n: unknown, size: number): n is number => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= size;
 
 function* detectOpen(
-  file: { path: string; target: string; fd: number },
+  file: Pick<Opened, "path" | "target" | "fd" | "keepThinking">,
   state: ScrubState | undefined,
   vault: Vault | DryVault,
   opts: ScrubOptions,
@@ -1201,7 +1301,7 @@ function* maskOpen(file: Opened, all: KnownValue[], opts: ScrubOptions): Steps<F
   const known = all.filter((k) => !/^\**$/.test(k.secret));
   out.known = all.length;
   const sameVault = verified && prev!.vaultCount <= all.length && vaultHashOf(all, prev!.vaultCount) === prev!.vaultHash;
-  const lines = new Lines(buf);
+  const lines = new Lines(buf, file.keepThinking);
   const deadline = opts.dryRun ? undefined : opts.maskDeadline;
 
   let covered: Covered;
