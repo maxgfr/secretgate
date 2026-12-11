@@ -30,6 +30,7 @@ import { isPolicyFile } from "../../src/scope.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { openCodeHooks } from "../fixtures/opencode-context.js";
+import { scrubReferenceMs } from "./scrub-reference.js";
 
 const SECRET = FAKE.githubPat;
 const keys = [
@@ -183,12 +184,16 @@ describe("Claude Code hooks", () => {
     const path = seed("claude-code");
     const t0 = performance.now();
     expect(await handleClaudeCode("stop", event("Stop", { cwd: dir }))).toEqual({ stdout: "", exit: 0 });
-    // Far less than the child's own start-up.
-    expect(performance.now() - t0).toBeLessThan(150);
+    const hookMs = performance.now() - t0;
     expect(readFileSync(path, "utf8")).toContain(SECRET);
     const until = Date.now() + 30_000;
     while (readFileSync(path, "utf8").includes(SECRET) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
     expect(readFileSync(path, "utf8")).not.toContain(SECRET);
+    // Far less than the child's own start-up and pass, on this runner
+    // (measured: 1 to 8 ms against 100 ms); a hook that waited for the child
+    // would take all of it.
+    const childMs = performance.now() - t0;
+    expect(hookMs, `the child masked the file after ${Math.round(childMs)} ms`).toBeLessThan(childMs / 3);
     // The child outlives the masking: it lets go of the lock, then records
     // the pass (its last write). Wait for both, or it may still be writing
     // into `dir` while afterEach removes it.
@@ -368,6 +373,11 @@ describe("OpenCode plugin", () => {
         })(),
       );
       const baseline = baselineDone();
+      // The busy work above runs as long on any machine; a pass's steps take
+      // longer on a slower one, or under coverage. What a slice may add to the
+      // baseline: 200 ms of noise, plus three references of this runner's speed
+      // (a step is well under one; a pass in line is about a hundred).
+      const allowance = 200 + 3 * scrubReferenceMs();
       const done = watch();
       let worst = 0;
       try {
@@ -377,7 +387,7 @@ describe("OpenCode plugin", () => {
         // line would take seconds. Measured against the same baseline as the
         // timer below (the spawn attempt alone took 115 ms with a second full
         // suite competing for the CPU, against well under 50 ms idle).
-        expect(performance.now() - t0, `baseline ${Math.round(baseline)} ms`).toBeLessThan(Math.max(50, baseline + 200));
+        expect(performance.now() - t0, `baseline ${Math.round(baseline)} ms`).toBeLessThan(baseline + allowance);
         const lock = join(dir, "state", "scrub", "lock");
         // Started (the spawn fails, then the fallback takes the lock), then done.
         const until = Date.now() + 30_000;
@@ -390,8 +400,8 @@ describe("OpenCode plugin", () => {
       // A pass that held the thread showed gaps of 1.5 s; one in slices adds a
       // slice to what the machine already does (measured: 12 ms against a
       // 21 ms baseline idle; 117 ms against 62 ms inside the whole suite with
-      // ten CPU hogs). The margin covers that load, far below a blocking pass.
-      expect(worst, `baseline ${Math.round(baseline)} ms`).toBeLessThanOrEqual(baseline + 200);
+      // ten CPU hogs). The allowance covers that load, far below a blocking pass.
+      expect(worst, `baseline ${Math.round(baseline)} ms, allowance ${Math.round(allowance)} ms`).toBeLessThanOrEqual(baseline + allowance);
       // What it did not finish is left for the next trigger, which goes on from there.
       for (let i = 0; i < 10 && readFileSync(path, "utf8").includes(values[200]!); i++) {
         await registered["experimental.idle"]!({ sessionID: "oc1", background: [] });

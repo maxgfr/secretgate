@@ -38,19 +38,21 @@ const SLACK = STRICT ? 150 : 1000;
 // bound counts against the hook only when a bare child, killed by the same
 // kind of timer at the same bound right afterwards, is not as late: then the
 // lateness is the hook's own. (Not under SECRETGATE_BOUND_STRICT=1, where the
-// bound plus 150 ms is required as such.)
+// bound plus 150 ms is required as such.) The same goes for the time a whole
+// hook adds with the option on: the bound, plus `extra` for what it does
+// besides.
 function bareKillMs(hardMs: number): number {
   const t0 = performance.now();
   spawnSync(process.execPath, ["-e", "for(;;){}"], { timeout: hardMs, killSignal: "SIGKILL" });
   return performance.now() - t0;
 }
-function expectWithinBound(ms: number, hardMs: number): void {
-  if (ms <= hardMs + SLACK || STRICT) {
-    expect(ms).toBeLessThanOrEqual(hardMs + SLACK);
+function expectWithinBound(ms: number, hardMs: number, extra = 0, what = "the child"): void {
+  if (ms <= hardMs + extra + SLACK || STRICT) {
+    expect(ms, `${what} took ${ms.toFixed(0)} ms`).toBeLessThanOrEqual(hardMs + extra + SLACK);
     return;
   }
   const bare = bareKillMs(hardMs);
-  expect(ms, `the child took ${ms.toFixed(0)} ms; a bare child killed at the same bound took ${bare.toFixed(0)} ms`).toBeLessThanOrEqual(bare + SLACK);
+  expect(ms, `${what} took ${ms.toFixed(0)} ms; a bare child killed at the same bound took ${bare.toFixed(0)} ms`).toBeLessThanOrEqual(bare + extra + SLACK);
 }
 
 const k = (n: number) => "key".repeat(n);
@@ -150,7 +152,7 @@ for (const earlySkip of [true, false])
           for (const ms of child) expectWithinBound(ms, VERIFIER_HARD_MS);
           // And the whole hook: the bound, the re-redaction budget, and the noise
           // of two runs of the rules over the same text.
-          expect(on.ms - off.ms, `${on.ms.toFixed(0)} ms on, ${off.ms.toFixed(0)} ms off`).toBeLessThanOrEqual(VERIFIER_HARD_MS + 250 + SLACK + off.ms);
+          expectWithinBound(on.ms - off.ms, VERIFIER_HARD_MS, 250 + off.ms, `the option (${on.ms.toFixed(0)} ms on, ${off.ms.toFixed(0)} ms off)`);
           expect(on.exit).toBe(off.exit);
           // The placeholders are the same values under the same salt.
           expect(on.stdout).toBe(off.stdout);
@@ -229,7 +231,7 @@ describe("the child process, whatever it does", () => {
     try {
       const on = await timed("post-tool-use", input);
       expect(on.stdout).toBe(off.stdout);
-      expect(on.ms - off.ms).toBeLessThanOrEqual(VERIFIER_HARD_MS + SLACK);
+      expectWithinBound(on.ms - off.ms, VERIFIER_HARD_MS, 0, `the option (${on.ms.toFixed(0)} ms on, ${off.ms.toFixed(0)} ms off)`);
     } finally {
       setJobRunner(undefined);
     }

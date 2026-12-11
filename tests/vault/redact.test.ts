@@ -7,6 +7,7 @@ import { expandCopies, RedactionUnsettledError, redactText, restorePlaceholders 
 import { placeholderFor } from "../../src/vault/placeholder.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { cpuMs, medianCpuMs } from "../timing.js";
 
 let home: string;
 let vault: Vault;
@@ -228,12 +229,26 @@ describe("redaction at volume", () => {
     return `ghp${"_"}${s}`;
   };
 
-  it("redacts 3000 distinct secrets in one text in under a second", () => {
+  it("redacts 3000 distinct secrets in one text in time linear in their number", () => {
+    // The reference: 300 other secrets into a vault of their own, on this
+    // runner. Linear, 3000 take 5 to 10 times as long (measured: 6 to 7, with
+    // or without coverage); per-secret work over all the others, 100 times.
+    let run = 0;
+    let other!: Vault;
+    const reference = medianCpuMs(
+      () => redactText(Array.from({ length: 300 }, (_, i) => `T${i}=${token(1_000_000 + run * 300 + i)}`).join("\n"), other, "bulk"),
+      5,
+      () => {
+        other = new Vault(join(home, `reference-${++run}`));
+      },
+    );
     const secrets = Array.from({ length: 3000 }, (_, i) => token(i));
     const text = secrets.map((s, i) => `T${i}=${s}`).join("\n");
-    const started = performance.now();
-    const r = redactText(text, vault, "bulk");
-    expect(performance.now() - started).toBeLessThan(1000);
+    let r!: ReturnType<typeof redactText>;
+    const ms = cpuMs(() => {
+      r = redactText(text, vault, "bulk");
+    });
+    expect(ms, `reference ${reference.toFixed(1)} ms`).toBeLessThanOrEqual(30 * reference + 50);
     expect(r.replaced).toHaveLength(3000);
     for (const s of secrets.slice(0, 50)) expect(r.text).not.toContain(s);
     expect(restorePlaceholders(r.text, vault).text).toBe(text);
@@ -287,8 +302,13 @@ it("expands short punctuation-trimmed copies only at token boundaries", () => {
   expect(found.map((f) => text.slice(f.start, f.end))).toEqual([secret, "abc123"]);
 });
 
-it("expands 10k distinct findings in about 1 MB within a generous time bound", () => {
-  const values = Array.from({ length: 10000 }, (_, i) => "value" + i.toString(36).padStart(6, "0"));
+// The same shapes at a tenth of the size are each test's reference, on this
+// runner. Linear, the full size takes 3 to 10 times as long (measured: 3 to 5
+// for distinct values, 4 to 9 for a shared prefix, with or without coverage);
+// a search over all the values at each one, 100 times. Both sides are medians:
+// at a few ms, the reference cannot absorb a collection in a single run.
+const distinctValues = (n: number) => {
+  const values = Array.from({ length: n }, (_, i) => "value" + i.toString(36).padStart(6, "0"));
   const text = values.map((value) => value + " " + "padding ".repeat(10)).join("\n");
   let start = 0;
   const seeds = values.map((secret) => {
@@ -296,15 +316,10 @@ it("expands 10k distinct findings in about 1 MB within a generous time bound", (
     start += secret.length + 82;
     return f;
   });
-  const begin = performance.now();
-  expect(expandCopies(text, seeds)).toHaveLength(10000);
-  expect(performance.now() - begin).toBeLessThan(1500);
-});
-
-it("expands 5k values sharing one prefix, copied 16 times, well within the scan deadline", () => {
-  // Every value starts with "value0": a search that walks all values under a
-  // prefix at each position is quadratic here, and hit the 5 s deadline.
-  const values = Array.from({ length: 5000 }, (_, i) => "value" + i.toString(36).padStart(6, "0"));
+  return { text, seeds };
+};
+const sharedPrefix = (n: number) => {
+  const values = Array.from({ length: n }, (_, i) => "value" + i.toString(36).padStart(6, "0"));
   const text = Array(17).fill(values.join("\n")).join("\n");
   let start = 0;
   const seeds = values.map((secret) => {
@@ -312,9 +327,32 @@ it("expands 5k values sharing one prefix, copied 16 times, well within the scan 
     start += secret.length + 1;
     return f;
   });
-  const begin = performance.now();
-  const found = expandCopies(text, seeds);
-  expect(performance.now() - begin).toBeLessThan(1000);
+  return { values, text, seeds };
+};
+
+it("expands 10k distinct findings in about 1 MB in time linear in their number", () => {
+  const small = distinctValues(1000);
+  const reference = medianCpuMs(() => expandCopies(small.text, small.seeds));
+  const { text, seeds } = distinctValues(10000);
+  let found: ReturnType<typeof expandCopies> = [];
+  const ms = medianCpuMs(() => {
+    found = expandCopies(text, seeds);
+  }, 3);
+  expect(found).toHaveLength(10000);
+  expect(ms, `reference ${reference.toFixed(1)} ms`).toBeLessThanOrEqual(30 * reference + 50);
+});
+
+it("expands 5k values sharing one prefix, copied 16 times, in time linear in their number", () => {
+  // Every value starts with "value0": a search that walks all values under a
+  // prefix at each position is quadratic here, and hit the 5 s deadline.
+  const small = sharedPrefix(500);
+  const reference = medianCpuMs(() => expandCopies(small.text, small.seeds));
+  const { values, text, seeds } = sharedPrefix(5000);
+  let found: ReturnType<typeof expandCopies> = [];
+  const ms = medianCpuMs(() => {
+    found = expandCopies(text, seeds);
+  }, 3);
+  expect(ms, `reference ${reference.toFixed(1)} ms`).toBeLessThanOrEqual(30 * reference + 50);
   expect(found).toHaveLength(85000);
   expect(found.every((f) => text.slice(f.start, f.end) === f.secret)).toBe(true);
   expect(found.at(-1)).toMatchObject({ secret: values.at(-1), line: 84999 });

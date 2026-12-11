@@ -30,6 +30,7 @@ import { redactText, restorePlaceholders } from "../../src/redact.js";
 import { childInvocation } from "../../src/self.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { scrubReferenceMs } from "./scrub-reference.js";
 
 const SECRET = FAKE.githubPat;
 const OTHER = FAKE.slackBotToken;
@@ -363,12 +364,16 @@ describe("incremental passes", () => {
     const record = `${JSON.stringify({ text: `${filler.slice(0, 1_240_000)} ${SECRET} ${filler.slice(0, 1_240_000)}` })}\n`;
     expect(record.length).toBeGreaterThan(2_480_000);
     writeFileSync(file, record);
-    // A budget far below the record's scan time still progresses, slice by slice.
-    let r = scrubFile(file, vault, { ...opts, budgetMs: 40 });
-    expect(r.partial).toBe(true);
+    // A budget far below the record's scan time still progresses, slice by
+    // slice. In references of this runner's speed, so that each pass gets past
+    // re-reading and verifying the record on a slow runner too: it takes 4 to
+    // 5 passes, idle or under load, with or without coverage.
+    const budgetMs = Math.round(scrubReferenceMs() + 10);
+    let r = scrubFile(file, vault, { ...opts, budgetMs });
+    expect(r.partial, `budget ${budgetMs} ms`).toBe(true);
     let passes = 1;
     while (r.partial && passes < 500) {
-      r = scrubFile(file, vault, { ...opts, budgetMs: 40 });
+      r = scrubFile(file, vault, { ...opts, budgetMs });
       passes++;
     }
     expect(r.partial).toBe(false);
@@ -852,6 +857,9 @@ describe("huge records", () => {
   }, 60_000);
 
   it("works through an 18 MB escaped multi-line record in short steps, and masks it", () => {
+    // This runner's speed: a whole pass over a record of the same shape, about
+    // 60 times smaller, under the same instrumentation if any.
+    const reference = scrubReferenceMs();
     vault.recordSecret("known-value-1234", "test", "test");
     writeFileSync(file, `${JSON.stringify({ input: `${"let x = 1;\n".repeat(1_500_000)}known-value-1234` })}\n`);
     const steps = scrubFilesSteps([{ path: file }], vault, { ...opts, sliced: true });
@@ -864,8 +872,13 @@ describe("huge records", () => {
       worst = Math.max(worst, (used.user + used.system) / 1000);
       if (r.done) break;
     }
-    // One step over the whole record took about 190 ms; a bounded one takes a few.
-    expect(worst).toBeLessThan(60);
+    // A bounded step takes a fraction of the reference (0.06 to 0.75 of it
+    // measured, with or without coverage, idle or under load; 89 ms on a slow
+    // CI runner under coverage). One step over the whole record is the whole
+    // pass, 50 to 60 references; with every chunk 64 MiB the longest step is
+    // 15 to 35. Eight references, plus a floor for a machine so fast the
+    // reference is a few ms, sit between.
+    expect(worst, `reference ${reference.toFixed(1)} ms`).toBeLessThanOrEqual(8 * reference + 20);
     expect(read()).not.toContain("known-value-1234");
     expect(read().endsWith(`${"*".repeat(16)}"}\n`)).toBe(true);
   }, 60_000);
@@ -1051,10 +1064,15 @@ describe("queue and lock, round 5", () => {
   });
 
   it("a waiter in the process holding the lock hands its files over at once; the holder keeps its lock fresh", async () => {
-    // A pass long enough to watch: one 18 MB record, in slices.
+    // A pass long enough to watch: one huge record, in slices. The holder
+    // refreshes its lock once a second, so the pass must outlast that on any
+    // runner: 18 MB is about 50 references of this runner's speed, under a
+    // second on a fast machine without coverage. As many times 18 MB as make
+    // about 2.5 s, up to 4.
+    const copies = Math.min(4, Math.max(1, Math.ceil(2500 / (50 * scrubReferenceMs()))));
     const big = join(dir, "codex", "history.jsonl");
     mkdirSync(join(big, ".."), { recursive: true });
-    writeFileSync(big, `${JSON.stringify({ text: `${"let x = 1;\n".repeat(1_500_000)}known-value-1234` })}\n`);
+    writeFileSync(big, `${JSON.stringify({ text: `${"let x = 1;\n".repeat(1_500_000 * copies)}known-value-1234` })}\n`);
     vault.recordSecret("known-value-1234", "test", "test");
     const other = profile("waiter");
     const holder = scrubHistoryAsync(["codex"], { home: join(dir, "state") }, { ...process.env, CODEX_HOME: join(dir, "codex") });
@@ -1079,7 +1097,7 @@ describe("queue and lock, round 5", () => {
           // released
         }
       }
-      expect(refreshed).toBe(true);
+      expect(refreshed, `${copies} times 18 MB`).toBe(true);
       expect(ticks).toBeGreaterThan(before);
       expect((await holder).status).toBe("done");
     } finally {

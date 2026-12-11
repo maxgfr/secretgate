@@ -294,11 +294,13 @@ it.each(["SIGHUP", "SIGINT"] as const)("bounds shutdown when the plain child ign
   let pid: number | undefined;
   try {
     child.stdin.end();
-    await vi.waitFor(() => expect(stdout()).toMatch(/ready \d+/), { timeout: 3000 });
+    await vi.waitFor(() => expect(stdout()).toMatch(/ready \d+/), { timeout: 10_000 });
     pid = Number(stdout().match(/ready (\d+)/)![1]);
     const start = Date.now();
     child.kill(signal);
-    expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 2700))])).toBe(128 + constants.signals.SIGKILL);
+    // Killed after the wrapper's 2 s, not left to hang: the margin over them
+    // is for a loaded runner's timers and process exits, not the wrapper's.
+    expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 5000))])).toBe(128 + constants.signals.SIGKILL);
     expect(Date.now() - start).toBeGreaterThanOrEqual(1900);
     expect(() => process.kill(pid!, 0)).toThrow();
   } finally {
@@ -308,7 +310,7 @@ it.each(["SIGHUP", "SIGINT"] as const)("bounds shutdown when the plain child ign
       } catch {}
     child.kill("SIGKILL");
   }
-});
+}, 20_000);
 
 describe("the final history pass", () => {
   // A stand-in agent that saves the prompt as typed, the way Codex does, then exits.

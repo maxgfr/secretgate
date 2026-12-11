@@ -19,6 +19,7 @@ import {
 } from "../../src/history/sweep.js";
 import { childInvocation } from "../../src/self.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { scrubReferenceMs } from "./scrub-reference.js";
 
 // The background sweep over Claude Code transcripts (history/sweep.ts): `init`
 // leaves transcripts past a size to a low-priority detached sweeper, which
@@ -193,17 +194,25 @@ describe("init and the sweep", () => {
     const big = transcript("big", 3_000_000);
     // The secret at its end: detection has to get there.
     writeFileSync(big, readFileSync(big, "utf8") + record(9999, `Token ${SECRET} deploy`));
+    // A unit's time, in references of this runner's speed: it goes over as
+    // many bytes on any runner. Each unit must get past re-reading and
+    // verifying what the last one did (30 ms got 114 KB, then nothing, under
+    // coverage and load), and two must not reach the end, or the second
+    // sweeper finishes (120 ms did it idle, 250 ms under coverage). About 2.5
+    // references went 0.25 to 0.8 MB a unit, idle or under load, with or
+    // without coverage: two of them, 1.6 MB at most of the 3 MB.
+    const unitMs = Math.round(2.5 * scrubReferenceMs() + 10);
     requestSweep();
     const units: string[][] = [];
-    expect(runSweeper({ ...opts, unitMs: 30, maxUnits: 1, onUnit: (p) => units.push(p) })).toBe("stopped");
+    expect(runSweeper({ ...opts, unitMs, maxUnits: 1, onUnit: (p) => units.push(p) })).toBe("stopped");
     const m = readSweepMarker()!;
     expect(m.started).toEqual([{ path: big, detected: expect.any(Number) }]);
     const at = m.started![0]!.detected;
     expect(at).toBeGreaterThan(0);
     expect(has(big)).toBe(true);
-    expect(runSweeper({ ...opts, unitMs: 30, maxUnits: 1 })).toBe("stopped");
-    expect(readSweepMarker()!.started![0]!.detected).toBeGreaterThan(at);
-    expect(runSweeper({ ...opts, unitMs: 30 })).toBe("done");
+    expect(runSweeper({ ...opts, unitMs, maxUnits: 1 })).toBe("stopped");
+    expect(readSweepMarker()!.started![0]!.detected, `unit of ${unitMs} ms`).toBeGreaterThan(at);
+    expect(runSweeper({ ...opts, unitMs })).toBe("done");
     expect(has(big)).toBe(false);
   });
 
