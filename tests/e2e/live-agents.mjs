@@ -96,7 +96,10 @@ for (const agent of agents) {
     try {
       const body = JSON.parse(raw);
       requests.push({ phase, body });
-      assert(!raw.includes(fake), `${agent}: RAW SYNTHETIC SECRET REACHED MODEL REQUEST (${phase})`);
+      // A failed command's output is the one thing no hook can rewrite: it
+      // reaches the model as printed (secretgate warns, and never stops the turn).
+      if (phase === "failed") requests.at(-1).holdsFake = raw.includes(fake);
+      else assert(!raw.includes(fake), `${agent}: RAW SYNTHETIC SECRET REACHED MODEL REQUEST (${phase})`);
       if (phase === "verifier") assert(!raw.includes(verifierValue), `${agent}: a value the verifier accepts reached the model request`);
       if (phase === "prompt") {
         anthropic(res, body.model, undefined);
@@ -317,8 +320,9 @@ for (const agent of agents) {
       );
     }
     // A failed command: Claude Code runs no PostToolUse for it and lets no hook
-    // rewrite its output, so the turn has to stop before the next request.
-    // (Every request is checked for the raw token by the server above.)
+    // rewrite its output. secretgate never stops the agent: the output reaches
+    // the next request as printed, PostToolBatch warns the user, and the turn
+    // goes on.
     if (agent === "claude-code") {
       phase = "failed";
       turn = 0;
@@ -336,8 +340,10 @@ for (const agent of agents) {
         console.error((stopped.stderr + stopped.stdout).replaceAll(fake, "[FAKE]").slice(-5000));
         throw failure;
       }
-      assert.equal(turn, 1, `claude-code: a failed command's output was followed by ${turn - 1} more model request(s)`);
-      console.log(`PASS ${agent} failed command: output held back, turn stopped, ${requests.filter((r) => r.phase === "failed").length} request(s) inspected`);
+      const seen = requests.filter((r) => r.phase === "failed");
+      assert.equal(turn, 2, `claude-code: the turn stopped after a failed command (${turn} request(s))`);
+      assert(seen.at(-1).holdsFake, "the failed command's output was expected to reach the model as printed");
+      console.log(`PASS ${agent} failed command: reached the model as printed (not rewritable), turn NOT stopped, ${seen.length} request(s) inspected`);
     }
 
     // The experimental verifier, on: what it accepts in a Read is redacted
@@ -390,8 +396,8 @@ for (const agent of agents) {
       execFileSync("node", [bundle, "verifier", "off"], { cwd: project, env, stdio: "pipe" });
     }
 
-    // Scope: the project fences the agent into src/; a read of private/ is
-    // denied before it runs, so its content never reaches a model request.
+    // Scope: the project fences the agent into src/; a read of private/ runs,
+    // and its output is withheld, so its content never reaches a model request.
     phase = "scope";
     turn = 0;
     mkdirSync(join(project, "src"), { recursive: true });
@@ -405,17 +411,17 @@ for (const agent of agents) {
     }
     assert(turn >= 1, `${agent}: scope scenario never reached a tool call; ${scoped.stdout.slice(-900)}`);
     // The invariant is the marker check above: the file never reached a
-    // request. After the refused call, a host either reports the refusal to
-    // the model in a follow-up request, or ends the turn (seen on OpenCode in
-    // CI). Both are fail-closed; a follow-up WITHOUT the refusal is not.
+    // request. After the withheld call, a host reports the withheld output
+    // (it names the scope) to the model in a follow-up request, or ends the
+    // turn. A follow-up WITHOUT the notice is not fail-closed.
     const lastScoped = JSON.stringify(requests.filter((r) => r.phase === "scope").at(-1)?.body ?? {});
     assert(
       scopeDenials.length === 0 || scopeDenials.some(Boolean),
       `${agent}: a follow-up request did not carry the scope refusal; last request tail: ${lastScoped.slice(-1500)}`,
     );
-    const surfaced = scopeDenials.length === 0 ? "host ended the turn after the refusal" : "refusal reported to the model";
+    const surfaced = scopeDenials.length === 0 ? "host ended the turn" : "withheld output reported to the model";
     console.log(
-      `PASS ${agent} scope: out-of-scope read denied, content never sent, ${surfaced}, ${requests.filter((r) => r.phase === "scope").length} requests inspected`,
+      `PASS ${agent} scope: out-of-scope read withheld, content never sent, ${surfaced}, ${requests.filter((r) => r.phase === "scope").length} requests inspected`,
     );
 
     // Skill: invoking the installed skill by name with `disable` pauses THIS

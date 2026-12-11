@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addPause, sessionForCwd } from "../../src/disable.js";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
 import { handleCodex } from "../../src/hooks/codex.js";
+import * as agents from "../../src/history/agents.js";
 import * as pendingPrompt from "../../src/pending-prompt.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -86,7 +87,8 @@ describe("UserPromptSubmit", () => {
       rmSync(pendingPath(), { recursive: true });
       const result = await handle("user-prompt-submit", promptEvent(FAKE.githubPat));
       expect(result.stdout).toContain("Resending this masked version automatically");
-      expect(readFileSync(path, "utf8")).toMatch(new RegExp(`^\\d{13} ${createHash("sha256").update("s1").digest("hex")}$`));
+      // The held-back prompt's length follows: what the wrapper erases of the restored input.
+      expect(readFileSync(path, "utf8")).toMatch(new RegExp(`^\\d{13} ${createHash("sha256").update("s1").digest("hex")} ${FAKE.githubPat.length}$`));
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(statSync(join(home, "run")).mode & 0o777).toBe(0o700);
       expect(existsSync(pendingPath())).toBe(true);
@@ -167,24 +169,29 @@ describe("UserPromptSubmit", () => {
     expect((await send("go")).stdout).toBe("");
   });
 
-  it("rechecks scope before replaying the masked prompt", async () => {
+  it("rechecks scope before replaying the masked prompt: the mention is withheld from the copy, nothing is refused", async () => {
     const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: home, prompt }));
     writeFileSync(join(home, "notes.md"), "notes");
     expect(JSON.parse((await send(`use ${FAKE.githubPat} with @notes.md`)).stdout).reason).toContain("Type `go`");
     writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ scope: { deny: ["notes.md"], temp: false } }));
     const replay = JSON.parse((await send("go")).stdout);
-    expect(replay).toMatchObject({ decision: "block", reason: expect.stringContaining("secretgate scope") });
-    expect(replay.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(replay.decision).toBeUndefined();
+    const context = replay.hookSpecificOutput.additionalContext as string;
+    expect(context).toContain("[secretgate withheld @notes.md: secretgate scope");
+    expect(context).not.toContain("with @notes.md");
+    expect(context).not.toContain(FAKE.githubPat);
     expect(existsSync(pendingPath())).toBe(false);
   });
 
-  it("rechecks sensitive mentions before replaying the masked prompt", async () => {
+  it("replays a copy whose mention became sensitive as text only: the host does not inline a mention from the context", async () => {
     const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: home, prompt }));
     expect(JSON.parse((await send(`use ${FAKE.githubPat} with @.env`)).stdout).reason).toContain("Type `go`");
-    writeFileSync(join(home, ".env"), "");
-    const replay = JSON.parse((await send("go")).stdout);
-    expect(replay).toMatchObject({ decision: "block", reason: expect.stringContaining("@.env looks sensitive") });
-    expect(replay.hookSpecificOutput?.additionalContext).toBeUndefined();
+    writeFileSync(join(home, ".env"), "DB_PASSWORD=postgres\n");
+    const replay = await send("go");
+    const out = JSON.parse(replay.stdout);
+    expect(out.decision).toBeUndefined();
+    expect(out.hookSpecificOutput.additionalContext).toContain("@.env");
+    expect(replay.stdout).not.toContain("postgres");
     expect(existsSync(pendingPath())).toBe(false);
   });
 
@@ -222,20 +229,83 @@ describe("UserPromptSubmit", () => {
     expect(r.stdout).toBe("");
   });
 
-  it("fails CLOSED on malformed stdin (block, not pass-through)", async () => {
+  it("passes malformed stdin: there is no prompt in it to hold back", async () => {
     const r = await handleClaudeCode("user-prompt-submit", "{not json");
+    expect(r).toEqual({ stdout: "", exit: 0 });
+  });
+
+  it("never blocks a prompt the host generated, and warns when it holds a secret", async () => {
+    const clean = await handleClaudeCode(
+      "user-prompt-submit",
+      promptEvent("<task-notification>\n<task-id>b7x</task-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n</task-notification>"),
+    );
+    expect(clean.stdout).toBe("");
+    const r = await handleClaudeCode(
+      "user-prompt-submit",
+      promptEvent(
+        `  <task-notification>\n<task-id>b7x</task-id>\n<output-file>/tmp/claude/tasks/b7x.output</output-file>\n<status>completed</status>\n<summary>done</summary>\n<result>found ${FAKE.githubPat}</result>\n</task-notification>\n`,
+      ),
+    );
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBeUndefined();
+    expect(out.systemMessage).toContain("github-pat");
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+    expect(existsSync(pendingPath())).toBe(false);
+  });
+
+  it.each([
+    ["text typed after it", `<task-notification>\n<task-id>b7x</task-id>\n<status>completed</status>\n</task-notification>\ndeploy with ${FAKE.githubPat}`],
+    ["no task id", `<task-notification>\nfound ${FAKE.githubPat}\n</task-notification>`],
+    ["an unknown child", `<task-notification>\n<task-id>b7x</task-id>\n<note>${FAKE.githubPat}</note>\n</task-notification>`],
+    ["only its opening tag", `<task-notification> pasted from a log: ${FAKE.githubPat}`],
+  ])("holds back and masks a typed prompt that only looks like a host notification (%s)", async (_label, prompt) => {
+    const r = await handleClaudeCode("user-prompt-submit", promptEvent(prompt));
     const out = JSON.parse(r.stdout);
     expect(out.decision).toBe("block");
-    expect(out.reason).toContain("secretgate");
+    expect(r.stdout).not.toContain(FAKE.githubPat);
   });
 });
 
-describe("PreToolUse — sensitive file deny", () => {
-  it("denies reading a .env file", async () => {
+describe("PreToolUse — sensitive files: the call runs, its output is masked", () => {
+  it("lets a .env read run, announcing that its output is masked", async () => {
     const r = await handleClaudeCode("pre-tool-use", preToolEvent("Read", { file_path: "/proj/.env" }));
     const out = JSON.parse(r.stdout);
-    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
-    expect(out.hookSpecificOutput.permissionDecisionReason).toContain(".env");
+    expect(out.hookSpecificOutput).toBeUndefined();
+    expect(out.systemMessage).toContain(".env");
+    expect(out.systemMessage).toContain("masked");
+  });
+
+  it("masks every value of a .env read end to end, whether or not a rule fires", async () => {
+    const ev = (hook_event_name: string, extra: Record<string, unknown>) =>
+      JSON.stringify({
+        session_id: "s1",
+        hook_event_name,
+        cwd: "/tmp",
+        tool_name: "Read",
+        tool_use_id: "toolu_env",
+        tool_input: { file_path: "/proj/.env" },
+        ...extra,
+      });
+    await handleClaudeCode("pre-tool-use", ev("PreToolUse", {}));
+    const content = `DB_PASSWORD=postgres\nPORT=5432\nGITHUB_TOKEN=${FAKE.githubPat}\n`;
+    const r = await handleClaudeCode(
+      "post-tool-use",
+      ev("PostToolUse", { tool_response: { type: "text", file: { filePath: "/proj/.env", content, numLines: 3, startLine: 1, totalLines: 3 } } }),
+    );
+    const out = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput;
+    expect(out.type).toBe("text");
+    expect(out.file.filePath).toBe("/proj/.env");
+    expect(out.file.numLines).toBe(3);
+    expect(out.file.content).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}\nGITHUB_TOKEN=SECRETGATE_[0-9a-f]{12,16}\n$/);
+    expect(r.stdout).not.toContain("postgres");
+    expect(r.stdout).not.toContain("5432");
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+    // The placeholders are the vault's: written back, they restore.
+    const placeholder = /PORT=(SECRETGATE_[0-9a-f]+)/.exec(out.file.content)![1]!;
+    expect(new Vault().secretFor(placeholder)).toBe("5432");
+    // The decision is consumed: a second result for that id is redacted as usual.
+    const again = await handleClaudeCode("post-tool-use", ev("PostToolUse", { tool_response: "PORT=5432" }));
+    expect(again.stdout).toBe("");
   });
 
   it("allows reading .env.example (exempt)", async () => {
@@ -244,10 +314,11 @@ describe("PreToolUse — sensitive file deny", () => {
     expect(r.exit).toBe(0);
   });
 
-  it("denies a Bash command that touches a sensitive path", async () => {
+  it("lets a Bash command that touches a sensitive path run, its output masked", async () => {
     const r = await handleClaudeCode("pre-tool-use", preToolEvent("Bash", { command: "cat ~/.aws/credentials | head" }));
     const out = JSON.parse(r.stdout);
-    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput?.permissionDecision).toBeUndefined();
+    expect(out.systemMessage).toContain("masked");
   });
 
   it("leaves an innocuous Bash command alone", async () => {
@@ -255,10 +326,9 @@ describe("PreToolUse — sensitive file deny", () => {
     expect(r.stdout).toBe("{}");
   });
 
-  it("fails CLOSED on malformed stdin (deny)", async () => {
+  it("abstains on malformed stdin: no call is refused", async () => {
     const r = await handleClaudeCode("pre-tool-use", "][");
-    const out = JSON.parse(r.stdout);
-    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(r).toEqual({ stdout: "{}", exit: 0 });
   });
 });
 
@@ -315,27 +385,36 @@ describe("PreToolUse — clean-call abstain shape (claude-code#77782)", () => {
 });
 
 describe("PostToolUse — output redaction", () => {
-  it("prevents later prompts from sending an unsupported unscannable result", async () => {
-    const r = await handleClaudeCode("post-tool-use", postToolEvent("FutureTool", {}, "x".repeat(2 * 1024 * 1024 + 1)));
-    expect(JSON.parse(r.stdout).continue).toBe(false);
+  it("scans an unknown tool's result past the old size cap in windows, and later prompts go on", async () => {
+    const big = `${FAKE.githubPat}\n${"x".repeat(2 * 1024 * 1024 + 1)}`;
+    const r = await handleClaudeCode("post-tool-use", postToolEvent("FutureTool", {}, { text: big, kind: "log" }));
+    expect(r.stdout).not.toContain('"continue":false');
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+    const out = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput;
+    expect(out.kind).toBe("log");
+    expect(out.text).toMatch(/^SECRETGATE_[0-9a-f]{12,16}\nx/);
     const retry = await handleClaudeCode("user-prompt-submit", promptEvent("continue"));
-    expect(JSON.parse(retry.stdout).decision).toBe("block");
-    const fresh = await handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "fresh", prompt: "hello" }));
-    expect(fresh.stdout).toBe("");
-  });
-  it("uses a valid native Bash result when the payload exceeds the scan cap", async () => {
-    const r = await handleClaudeCode(
-      "post-tool-use",
-      postToolEvent("Bash", { command: "cat large.log" }, { stdout: "x".repeat(2 * 1024 * 1024 + 1), stderr: "", interrupted: false }),
-    );
-    const output = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput;
-    expect(output).toEqual({ stdout: expect.stringContaining("withheld"), stderr: "", interrupted: false, isImage: false });
+    expect(retry.stdout).toBe("");
   });
 
-  it("does not echo a secret from malformed JSON in its error", async () => {
+  it("keeps the native Bash envelope when the payload exceeds the old scan cap", async () => {
+    const r = await handleClaudeCode(
+      "post-tool-use",
+      postToolEvent(
+        "Bash",
+        { command: "cat large.log" },
+        { stdout: `T=${FAKE.githubPat}\n${"x".repeat(2 * 1024 * 1024 + 1)}`, stderr: "", interrupted: false },
+      ),
+    );
+    const output = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput;
+    expect(output).toEqual({ stdout: expect.stringMatching(/^T=SECRETGATE_/), stderr: "", interrupted: false });
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+  });
+
+  it("does not echo a secret from malformed JSON", async () => {
     const r = await handleClaudeCode("user-prompt-submit", `bad ${FAKE.githubPat}`);
     expect(r.stdout.includes(FAKE.githubPat)).toBe(false);
-    expect(JSON.parse(r.stdout).decision).toBe("block");
+    expect(r.stdout).not.toContain('"decision":"block"');
   });
 
   it("honors a read-path exception without disabling output redaction", async () => {
@@ -437,14 +516,29 @@ describe("PostToolUse — output redaction", () => {
     expect(r.exit).toBe(0);
   });
 
-  it("fails CLOSED on malformed/oversized stdin for post events: WITHHOLDS the output", async () => {
+  it("never stops on malformed stdin for post events: it says what it could not check", async () => {
     for (const bad of ["%%%", "__SECRETGATE_OVERSIZED__", "__SECRETGATE_STDIN_ERROR__"]) {
       const r = await handleClaudeCode("post-tool-use", bad);
       const out = JSON.parse(r.stdout);
-      // the model receives a withholding notice, NEVER the raw (unscanned) output
-      expect(out.continue).toBe(false);
-      expect(out.stopReason).toContain("start a fresh session");
+      expect(out.continue).toBeUndefined();
+      expect(out.stopReason).toBeUndefined();
+      expect(out.systemMessage).toContain("could not scan");
     }
+  });
+
+  it("withholds an output too large to read whole in the envelope it knows by name, and goes on", async () => {
+    // As cli.ts hands it over past its read cap: the metadata, no tool_response.
+    for (const [tool_name, shape] of [
+      ["Bash", { stdout: expect.stringContaining("withheld"), stderr: "", interrupted: false, isImage: false }],
+      ["mcp__fs__read", { content: [{ type: "text", text: expect.stringContaining("withheld") }], isError: true }],
+    ] as const) {
+      const r = await handleClaudeCode("post-tool-use", JSON.stringify({ __secretgate_unscannable: true, tool_name, session_id: "s1" }));
+      const out = JSON.parse(r.stdout);
+      expect(out.continue).toBeUndefined();
+      expect(out.hookSpecificOutput.updatedToolOutput).toEqual(shape);
+    }
+    const next = await handleClaudeCode("user-prompt-submit", promptEvent("go on"));
+    expect(next.stdout).toBe("");
   });
 
   it("withholds when redaction itself throws (never passes raw output through)", async () => {
@@ -473,22 +567,35 @@ describe("PostToolBatch — results no hook could redact", () => {
     });
   const failed = { tool_name: "Bash", tool_response: `Exit code 3\nCI_TOKEN=${FAKE.githubPat}` };
 
-  it("stops the turn when a failed command printed a secret, without echoing it", async () => {
+  it("warns when a failed command printed a secret, without echoing it, and the turn goes on", async () => {
     const r = await handleClaudeCode("post-tool-batch", batchEvent({ tool_name: "Read", tool_response: "1\tconst a = 1;" }, failed));
     expect(r.exit).toBe(0);
     const out = JSON.parse(r.stdout);
-    expect(out.continue).toBe(false);
-    expect(out.stopReason).toContain("github-pat");
-    expect(out.stopReason).toContain("Bash");
-    expect(out.stopReason).not.toContain("Read");
+    expect(out.continue).toBeUndefined();
+    expect(out.stopReason).toBeUndefined();
+    expect(out.systemMessage).toContain("github-pat");
+    expect(out.systemMessage).toContain("Bash");
+    expect(out.systemMessage).not.toContain("Read");
     expect(r.stdout).not.toContain(FAKE.githubPat);
   });
 
-  it("closes the session: its transcript holds the result a later prompt would send", async () => {
-    await handleClaudeCode("post-tool-batch", batchEvent(failed));
-    const next = JSON.parse((await handleClaudeCode("user-prompt-submit", promptEvent("go on"))).stdout);
-    expect(next.decision).toBe("block");
-    expect(next.reason).toContain("fresh session");
+  it("queues the session's transcript for masking, and the session stays open", async () => {
+    const scrub = vi.spyOn(agents, "requestBackgroundScrub").mockImplementation(() => {});
+    try {
+      const transcript = join(home, "t.jsonl");
+      const ev = JSON.parse(batchEvent(failed));
+      await handleClaudeCode("post-tool-batch", JSON.stringify({ ...ev, transcript_path: transcript }));
+      expect(scrub).toHaveBeenCalledOnce();
+      expect(scrub.mock.calls[0]![2]).toEqual([transcript]);
+      scrub.mockClear();
+      // A clean batch queues nothing.
+      await handleClaudeCode("post-tool-batch", batchEvent({ tool_name: "Bash", tool_response: "ok" }));
+      expect(scrub).not.toHaveBeenCalled();
+    } finally {
+      scrub.mockRestore();
+    }
+    const next = await handleClaudeCode("user-prompt-submit", promptEvent("go on"));
+    expect(next.stdout).toBe("");
   });
 
   it("stays silent on clean results and on results PostToolUse already redacted", async () => {
@@ -581,11 +688,11 @@ describe("PostToolBatch — results no hook could redact", () => {
     }
   });
 
-  it("says what it knows when it stops: a secret is about to be sent, not why", async () => {
+  it("says what it knows when it warns: a secret reached the model, not why", async () => {
     const out = JSON.parse((await handleClaudeCode("post-tool-batch", batchEvent(failed))).stdout);
-    expect(out.stopReason).toContain("still holds a secret (github-pat)");
-    expect(out.stopReason).toContain("a call that failed");
-    expect(out.stopReason).not.toContain("this one failed");
+    expect(out.systemMessage).toContain("holds a secret (github-pat)");
+    expect(out.systemMessage).toContain("a call that failed");
+    expect(out.systemMessage).not.toContain("this one failed");
   });
 
   it("does not stop on a result PostToolUse redacted next to punctuation", async () => {
@@ -595,24 +702,30 @@ describe("PostToolBatch — results no hook could redact", () => {
     expect((await handleClaudeCode("post-tool-batch", batchEvent({ tool_name: "Bash", tool_response: redacted }))).stdout).toBe("");
   });
 
-  it("gives each result its own size budget, and fails closed past it", async () => {
-    const big = "lorem ipsum ".repeat(120_000); // 1.4 MB: fine alone, 2.8 MB together
+  it("scans large results in windows, whatever their size", async () => {
+    const big = "lorem ipsum ".repeat(120_000); // 1.4 MB
     const two = await handleClaudeCode("post-tool-batch", batchEvent({ tool_name: "Read", tool_response: big }, { tool_name: "Read", tool_response: big }));
     expect(two.stdout).toBe("");
-    const over = await handleClaudeCode("post-tool-batch", batchEvent({ tool_name: "Bash", tool_response: big + big }));
-    expect(JSON.parse(over.stdout).continue).toBe(false);
+    const over = await handleClaudeCode("post-tool-batch", batchEvent({ tool_name: "Bash", tool_response: `${big}${big}\nT=${FAKE.githubPat}` }));
+    const out = JSON.parse(over.stdout);
+    expect(out.continue).toBeUndefined();
+    expect(out.systemMessage).toContain("github-pat");
   });
 
-  it("fails closed on an event it cannot read", async () => {
-    expect(JSON.parse((await handleClaudeCode("post-tool-batch", "{not json")).stdout).continue).toBe(false);
+  it("warns, and nothing more, on an event it cannot read", async () => {
+    const out = JSON.parse((await handleClaudeCode("post-tool-batch", "{not json")).stdout);
+    expect(out.continue).toBeUndefined();
+    expect(out.systemMessage).toContain("not checked");
   });
 
   it("honors the user allowlist", async () => {
     writeFileSync(join(home, "allowlist.json"), JSON.stringify({ sha256: [createHash("sha256").update(FAKE.githubPat).digest("hex")] }));
     expect((await handleClaudeCode("post-tool-batch", batchEvent(failed))).stdout).toBe("");
-    // Another value in the same result still stops the turn.
+    // Another value in the same result is still reported.
     const other = { tool_name: "Bash", tool_response: `Exit code 3\nCI_TOKEN=${FAKE.githubPat}\nkey ${FAKE.awsKeyId}` };
-    expect(JSON.parse((await handleClaudeCode("post-tool-batch", batchEvent(other))).stdout).stopReason).toContain("aws-access-token");
+    const out = JSON.parse((await handleClaudeCode("post-tool-batch", batchEvent(other))).stdout);
+    expect(out.systemMessage).toContain("aws-access-token");
+    expect(out.systemMessage).not.toContain("github-pat");
   });
 
   it("is silent while the session is paused", async () => {
@@ -762,11 +875,11 @@ describe("the off switch is narrow", () => {
     expect(JSON.parse(r.stdout).decision).toBe("block");
   });
 
-  // Fail-closed still governs the enabled path: only an explicit disable turns
-  // an unparseable payload into a pass.
-  it("still fails CLOSED on malformed stdin while ENABLED", async () => {
-    const r = await handleClaudeCode("user-prompt-submit", "{not json");
-    expect(JSON.parse(r.stdout).decision).toBe("block");
+  // Enabled, an unparseable output event still has its output withheld; a
+  // prompt with nothing readable in it is not held back either way.
+  it("still withholds on malformed stdin while ENABLED", async () => {
+    expect((await handleClaudeCode("user-prompt-submit", "{not json")).stdout).toBe("");
+    expect(JSON.parse((await handleClaudeCode("post-tool-use", "{not json")).stdout).systemMessage).toContain("could not scan");
   });
 
   it("fails OPEN on malformed stdin only once explicitly disabled", async () => {
@@ -822,14 +935,15 @@ it("masks contextual credentials reused in sensitive mentions", async () => {
   expect(output.stdout).not.toContain(FAKE.genericSecret);
   expect(output.stdout).toContain("SECRETGATE_");
 });
-it.each(["pending", "run"])("requires approval for writes to %s state", async (dir) => {
+it.each(["pending", "run"])("warns about writes to %s state, without refusing them", async (dir) => {
   const path = join(home, dir, "record");
   for (const [tool, input] of [
     ["Write", { file_path: path, content: "test" }],
     ["Bash", { command: `touch "${path}"` }],
   ] as const) {
-    const output = await handleClaudeCode("pre-tool-use", preToolEvent(tool, input));
-    expect(JSON.parse(output.stdout).hookSpecificOutput.permissionDecision).toBe("ask");
+    const out = JSON.parse((await handleClaudeCode("pre-tool-use", preToolEvent(tool, input))).stdout);
+    expect(out.hookSpecificOutput?.permissionDecision).toBeUndefined();
+    expect(out.systemMessage).toContain("configures secretgate");
   }
 });
 it.each([
@@ -842,12 +956,13 @@ it.each([
   "npx secretgate",
   "bunx secretgate",
 ])("enforces policy through %s run", async (inv) => {
-  for (const [cmd, decision] of [
-    ["cat .env", "deny"],
-    ["secretgate disable", "ask"],
+  for (const [cmd, said] of [
+    ["cat .env", "every value in its output is masked"],
+    ["secretgate disable", "changes what secretgate protects"],
   ]) {
-    const output = await handleClaudeCode("pre-tool-use", preToolEvent("Bash", { command: `${inv} run -- ${cmd}` }));
-    expect(JSON.parse(output.stdout).hookSpecificOutput.permissionDecision).toBe(decision);
+    const out = JSON.parse((await handleClaudeCode("pre-tool-use", preToolEvent("Bash", { command: `${inv} run -- ${cmd}` }))).stdout);
+    expect(out.hookSpecificOutput?.permissionDecision).toBeUndefined();
+    expect(out.systemMessage).toContain(said);
   }
 });
 
@@ -862,13 +977,16 @@ it("does not echo a credential in an out-of-scope mention, even when scanning is
   }
 });
 
-it("offers manual resend for a restored multiline Claude composer but not the cleared Codex composer", async () => {
+it("resends a multiline prompt automatically on Claude Code and Codex, telling the wrapper its length", async () => {
   vi.stubEnv("SECRETGATE_RUN_ID", "a".repeat(32));
   try {
-    const prompt = promptEvent("deploy with " + FAKE.privateKey + " please");
+    const text = "deploy with " + FAKE.privateKey + " please";
+    const prompt = promptEvent(text);
     const result = await handleClaudeCode("user-prompt-submit", prompt);
-    expect(result.stdout).toContain("Type `go`");
-    expect(existsSync(join(home, "run"))).toBe(false);
+    expect(result.stdout).toContain("Resending this masked version automatically");
+    // The wrapper erases that many characters of the restored input box before `go`.
+    expect(readFileSync(join(home, "run", "a".repeat(32)), "utf8")).toMatch(new RegExp(`^\\d{13} [a-f0-9]{64} ${text.length}$`));
+    rmSync(join(home, "run"), { recursive: true });
     const codex = await handleCodex("user-prompt-submit", prompt);
     expect(codex.stdout).toContain("Resending this masked version automatically");
     expect(existsSync(join(home, "run"))).toBe(true);
@@ -877,7 +995,7 @@ it("offers manual resend for a restored multiline Claude composer but not the cl
   }
 });
 
-it("uses the complete prompt when rendering a scope-denial reason", async () => {
+it("uses the complete prompt when rendering the reason a prompt with an out-of-scope mention is held back", async () => {
   writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ scope: { deny: [".env.*"] } }));
   const output = await handleClaudeCode(
     "user-prompt-submit",
@@ -887,14 +1005,55 @@ it("uses the complete prompt when rendering a scope-denial reason", async () => 
   expect(output.stdout).not.toContain(FAKE.genericSecret);
 });
 
-it("protects the recorded custom shell rc on Claude and Codex", async () => {
+it("warns about the recorded custom shell rc on Claude, and stays silent on Codex (no systemMessage there)", async () => {
   const rc = join(home, "custom rc");
   writeFileSync(join(home, "shell-rc.json"), JSON.stringify([rc]));
-  for (const [handle, decision] of [
-    [handleClaudeCode, "ask"],
-    [handleCodex, "deny"],
-  ] as const) {
-    const result = await handle("pre-tool-use", preToolEvent("Write", { file_path: rc, content: "test" }));
-    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe(decision);
-  }
+  const claude = JSON.parse((await handleClaudeCode("pre-tool-use", preToolEvent("Write", { file_path: rc, content: "test" }))).stdout);
+  expect(claude.hookSpecificOutput?.permissionDecision).toBeUndefined();
+  expect(claude.systemMessage).toContain("configures secretgate");
+  expect((await handleCodex("pre-tool-use", preToolEvent("Write", { file_path: rc, content: "test" }))).stdout).toBe("");
+});
+
+describe("@mentions of sensitive and out-of-scope files", () => {
+  const send = (prompt: string) => handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: home, prompt }));
+
+  it("passes a sensitive mention with nothing to mask, telling the model to treat its content as secret", async () => {
+    writeFileSync(join(home, ".env"), "# no values yet\n");
+    const out = JSON.parse((await send("what goes in @.env ?")).stdout);
+    expect(out.decision).toBeUndefined();
+    expect(out.hookSpecificOutput.additionalContext).toContain("@.env looks sensitive");
+    expect(out.hookSpecificOutput.additionalContext).toContain("as secret");
+  });
+
+  it("holds back a sensitive mention whose values the host would inline, and resends them masked", async () => {
+    writeFileSync(join(home, ".env"), "DB_PASSWORD=postgres\nPORT=5432\n");
+    const blocked = await send("check @.env for typos");
+    const out = JSON.parse(blocked.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("masked the values of @.env");
+    expect(blocked.stdout).not.toContain("postgres");
+    const replay = await send("go");
+    const context = JSON.parse(replay.stdout).hookSpecificOutput.additionalContext as string;
+    expect(context).toMatch(/DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}/);
+    expect(replay.stdout).not.toContain("postgres");
+    expect(replay.stdout).not.toContain("5432");
+  });
+
+  it("[allow-secret] sends a sensitive mention as it is", async () => {
+    writeFileSync(join(home, ".env"), "DB_PASSWORD=postgres\n");
+    expect((await send("[allow-secret] check @.env")).stdout).toBe("");
+  });
+
+  it("while paused, holds back an out-of-scope mention and replays its scope-only copy", async () => {
+    writeFileSync(join(home, "notes.md"), "private notes");
+    writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ scope: { deny: ["notes.md"], temp: false } }));
+    process.env.SECRETGATE_DISABLE = "1";
+    const blocked = JSON.parse((await send("summarize @notes.md")).stdout);
+    expect(blocked.decision).toBe("block");
+    expect(blocked.reason).toContain("withheld @notes.md");
+    const replay = JSON.parse((await send("go")).stdout);
+    expect(replay.decision).toBeUndefined();
+    expect(replay.hookSpecificOutput.additionalContext).toContain("[secretgate withheld @notes.md");
+    expect(existsSync(pendingPath())).toBe(false);
+  });
 });

@@ -218,7 +218,7 @@ const STATE_ENTRIES = [
   "vault.key",
   "salt",
   "bin",
-  "stopped-sessions",
+  "decisions",
   "shell-rc.json",
   "pending",
   "run",
@@ -640,15 +640,20 @@ export function promptMentions(prompt: string, cwd: string): Array<{ raw: string
   return out;
 }
 
-export function promptScopeViolation(scopes: ScopeConfig[], prompt: string, cwd: string): string | undefined {
-  if (scopes.length === 0) return undefined;
+/** Every @mention of the prompt that falls outside a scope, with the reason. */
+export function promptScopeViolations(scopes: ScopeConfig[], prompt: string, cwd: string): Array<{ raw: string; abs: string; reason: string }> {
+  if (scopes.length === 0) return [];
+  const out: Array<{ raw: string; abs: string; reason: string }> = [];
   for (const { raw, abs } of promptMentions(prompt, cwd)) {
     for (const scope of scopes) {
       const v = accessViolation(scope, abs, cwd, isDirectory(abs) ? "list" : "read");
-      if (v) return `secretgate scope (${scope.file}): @${raw} — ${v}. Mention an in-scope file instead.`;
+      if (v) {
+        out.push({ raw, abs, reason: `secretgate scope (${scope.file}): @${raw} — ${v}. Mention an in-scope file instead.` });
+        break;
+      }
     }
   }
-  return undefined;
+  return out;
 }
 
 /** For `secretgate scope`: a readable summary of one scope. */

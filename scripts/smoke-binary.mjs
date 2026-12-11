@@ -53,7 +53,7 @@ try {
   const out = init.stdout;
   check(init.status === 0, "init --all exits 0", `exit ${init.status}\n${out}${init.stderr}`);
   check(!out.includes("✗"), "no init self-test failed", out);
-  for (const probe of ["a secret pasted in a prompt is blocked", "codex: a secret pasted in a prompt is blocked", "opencode: installed plugin passes"])
+  for (const probe of ["a secret pasted in a prompt is held back and its masked copy saved", "codex: a secret pasted in a prompt is held back and its masked copy saved", "opencode: installed plugin passes"])
     check(out.includes(`✓ ${probe}`), `init self-test ran: ${probe}`, out);
 
   // A developer can run a freshly compiled binary from inside its own repo.

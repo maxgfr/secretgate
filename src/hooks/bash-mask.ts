@@ -1,0 +1,301 @@
+import { childInvocation, type Invocation } from "../self.js";
+
+// A Bash call's output, masked before it leaves the shell. A call that fails
+// (non-zero exit) gets no PostToolUse its output can be rewritten in, so the
+// command itself is rewritten: its stdout and stderr go through
+// `secretgate mask-stream` (src/mask-stream.ts), redirected IN THE CALL'S OWN
+// SHELL, so `cd` and `export` still carry over to the next call and the exit
+// status is the command's own. Plain POSIX shell plus `read -t -u`, which
+// bash (3.2 included) and zsh both have:
+//
+//   - FIFOs in a fresh temp directory: o (stdout), e (stderr), c (shell →
+//     masker) and a (masker → shell). The shell opens them read-write first,
+//     so no open ever waits and the masker sees no early end of file.
+//   - The masker starts detached, in a subshell: it is not one of the shell's
+//     jobs, so a bare `wait` in the command does not wait for it.
+//   - The command runs only once the masker says `ready`. One that does not
+//     start (`fail`, or nothing in 10 s) leaves the command unmasked
+//     (PostToolUse still sees a successful call), never stuck on a full pipe.
+//   - After the command: fds restored, `done` sent, and the shell waits for
+//     the masker's `done` (all the command printed is out), at most 10 s: a
+//     job the command left in the background may hold the output open, and
+//     its later output is still masked as it comes.
+//   - A command that ends the shell itself (`exit 3`, `… || exit 1`) runs
+//     the same teardown from an EXIT trap: all it printed is out before the
+//     shell is gone, and the temp directory goes. The trap does nothing once
+//     the teardown ran. A command that sets its own EXIT trap replaces it;
+//     the masker then removes its directory itself when the output ends.
+//   - The command runs in a `{ …; }` group (the current shell: `cd` and
+//     `export` still carry over) with the saved stdout and stderr (fds 8 and
+//     9) closed, so nothing it starts can write around the masker.
+//
+// The wrapper itself has no backslash (Claude Code refuses a rewrite that
+// doubles them) and keeps the command's text as it is. A command whose end
+// cannot be told for sure — an unclosed quote, substitution or heredoc, a
+// trailing `&&` or `|` — is left alone, as is one that uses fds 6 to 9 (by a
+// redirection, or by name: `/dev/fd/8`, `/proc/self/fd/9`), and one that
+// replaces the shell with `exec <program>` (its output would come after the
+// shell is gone).
+
+let override: Invocation | undefined;
+
+/** Tests: the program the wrapper runs as its masker. */
+export function setMaskerInvocation(inv: Invocation | undefined): void {
+  override = inv;
+}
+
+/** This program, by absolute paths (the pinned copy the hooks run): PATH cannot swap it. */
+export function maskerInvocation(): Invocation {
+  return override ?? childInvocation();
+}
+
+/** Shell-quote an invocation: single quotes only, undefined for a word that holds one. */
+export function maskerCommand(inv: Invocation, mode: "rules" | "sensitive" | "withhold" = "rules"): string | undefined {
+  const words = [inv.file, ...inv.args, "mask-stream", ...(mode === "rules" ? [] : [`--${mode}`])];
+  if (words.some((w) => w.includes("'") || w.includes("\n") || w.includes("\u0000"))) return undefined;
+  return words.map((w) => (/^[A-Za-z0-9_./:=+-]+$/.test(w) ? w : `'${w}'`)).join(" ");
+}
+
+// The teardown when the command ends the shell: fds 8 and 9 may be closed
+// there (the group closes them), so stdout and stderr go nowhere instead.
+const EXIT_TRAP = `if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; read -t 10 -u 7 __sg_x || true; rm -rf "$__sg_d"; __sg_d=; fi`;
+
+const SETUP = (masker: string): string =>
+  [
+    `__sg_d=$(mktemp -d "\${TMPDIR:-/tmp}/secretgate-mask.XXXXXX" 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a" || { [ -z "$__sg_d" ] || rm -rf "$__sg_d"; __sg_d=; }`,
+    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d"; echo fail >&7 ) </dev/null >&8 2>&9 & ); __sg_x=; read -t 10 -u 7 __sg_x || true; if [ "$__sg_x" != ready ]; then exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; rm -rf "$__sg_d"; __sg_d=; else trap '${EXIT_TRAP}' EXIT; fi; fi`,
+  ].join("\n");
+
+const TEARDOWN = [
+  "__sg_rc=$?",
+  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; read -t 10 -u 7 __sg_x || true; exec 6>&- 7<&-; rm -rf "$__sg_d"; fi`,
+  "unset __sg_d __sg_x",
+  "(exit $__sg_rc)",
+].join("\n");
+
+/**
+ * The command with its output routed through `masker` (see maskerCommand), or
+ * undefined when it cannot be wrapped safely. The blank line after the
+ * command ends a trailing line continuation or comment.
+ */
+export function wrapBashCommand(command: string, masker: string): string | undefined {
+  if (!command.trim() || !wrappable(command)) return undefined;
+  return `${SETUP(masker)}\n{\n${command}\n\n} 8>&- 9>&-\n${TEARDOWN}`;
+}
+
+/** Already wrapped (a second hook, a resent call): never wrapped twice. */
+export function isWrapped(command: string): boolean {
+  return command.startsWith("__sg_d=$(mktemp -d ");
+}
+
+// ── What can be wrapped ──────────────────────────────────────────────────────
+
+// fds the wrapper uses; a command that redirects them itself, or names them
+// (or the copies a shell saves them to, from fd 10 on), is left alone.
+const OWN_FDS = /(?:^|[^\w$])[6-9](?:<>|>>|>&|<&|>|<)|[<>]&[6-9](?![\w])|\/dev\/fd\/(?:[6-9]|\d{2,})(?!\d)|\/proc\/[^/\s]*\/fd(?:\/|\b)/;
+// `exec <program>`: the shell is replaced, and its output comes after it is gone.
+const EXEC_PROGRAM = /(?:^|[;&|(){}\n]|\b(?:then|else|do))[ \t]*exec[ \t]+(?!-*[ \t]*(?:\d*[<>]|$|[;&|\n]))/;
+
+/**
+ * Whether the command's end is certain: every quote, `$(…)`, `${…}`,
+ * backtick and heredoc it opens is closed, and it does not end on an
+ * operator that continues on the next line. A conservative lexer — what it
+ * does not follow (`case` inside `$(…)`, `<<` in arithmetic) makes it refuse.
+ */
+export function wrappable(command: string): boolean {
+  if (command.includes("\u0000") || OWN_FDS.test(command) || EXEC_PROGRAM.test(command) || isWrapped(command)) return false;
+  type Frame = "'" | '"' | "$'" | "`" | "$(" | "${";
+  const stack: Frame[] = [];
+  const heredocs: Array<{ delim: string; strip: boolean }> = [];
+  const top = (): Frame | undefined => stack[stack.length - 1];
+  const n = command.length;
+  let i = 0;
+  let wordStart = true;
+  let lastOp = "";
+  const inCode = (): boolean => {
+    const t = top();
+    return t === undefined || t === "$(" || t === "`";
+  };
+  while (i < n) {
+    const c = command[i]!;
+    const t = top();
+    if (t === "'") {
+      if (c === "'") stack.pop();
+      i++;
+      continue;
+    }
+    if (c === "\\") {
+      i += 2;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (t === "$'") {
+      if (c === "'") stack.pop();
+      i++;
+      continue;
+    }
+    if (c === "\n" && heredocs.length > 0 && inCode()) {
+      // Heredoc bodies start on the next line; each ends on its delimiter line.
+      i++;
+      for (const h of heredocs.splice(0)) {
+        for (;;) {
+          if (i >= n) return false;
+          const end = command.indexOf("\n", i);
+          const line = command.slice(i, end === -1 ? n : end);
+          i = end === -1 ? n : end + 1;
+          if ((h.strip ? line.replace(/^\t+/, "") : line) === h.delim) break;
+          if (end === -1) return false;
+        }
+      }
+      wordStart = true;
+      lastOp = "";
+      continue;
+    }
+    if (t === '"') {
+      if (c === '"') stack.pop();
+      else if (c === "`") stack.push("`");
+      else if (c === "$" && command[i + 1] === "(") {
+        stack.push("$(");
+        i++;
+      } else if (c === "$" && command[i + 1] === "{") {
+        stack.push("${");
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (t === "${") {
+      if (c === "}") stack.pop();
+      else if (c === "'") stack.push("'");
+      else if (c === '"') stack.push('"');
+      else if (c === "`") stack.push("`");
+      else if (c === "$" && (command[i + 1] === "(" || command[i + 1] === "{")) {
+        stack.push(command[i + 1] === "(" ? "$(" : "${");
+        i++;
+      }
+      i++;
+      continue;
+    }
+    // Code: top level, `$(…)` or backticks.
+    if (c === "#" && wordStart) {
+      while (i < n && command[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "`") {
+      if (t === "`") stack.pop();
+      else stack.push("`");
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "'") {
+      stack.push("'");
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === '"') {
+      stack.push('"');
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "$" && command[i + 1] === "'") {
+      stack.push("$'");
+      i += 2;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "$" && (command[i + 1] === "(" || command[i + 1] === "{")) {
+      stack.push(command[i + 1] === "(" ? "$(" : "${");
+      i += 2;
+      wordStart = true;
+      lastOp = "";
+      continue;
+    }
+    if (t === "$(" && /^case\b/.test(command.slice(i)) && wordStart) return false;
+    if (c === "(" && t === "$(") {
+      // Nested parentheses inside `$(…)`: counted as their own frame.
+      stack.push("$(");
+      i++;
+      wordStart = true;
+      continue;
+    }
+    if (c === ")" && t === "$(") {
+      stack.pop();
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "<" && command.startsWith("<<<", i)) {
+      // A here-string: one word, no body.
+      i += 3;
+      wordStart = true;
+      lastOp = "";
+      continue;
+    }
+    if (c === "<" && command[i + 1] === "<") {
+      const m = /^<<(-?)[ \t]*((?:[^\s;&|<>()'"\\]|'[^']*'|"[^"]*"|\\.)+)/.exec(command.slice(i));
+      if (!m) return false;
+      const delim = m[2]!.replace(/'([^']*)'|"([^"]*)"|\\(.)/g, (_all, a, b, d) => a ?? b ?? d ?? "");
+      if (!delim) return false;
+      heredocs.push({ delim, strip: m[1] === "-" });
+      i += m[0].length;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "&" || c === "|" || c === ";") {
+      const op = /^(?:&&|\|\||\|&|;;|[&|;])/.exec(command.slice(i))![0];
+      lastOp = op;
+      i += op.length;
+      wordStart = true;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\n" || c === "(" || c === ")" || c === "<" || c === ">") {
+      // A line break ends a pipeline only when no operator asks for more.
+      if (c === "\n" && lastOp !== "&&" && lastOp !== "||" && lastOp !== "|" && lastOp !== "|&") lastOp = "";
+      i++;
+      wordStart = true;
+      continue;
+    }
+    i++;
+    wordStart = false;
+    lastOp = "";
+  }
+  return stack.length === 0 && heredocs.length === 0 && lastOp !== "&&" && lastOp !== "||" && lastOp !== "|" && lastOp !== "|&";
+}
+
+// ── Tool input ───────────────────────────────────────────────────────────────
+
+const SHELLS = /^(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:ba|z)?sh$/;
+
+/**
+ * A shell tool's input with its command wrapped: Claude Code's and Codex's
+ * `command` string, Codex's `cmd`, and the argv `[bash|zsh|sh, -c|-lc, script]`.
+ * Undefined when there is nothing to wrap, or no safe way to.
+ */
+export function wrapShellInput(toolInput: unknown, wrap: (command: string) => string | undefined): Record<string, unknown> | undefined {
+  if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) return undefined;
+  const input = toolInput as Record<string, unknown>;
+  for (const key of ["command", "cmd"]) {
+    const v = input[key];
+    if (typeof v === "string") {
+      const wrapped = wrap(v);
+      return wrapped === undefined ? undefined : { ...input, [key]: wrapped };
+    }
+    if (Array.isArray(v)) {
+      const [bin, flag, script, ...rest] = v;
+      if (rest.length > 0 || typeof bin !== "string" || !SHELLS.test(bin) || !/^-l?c$/.test(String(flag)) || typeof script !== "string") return undefined;
+      const wrapped = wrap(script);
+      return wrapped === undefined ? undefined : { ...input, [key]: [bin, flag, wrapped] };
+    }
+  }
+  return undefined;
+}

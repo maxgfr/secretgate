@@ -756,7 +756,8 @@ async function fixture(agent) {
         const signals = readdirSync(join(state, "run"));
         assert.equal(signals.length, 1, "hook did not signal this wrapper");
         assert.match(signals[0], /^[a-f0-9]{32}$/);
-        assert.match(readFileSync(join(state, "run", signals[0]), "utf8"), /^\d{13} [a-f0-9]{64}$/);
+        // The held-back prompt's length tells the wrapper how much of the restored input to erase.
+        assert.match(readFileSync(join(state, "run", signals[0]), "utf8"), /^\d{13} [a-f0-9]{64} \d+$/);
       }
       await waitFor(check, "automatic masked request");
       await pause(1000);
@@ -809,8 +810,10 @@ async function fixture(agent) {
       });
       reset();
       await tui(true, async (send, screen) => {
-        // The unwrapped `claude -p` above left its own blocked prompt pending.
-        const pendingBefore = new Set(existsSync(join(state, "pending")) ? readdirSync(join(state, "pending")) : []);
+        // Claude Code puts every line of a held-back prompt back in its input
+        // box, each wrapped row of a long one too: the wrapper erases them
+        // all before it types `go`, or `go` would not be the turn.
+        const long = "third line " + "wrapped ".repeat(30);
         for (const char of "deploy with " + fake + " please") {
           send(char);
           await pause(20);
@@ -820,36 +823,24 @@ async function fixture(agent) {
         await pause(200);
         send("second line");
         await pause(200);
+        send("\\");
         send("\r");
-        await waitFor(() => /Type\s*`go`/i.test(screen()), "manual multiline fallback");
-        assert.equal(requests.length, 0, "blocked multiline prompt sent a request");
-        await pause(5000);
-        assert.equal(requests.length, 0, "multiline automatic resend loop");
-        assert.deepEqual(readdirSync(join(state, "run")), [], "multiline signalled an unsafe auto-go");
-        assert.equal(goCount(), 0);
-        check(); // Surface any raw-request failure, even if it was rejected.
-        assert.match(screen(), /second\s*line/i);
-        const pending = readdirSync(join(state, "pending")).filter((name) => !pendingBefore.has(name));
-        assert.equal(pending.length, 1);
-        const copy = JSON.parse(readFileSync(join(state, "pending", pending[0]), "utf8")).masked;
-        assert.match(copy, /deploy with SECRETGATE_[a-f0-9]{12,16} please\nsecond line/);
-        // Manual fallback is still a complete replay, not a partial prompt.
-        send("\x03");
-        await pause(300);
-        send("go");
         await pause(200);
+        send(long);
+        await pause(300);
         send("\r");
-        expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please\\nsecond line/;
+        await waitFor(() => /Resending\s*this\s*masked\s*version\s*automatically/i.test(screen()), "multiline automatic resend notice");
+        expected = new RegExp("deploy with SECRETGATE_[a-f0-9]{12,16} please\\\\nsecond line\\\\n" + long.trim());
         await waitFor(check, "complete multiline replay");
-        assert.equal(goCount(), 1);
+        assert.equal(goCount(), 1, "the restored input was not cleared before go");
         exact(0, 1);
         await pause(1000);
         const count = requests.length;
         await pause(5000);
-        assert.equal(requests.length, count, "multiline manual replay loop");
+        assert.equal(requests.length, count, "multiline automatic resend loop");
         check();
         expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please/;
-        pass("multiline safe fallback");
+        pass("multiline auto-go");
       });
     }
     assert.deepEqual(readdirSync(join(state, "run")), [], "wrapper left a stale signal");

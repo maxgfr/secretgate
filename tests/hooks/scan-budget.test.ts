@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { eventRedactor, isAttachmentPayload, isBinaryField, SCAN_CAP } from "../../src/hooks/scan-budget.js";
+import { eventRedactor, isAttachmentPayload, isBinaryField, SCAN_CAP, setScanDeadlineMs, UNSCANNED_OUTPUT_NOTICE } from "../../src/hooks/scan-budget.js";
 import { mapStrings } from "../../src/hooks/walk.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -17,9 +17,31 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-it("shares the text budget across individually small MCP blocks", () => {
-  const content = Array.from({ length: 3 }, () => ({ type: "text", text: "x".repeat(SCAN_CAP / 2) }));
-  expect(() => mapStrings({ content }, eventRedactor(new Vault(), "test", {}), isBinaryField)).toThrow("scan budget exceeded");
+it("never fails the event for its size: MCP blocks over the old cap are scanned in windows", () => {
+  const content = Array.from({ length: 3 }, (_, i) => ({ type: "text", text: `${i === 2 ? FAKE.githubPat : ""}\n${"x".repeat(SCAN_CAP / 2)}` }));
+  const result = mapStrings({ content }, eventRedactor(new Vault(), "test", {}), isBinaryField).value as { content: typeof content };
+  expect(JSON.stringify(result).includes(FAKE.githubPat)).toBe(false);
+  expect(result.content.map((c) => c.type)).toEqual(["text", "text", "text"]);
+  expect(result.content[2]!.text).toMatch(/^SECRETGATE_[0-9a-f]{12,16}\n/);
+});
+
+it("past the deadline, withholds the unscanned text in place and still scans short strings", () => {
+  setScanDeadlineMs(0);
+  try {
+    const output = {
+      content: [
+        { type: "text", text: "x".repeat(200_000) },
+        { type: "text", text: FAKE.githubPat },
+      ],
+    };
+    const result = mapStrings(output, eventRedactor(new Vault(), "test", {}), isBinaryField).value as typeof output;
+    expect(result.content[0]!.text).toBe(UNSCANNED_OUTPUT_NOTICE);
+    expect(result.content[0]!.type).toBe("text");
+    // A short string gets the grace scan: masked, not withheld.
+    expect(result.content[1]!.text).toMatch(/^SECRETGATE_/);
+  } finally {
+    setScanDeadlineMs(undefined);
+  }
 });
 
 // The first bytes of real files, then filler: what an attachment looks like.

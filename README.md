@@ -7,14 +7,25 @@ agent writes them back. Works with **Claude Code**, **OpenAI Codex CLI** and
 **OpenCode 2**. 100% local — no proxy, no network calls, no keys.
 
 ```
-you paste a token in a prompt        -> BLOCKED, then type go to send the masked copy
-the agent reads .env                 -> DENIED (the value never enters the model)
-a bash command prints a credential   -> the model sees SECRETGATE_a1b2c3d4e5f6
+you paste a token in a prompt        -> the model sees SECRETGATE_a1b2c3d4e5f6
+the agent reads .env                 -> it runs; every value comes back as a placeholder
+a bash command prints a credential   -> masked (a failed call's output too, when
+                                        the call was wrapped: see "Failed calls")
 the agent writes that placeholder
 into a file                          -> the REAL value lands on disk
 the repo scopes the agent to src/,
-and it reads docs/private.md         -> DENIED (out of scope, never sent)
+and it reads docs/private.md         -> it runs; its output is withheld from the model
+afterwards                           -> local histories and transcripts are scrubbed
 ```
+
+secretgate never stops the agent: nothing is denied, no turn or session is
+stopped. What it sees is masked or withheld, and the work goes on. The one
+prompt it holds back is one it cannot send as typed (Claude Code and Codex
+cannot rewrite a prompt from a hook): one you typed with a secret in it, one
+that `@`-mentions a file the host would inline and must not (a sensitive file
+with values in it, a file outside the project scope), or one too large to scan
+whole. Under the `secretgate run` wrapper, which `init` sets up, its masked
+copy is resent for you.
 
 ## Install
 
@@ -36,10 +47,13 @@ npx skills add maxgfr/secretgate -g          # installs the skill globally
 ```
 
 `secretgate init` **auto-detects** Claude Code / Codex / OpenCode on this
-machine, wires each, and then checks the installed adapters with synthetic
-secrets. These local checks cover prompt masking/blocking, tool output and
-OpenCode MCP/patch handling; they do not certify that an already-running agent
-has loaded the hooks. Restart the agent session afterwards so the hooks load.
+machine, wires each along with the [`secretgate run`](#paste-firewall-secretgate-run)
+shell wrappers (`--no-shell` skips them), and then checks the installed
+adapters with synthetic secrets. These local checks cover the prompt's masked
+copy, tool output, a `.env` read (it runs, its values masked), a failed command
+(reported, the turn goes on), Bash output masked in its own shell, and OpenCode
+MCP/patch handling; they do not certify that an already-running agent has
+loaded the hooks. Restart the agent session afterwards so the hooks load.
 
 `init` pins a copy of the program that ran it under `~/.secretgate/bin/`
 (`secretgate` for the binary, `secretgate.mjs` for the skill's Node bundle)
@@ -81,19 +95,27 @@ anything per-use.
   The model only ever sees placeholders; consistent across sessions, restored
   on Write/Edit. Restoring inside Bash commands is **off by default** — a
   prompt-injected `curl $PLACEHOLDER` must not exfiltrate the real value.
-- **Sensitive-file deny**: reads of `.env`, `.env.*`, `.envrc`, `*.pem`, `*.key`,
+- **Sensitive files, masked**: reads of `.env`, `.env.*`, `.envrc`, `*.pem`, `*.key`,
   `*.p12`/`*.pfx`, `id_rsa*`, `~/.aws/**`, `~/.ssh/**`, `~/.kube/config`, `.npmrc`,
-  `.netrc`, `.git-credentials`, `.pgpass`, `.pypirc`, `*.tfstate`, `.dev.vars`,
-  the secretgate vault… are refused outright (`.env.example`/`.sample`/`.template`/`.dist`
-  stay readable). Paths are resolved first — `..`, `~`, symlinks and case
-  variants all land on the same file. Files under test directories inside the
-  project (`tests/`, `fixtures/`, `testdata/`, `__mocks__/`, `examples/`…) are
-  **not** denied: fake keys there are what a security fix has to read, and their
-  content is still redacted on the way to the model. In the shell, only
-  commands that print, copy, upload or source a file count as reading it:
-  `node --env-file=.env`, `docker compose --env-file .env`, `mv .env .env.bak`,
-  `openssl genrsa -out server.key` are fine; `cat`, `cp`, `curl -d @.env`,
-  `source .env`, `< .env` are not.
+  `.netrc`, `.git-credentials`, `.pgpass`, `.pypirc`, `*.tfstate`, `.dev.vars`…
+  run, and their output goes back in **sensitive mode**: every assigned value
+  (`KEY=value`, `export`/`declare -x`, `key: value`, `"key": "value"`, JSON
+  array items and scalars, `.netrc` logins and passwords, the `.pgpass`
+  password, a multiline quoted value, a YAML block's body), every PEM block and
+  every high-entropy token becomes a vault placeholder, whether a rule knows it
+  or not — also behind what grep, `cat -n` or `nl` put before a line (`path:`,
+  `12:`, `     1\t`). A line in a format it does not understand is masked
+  whole; only blank lines, comments and structure stay. Output that is not text
+  is withheld, and so is what could not be masked in time. secretgate's own vault,
+  key and salt are withheld whole. `.env.example`/`.sample`/`.template`/`.dist`
+  are read as ordinary files. Paths are resolved first — `..`, `~`, symlinks and
+  case variants all land on the same file. Files under test directories inside
+  the project (`tests/`, `fixtures/`, `testdata/`, `__mocks__/`, `examples/`…)
+  are ordinary files too: fake keys there are what a security fix has to read,
+  and their content is still redacted by the rules. In the shell, only commands
+  that print, copy, upload or source a file count as reading it (`cat`, `cp`,
+  `curl -d @.env`, `source .env`, `< .env`); `node --env-file=.env` or
+  `openssl genrsa -out server.key` are plain calls.
 - **Experimental ML verifier** (opt-in, **off by default**): after the rules,
   the 250 KB model [`s6-secrets-verify-pico`](https://huggingface.co/maxgfr/s6-secrets-verify-pico)
   from skycmd judges the candidates they left in tool output and redacts the
@@ -120,49 +142,74 @@ anything per-use.
 
 | Surface | Claude Code | Codex CLI | OpenCode |
 |---|---|---|---|
-| Secret pasted in a prompt | ✅ masked at paste time with `secretgate run`; otherwise blocked, then `go` | ✅ masked at paste time with `secretgate run`; otherwise blocked, then `go` | ✅ masked at paste time with `secretgate run`; otherwise redacted in place |
-| Agent reads a sensitive file | ✅ hook deny + `permissions.deny` | ✅ hook deny | ✅ hook deny (`.env` also needs approval in OpenCode itself) |
-| Secret in tool/bash/MCP output | ✅ redacted — PostToolUse fires on **every** tool (`*`); a **failed** call's output cannot be rewritten, so the turn is stopped before it is sent | ✅ successful supported tools: raw result blocked, redacted result substituted | ✅ redacted (incl. grep/glob) |
+| Secret pasted in a prompt | ✅ masked at paste time with `secretgate run`; a typed one is held back and its masked copy resent by the wrapper (without it: `go`) | ✅ masked at paste time with `secretgate run`; a typed one is held back and its masked copy resent by the wrapper (without it: `go`) | ✅ masked at paste time with `secretgate run`; otherwise redacted in place |
+| Agent reads a sensitive file | ✅ the call runs, its output masked in sensitive mode (Read, Grep, `cat`…) | ✅ the call runs, its output masked in sensitive mode | ✅ the call runs, its output masked in sensitive mode (`.env` also needs approval in OpenCode itself) |
+| Secret in tool/bash/MCP output | ✅ redacted — PostToolUse fires on **every** tool (`*`); in `bypassPermissions` mode a Bash call's output, a failed call's too, is masked in its own shell by `secretgate mask-stream`; any other failed call that printed a secret is reported (see below) | ✅ successful supported tools: raw result blocked, redacted result substituted | ✅ redacted (incl. grep/glob and error messages) |
 | Placeholder written to a file | ✅ real value restored (built-in file tools; never through MCP tools, which may write remotely) | ✅ real value restored (`apply_patch`) | ✅ real value restored (built-in file tools) |
-| Oversized / un-scannable output | ✅ **withheld** (fail-closed), never passed raw | ✅ **withheld** via block-and-replace | ✅ withheld on scan failure |
-| Agent leaves the project [scope](#scope) | ✅ Read/Edit/Write/LS/Glob/Grep/Bash/MCP denied, search results filtered, `@path` blocked | ✅ shell/`apply_patch` denied | ✅ tools denied, glob/grep/list filtered, attachments removed |
-| Agent tries to switch secretgate off | ✅ **asks you** first | ✅ refused — you run it | ✅ refused — you run it |
+| Oversized / slow-to-scan output | ✅ scanned in windows: what was scanned is masked, only the rest is withheld, inside the tool's own result shape | ✅ the same, via block-and-replace | ✅ the same |
+| Agent leaves the project [scope](#scope) | ✅ the call runs; a read's, a listing's or a shell command's output is withheld, a write is flagged; search results filtered; an `@path` is withheld from the prompt | ✅ shell output withheld, `apply_patch` flagged | ✅ output withheld, writes flagged, glob/grep/list filtered, attachments removed |
+| Agent tries to switch secretgate off | ⚠️ it runs, with a warning to you | ⚠️ it runs (Codex shows hooks no warning; `status` shows the pause) | ⚠️ it runs, with a note in its result |
 | Secret left in the host's local prompt history | ✅ never written raw to `history.jsonl`, but copied raw into the session transcript before the hook runs: both masked by a background pass each turn | ✅ `history.jsonl` masked by a background pass the prompt and Stop hooks start | ✅ `prompt-history.jsonl` and the log (`opencode run`'s command line) masked by a background pass the plugin starts on each prompt and idle |
 
-On Claude Code and Codex, a secret-bearing prompt is blocked before it reaches
-the model. Without the wrapper, review the masked copy, clear any restored
-input and type `go` (or `.`) in the same session to send it. Pending copies are valid for 30 minutes and stored locally in
+**Nothing is ever stopped.** No hook denies a call, asks for approval, stops a
+turn or closes a session; a prompt generated by the host (a sub-agent's
+`<task-notification>`, as Claude Code writes it: one element, `<task-id>`
+first, nothing typed around it) always goes through. Text that only starts
+with that tag is a prompt like any other. A warning (scope, tamper, an
+invalid `.secretgate.json`) is shown to you and the call runs; what must not
+reach the model is masked, or withheld by a note in its place. Heavy work —
+history and transcript scrubs, sweeps — runs detached; no hook waits on it.
+
+**The one prompt held back.** On Claude Code and Codex, a prompt cannot be
+rewritten by a hook, and Claude Code inlines an `@file` mention itself, with no
+tool call to rewrite. So a prompt is held back and its masked copy saved when
+you typed a secret in it, when it mentions a sensitive file with values in it
+(inlined masked in the copy) or a file outside the project scope (withheld from
+the copy; the scope holds while secretgate is paused too), or when part of it
+could not be read or scanned in time (that part withheld from the copy).
+Under `secretgate run` the wrapper resends that copy for you, however long the
+hook took, as long as you have typed nothing since your Enter (a queued message
+or one sent through Remote Control included); without it, clear any restored
+input and type `go` (or `.`) in the same session.
+Pending copies are valid for 30 minutes and stored locally in
 `~/.secretgate/pending` (or under `SECRETGATE_HOME`), with detected secrets
 replaced by placeholders. They are removed on resend, on a different prompt,
 or when their expiry is checked. Without a session ID, copy and resend the
 masked text manually.
 
-**Scan failures are explicit.** Supported output envelopes are replaced with a
-withholding notice. If Claude Code cannot accept a safe replacement, Secretgate
-stops the turn and blocks later prompts for that session ID; start a fresh
-session. The same happens when a **failed** tool call printed a secret (a
-command that exits non-zero, an MCP error result): Claude Code runs
-`PostToolUse` for successful calls only and lets no hook rewrite a failed one,
-so a `PostToolBatch` hook reads every result as the model is about to receive
-it and stops the turn if a secret is still there. Malformed events without a session ID cannot be marked for this
-resume protection. Host process kills/timeouts remain a fail-open limitation. A
-per-scan wall-clock budget stops a maliciously slow payload from stalling a hook
-past the agent's timeout (which would otherwise fail open).
+**Failed calls.** Claude Code runs `PostToolUse` for successful calls only and
+lets no hook rewrite a failed one (nor does Codex). So a Bash call is rewritten
+so its stdout and stderr go through `secretgate mask-stream` in the call's own
+shell (exit status, `cd` and `export` kept, a command that ends with `exit`
+included; a command that cannot be wrapped for sure runs as it is). Every call
+is in `bypassPermissions` mode. In any other mode, Claude Code would check its
+permission rules against the rewritten command and ask: only a call whose
+output must be masked or withheld (it reads a sensitive file, or out of the
+project scope) is rewritten there, and it may ask for permission — a prompt,
+not a refusal. Whatever still reaches a failed result unmasked (a command not
+wrapped, `maskBashOutput` off, an MCP error result) is caught by a
+`PostToolBatch` hook: you get a warning naming the tool and the rule, or that
+it read a sensitive file or left the scope (never the value), the turn goes on,
+and the transcript is masked in the background. That value has reached the
+model. Host process kills or timeouts remain a fail-open limitation; a
+per-scan wall-clock budget keeps a maliciously slow payload from stalling a
+hook past the agent's timeout.
 
 **Not covered — know your residual risk:**
 
 | Gap | Why | Mitigation |
 |---|---|---|
-| Claude Code `@file` mentions | inlined without firing tool hooks | the prompt hook checks every `@path` in the prompt: a sensitive file (`@.env`, `@server.pem`, `@credentials.json`; test fixtures exempt) blocks the prompt, and with a scope so does an out-of-scope one. `permissions.deny` rules add a native layer for real secret locations (`.env`, `.env.local`, `.envrc`, `~/.ssh`, `~/.aws`, `.netrc`, `.npmrc`, `.git-credentials`, the vault…); project-wide `*.pem`/`*.key` rules are not installed, since they cannot exempt fixtures (`init` removes the ones older versions added) |
-| Shell commands are analysed, not sandboxed | what a program computes at run time (`$(…)` output, variables, `python -c`, a script's own `open()`) is invisible to any static check | quotes, `$'…'`, heredocs, brace lists and sequences, globs, `x/../y`, wrappers (`sudo -u`, `env -C`, `timeout`…), `bash -c '…' a0 a1`, scripts fed to a shell on stdin, `git -C`, and every `cd` (a `cd` that may fail keeps both directories) are resolved; a word that cannot be resolved is still checked by name (`$DIR/.env` is a `.env`); `ln`/`mv` of a sensitive file to an ordinary name, or into a fixture directory, is refused (also as `mv -t`, `git mv`, `ditto`, `find -exec mv`), but a rename done by a program or fed through a pipe is not seen as one (`python -c "os.rename(…)"`, `node -e`, `perl -e`, `… | xargs mv`); recursive readers (`grep -r`, `rg`, `tar c`, `find -exec cat`) are checked against the files really below them (`rg` skipping hidden and `.gitignore`d ones, as it does), and refused past 20,000 entries; `"bash": "strict"` refuses what cannot be checked; for a hard guarantee add the agent's OS sandbox (Claude Code sandbox, Codex permission profiles) |
-| An agent running as you | it can reach anything your user can, given enough indirection | switching secretgate off from the agent needs your approval (Claude Code) or is refused (Codex, OpenCode); the OS sandbox is the hard boundary |
-| Claude Code failed tool calls | the output of a failed call cannot be redacted, only withheld by stopping (seen on Claude Code 2.1.263 and 2.1.323) | the turn stops before the request and the session is closed, because its transcript holds the raw output: start a fresh one. A false positive stops the turn too — `secretgate allow` the value, or pause with `/secretgate off` before running such a command. The hook behind it (`PostToolBatch`) is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
+| Claude Code `@file` mentions | inlined without firing tool hooks | the prompt hook checks every `@path` in the prompt: a sensitive file (`@.env`, `@server.pem`, `@credentials.json`; test fixtures exempt) is inlined into the prompt's masked copy with every value masked (a line it does not understand is masked whole; only blank lines, comments and structure stay), and with a scope an out-of-scope one is withheld from it; the prompt is held back and that copy resent. Several large mentions share one time budget and 2 MB in all: past that, a mention is withheld. No `permissions.deny` rules are installed any more (they made Claude Code refuse reads secretgate now masks): `init` removes the ones older versions added |
+| Shell commands are analysed, not sandboxed | what a program computes at run time (`$(…)` output, variables, `python -c`, a script's own `open()`) is invisible to any static check | quotes, `$'…'`, heredocs, brace lists and sequences, globs, `x/../y`, wrappers (`sudo -u`, `env -C`, `timeout`…), `bash -c '…' a0 a1`, scripts fed to a shell on stdin, `git -C`, and every `cd` (a `cd` that may fail keeps both directories) are resolved; a word that cannot be resolved is still checked by name (`$DIR/.env` is a `.env`); nothing stops a rename: once a sensitive file is copied or moved to an ordinary name (`cp`, `mv`, `ln`, or a program), a later read of it is redacted by the rules only, not in sensitive mode; recursive readers (`grep -r`, `rg`, `tar c`, `find -exec cat`) are checked against the files really below them (`rg` skipping hidden and `.gitignore`d ones, as it does), and past 20,000 entries their whole output is masked in sensitive mode; `"bash": "strict"` withholds the output of what cannot be checked; for a hard guarantee add the agent's OS sandbox (Claude Code sandbox, Codex permission profiles) |
+| An agent running as you | it can reach anything your user can, given enough indirection switching secretgate off from the agent is never stopped, only flagged (a warning on Claude Code, a note on OpenCode; `status` leads with a banner while any pause is on): a prompt-injected agent can run `secretgate disable`. The OS sandbox is the hard boundary |
+| Claude Code failed tool calls | the output of a failed call cannot be rewritten by any hook (seen on Claude Code 2.1.263 to 2.1.345) | a Bash call is masked in its own shell in `bypassPermissions` mode, and a sensitive or out-of-scope one in every mode (see [Failed calls](#coverage-per-agent-honest-threat-model)); anything else — an ordinary Bash call outside that mode or one that cannot be wrapped, an MCP error result — reaches the model as printed: `PostToolBatch` warns you (tool and rule, or the sensitive read or scope it broke; never the value), the turn goes on, and the transcript is masked in the background. That hook is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
 | Codex failed/unsupported tool output | `PostToolUse` only fires for successful supported tools; native output rewrite remains unsupported | Bash/apply_patch and successful MCP/local-function results are block-and-replace protected; an MCP result marked as an error can still bypass the post hook |
 | Host prompt history, before the hook runs | Codex and OpenCode save a typed or unwrapped prompt as typed, a few milliseconds before any hook sees it; Claude Code copies it into the session transcript, and OpenCode logs `opencode run`'s command line; OpenCode also keeps its last 50 prompts in memory and rewrites the file from them when it overflows | a background pass (started by the prompt hook, then every prompt, Stop/idle and wrapper exit) masks it in place with placeholders — see [Local prompt history](#local-prompt-history); paste under the wrapper to keep it off disk entirely; Codex users can also set `history.persistence = "none"` |
 | A secret inside a Claude Code thinking block | the API checks a `thinking` block's `signature` (and a `redacted_thinking` block's `data`) when `--resume` or `--continue` sends it back, so masking a byte there would break the session | the transcript scrub leaves those blocks' `thinking`, `signature` and `data` byte for byte; the same value anywhere else in the transcript is still masked, and prompt histories are masked in full |
-| A value pasted alone after typing its key context (e.g. `api_key = "` then paste) | the paste filter sees only the value, so contextual detection happens at submit time; the raw value appears in the composer and, until the hooks scrub it, in the host's prompt history | the prompt hook blocks or auto-resends the masked prompt before it reaches the model; paste the key and value together to mask before the composer |
-| Fragmented paste-start marker | the terminal writes `ESC[200~` in a single write; transport fragmentation into three or more reads with delays after a released Escape can prevent paste recognition, leaving the raw text in the composer | none needed for local terminals; the prompt hook still blocks the prompt before it reaches the model, then the wrapper automatically resends it masked |
-| Nested agent auto-resend | a nested agent launched under the same wrapper and blocked within 5 seconds of your Enter can cause the wrapper to submit a harmless `go` to the foreground conversation | the nested session’s pending prompt is not replayed into the foreground session |
+| A value pasted alone after typing its key context (e.g. `api_key = "` then paste) | the paste filter sees only the value, so contextual detection happens at submit time; the raw value appears in the composer and, until the hooks scrub it, in the host's prompt history | the prompt hook holds the prompt back and the wrapper resends its masked copy, before anything reaches the model; paste the key and value together to mask before the composer |
+| Fragmented paste-start marker | the terminal writes `ESC[200~` in a single write; transport fragmentation into three or more reads with delays after a released Escape can prevent paste recognition, leaving the raw text in the composer | none needed for local terminals; the prompt hook still holds the prompt back before it reaches the model, then the wrapper automatically resends it masked |
+| Nested agent auto-resend | a nested agent launched under the same wrapper and held back while you have typed nothing since your last Enter can cause the wrapper to submit a harmless `go` to the foreground conversation | the nested session’s pending prompt is not replayed into the foreground session; with no Enter in between, the wrapper resends at most once every 3 seconds |
+| A typed prompt that is exactly a well-formed `<task-notification>` | the hook is not told who wrote a prompt; one shaped as Claude Code writes its notifications goes through unmasked (a warning names the rule) | type it any other way — text around it, a missing `<task-id>` — and it is masked like any prompt |
 | Codex local telemetry/logs | block-and-replace changes the model-visible result, not Codex's local logging copy | the raw result stays local; protect access to Codex logs and telemetry configuration |
 | Low-entropy secrets (`password: hunter2`) | indistinguishable from prose without huge false positives | catches strong/quoted passwords; use a real password manager |
 | Values the text itself declares public | a value whose own name says "public key" and names no credential (`public_key_pwd` is still flagged); a "value" that is its own variable name; a whole Stripe `pk_live_`/`pk_test_` key under a name that says public or publishable; a GitHub token with one character eight times in a row | dropped only where the text makes it certain. What a value merely looks like (dictionary words, a masked middle, an `EXAMPLE` suffix) or is used for (a cache key, a fingerprint) never exempts it: a false redaction is restored locally, a miss is a leak ([measurement](https://github.com/maxgfr/skycmd/blob/main/docs/secretgate-model-comparison.md)) |
@@ -172,9 +219,8 @@ past the agent's timeout (which would otherwise fail open).
 | Secrets already in context before install | a conversation already sent is not rewritten (`init` does scrub the local prompt history, Claude Code transcripts and OpenCode logs; over many transcripts it says how long that will take first, about 2 MB/s) | start a fresh session |
 | A disabled run (see below) | you asked for it — nothing is scanned while it lasts | pauses expire on their own (60 min default, 24 h at most for a session pause), `status` leads with a banner, and no in-repo file can trigger one |
 
-> A blocked prompt is never sent to the LLM. Secretgate asks Claude Code to
-> suppress the original prompt when offering a masked copy. Other
-> block paths or hosts that do not honor suppression may still echo your
+> A held-back prompt is never sent to the LLM. Secretgate asks Claude Code to
+> suppress the original prompt when offering a masked copy. Hosts that do not honor suppression may still echo your
 > `Original prompt:` in the **local** terminal or headless output
 > (`claude -p --output-format json`, `result` field), so treat that output as
 > sensitive before piping it to other systems.
@@ -189,7 +235,7 @@ asked:
 
 | Agent | File | Pass started by |
 |---|---|---|
-| Claude Code | `history.jsonl` in `CLAUDE_CONFIG_DIR` (default `~/.claude`) | prompt hook and Stop hook (Claude Code itself never saves a blocked or masked prompt raw) |
+| Claude Code | `history.jsonl` in `CLAUDE_CONFIG_DIR` (default `~/.claude`) | prompt hook and Stop hook (Claude Code itself never saves a held-back or masked prompt raw) |
 | Claude Code | the session transcript, `projects/<project>/<session>.jsonl` in `CLAUDE_CONFIG_DIR`: Claude Code 2.1.345 copies every prompt into it (a `queue-operation` record) **before** the prompt hook runs, even one the hook then blocks (`claude -p "<prompt>"` included) | prompt hook and Stop hook, which queue that session's transcript for the pass; `scrub-history` and `init` go over every transcript, subagents' (`<session>/subagents/agent-*.jsonl`) included (past 64 MiB of transcripts, `init` leaves them to a [background sweep](#the-transcript-sweep)) |
 | Codex | `$CODEX_HOME/history.jsonl` (default `~/.codex`) | prompt hook and Stop hook |
 | OpenCode | `prompt-history.jsonl` and `prompt-stash.jsonl` in `$XDG_STATE_HOME/opencode` (default `~/.local/state`) | plugin, just after each prompt and when the session goes idle |
@@ -398,8 +444,8 @@ sweep.
 
 ## Paste firewall (`secretgate run`)
 
-For a one-step paste instead of the prompt hook's block-and-`go` flow, launch
-the agent through Secretgate:
+For a one-step paste, with no prompt held back, launch the agent through
+Secretgate (`init` wires this for you):
 
 ```bash
 secretgate run claude
@@ -410,16 +456,19 @@ secretgate run opencode
 The wrapper sits between your terminal and the agent. It forwards keystrokes
 normally, but buffers bracketed pastes and replaces detected secrets with the
 vault's `SECRETGATE_…` placeholders before the agent receives the paste. Clean
-pastes are unchanged; an oversized (over 4 MiB), incomplete or unscannable
-paste is dropped with a bell. Arguments and piped stdin are masked too, so
+pastes are unchanged. A paste over 4 MiB is not dropped: it goes out masked a
+window at a time, each window ending on a line break or a space (never inside
+a PEM block). What the rules cannot cover in one pass is scanned in smaller
+windows; what even those leave unscanned is left out, a note in its place,
+never forwarded as it came. Arguments and piped stdin are masked too, so
 headless commands such as `claude -p` and `codex exec` get the masked text.
 An unterminated paste is discarded; the wrapper recovers at the closing
 marker or when you press Ctrl-C. A paste that stalls for three seconds is
 dropped; silence never releases the remaining paste bytes.
 A paste containing `[allow-secret]` is forwarded unmasked, just like the
-typed one-off bypass.
+typed one-off bypass (a paste of up to 4 MiB: a longer one is masked).
 
-Non-TTY stdin is buffered to EOF (up to 4 MiB) and scanned as a whole.
+Non-TTY stdin is buffered to EOF and masked the same way, in 4 MiB windows.
 With non-TTY stdin, machine protocol modes pass stdin through untouched
 (regardless of executable name): `--input-format stream-json` (or
 `--input-format=stream-json`), or any argument equal to `app-server`,
@@ -430,13 +479,18 @@ stdout and stderr share the terminal output.
 
 Keep the hooks installed: they restore placeholders when the agent writes files.
 
-To install hooks for detected agents and wire their commands automatically:
+`secretgate init` wires these wrappers by default (`--no-shell` skips them),
+and so does `install --all`:
 
 ```bash
-secretgate init --shell    # install --shell wires only the wrappers
-# or install all three agents and shell wrappers together:
-secretgate init --all --shell
+secretgate init            # the detected agents, and the shell wrappers
+secretgate init --no-shell # the agents only
+secretgate install --shell # the wrappers only
 ```
+
+Without zsh or bash, or without Bun or the standalone binary to run the paste
+filter, `init` still installs the agents and says in one line that the shell
+is not wired: a prompt held back for a secret then waits for a typed `go`.
 
 This appends an idempotent block to your `~/.zshrc` or `~/.bashrc` (based on
 `$SHELL`; override with `--rc <path>`). Open a new shell to load the wrappers.
@@ -451,11 +505,14 @@ login startup file; the installer warns if they do not. `secretgate uninstall --
 removes the block; restart your shell afterwards.
 
 Under `secretgate run`, nothing to do: pasted keys are masked before the agent
-sees them; a typed key is blocked and its masked copy is resent automatically
-(Claude Code and Codex); if nothing happens, type `go`. OpenCode redacts typed keys in place. Without the
-wrapper, clear any restored prompt input before typing `go` or `.`.
-For multi-line typed Claude Code prompts the hook offers manual resend instead: the host
-may restore multiple composer lines and clearing only one is not safe.
+sees them; a typed key is held back and its masked copy is resent automatically
+(Claude Code and Codex), multi-line prompts included: Claude Code puts the held-back
+prompt back in its input box, and the wrapper erases all of it (the hook tells it
+the prompt's length) before it types `go` — once the hook signals, however long
+it took, as long as nothing was typed since the Enter. If nothing happens, type
+`go`.
+OpenCode redacts typed keys in place. Without the wrapper, clear any restored
+prompt input before typing `go` or `.`.
 
 Limits: images and clipboard contents read directly by the agent are not seen.
 Interactive paste masking needs the standalone Bun-compiled binary or the
@@ -491,7 +548,7 @@ Narrowest fix first:
 5. one-off prompt bypass: include `[allow-secret]` in the prompt. On OpenCode
    it exempts what you typed, never a file attached to the prompt. Claude Code
    and Codex inline `@file` mentions themselves: there the tag also lets a
-   sensitive `@file` through, as the block message says
+   sensitive `@file` through unmasked, as the hook's message says
 6. whole firewall off for one run: type `/secretgate off` (see below)
 
 Projects can commit shared entries in `.secretgate.json`:
@@ -540,8 +597,10 @@ secretgate enable                 # back on   (--all clears every pause)
 If the **agent** runs `secretgate disable` (or `allow`, `trust`, `uninstall`,
 or changes `~/.secretgate/`, `.secretgate.json` or its own hook settings — with an
 editor, a redirection, `sed -i`, `perl -pi`, `dd of=`…),
-Claude Code asks you first; Codex and OpenCode cannot ask from a hook, so they
-refuse and tell you to run it yourself — or to type `/secretgate off`.
+the call runs: secretgate never stops the agent. Claude Code shows you a
+warning, OpenCode adds a note to the call's result, and Codex has no way to show
+one from a hook; any pause it set leads `secretgate status`. If you did not ask
+for it, run `secretgate enable`.
 
 `secretgate disable` with no flag pauses the **agent session** running in this
 directory — another session in the same repo stays protected. Run it from the
@@ -597,44 +656,49 @@ to the model. Declare it in the project's `.secretgate.json`:
 - **Paths are resolved first**: `~`, `~+`, `..`, symlinks (a link in `src/`
   pointing at `secret/` is out), `/var` vs `/private/var`, and case on
   macOS/Windows.
+- **What happens**: nothing is refused. A call that reaches outside the scope
+  runs; what it would show the model (a read, a listing, a search, a shell
+  command's output) is withheld, a note in its place, and an edit or a write —
+  done by the time its output comes back — is flagged to you.
 - **What is checked**:
   - reads, edits and writes (Read/Edit/Write/MultiEdit/NotebookEdit/`apply_patch`,
     MCP tools naming existing paths, including move/copy `source`/`destination`);
   - listings: a directory leading to allowed paths may be listed, and `cd`
     targets are checked the same way;
-  - Glob/Grep: refused on an unrelated root, results filtered otherwise
+  - Glob/Grep: output withheld on an unrelated root, results filtered otherwise
     (Glob lists, grep lines, directory trees);
   - every path of every shell command — redirections, globs, `$'…'`,
     `git show HEAD:path`, and `bash -c '…'` scripts, which are analysed in place;
   - recursive readers (`grep -r`, `rg`, `find`, `ls -R`, `tree`, `tar c`,
     `git diff`/`show`/`log -p` without pathspec — judged on the whole
     repository, not just the current directory) against the files actually
-    below their target: refused only if one of them is out of scope, with a
+    below their target: withheld only if one of them is out of scope, with a
     hint naming a directory that is fully in scope;
   - a `cd` that may fail (`cd x; …`, `cd x || …`) leaves both directories
-    possible, and a `cd` that cannot be resolved makes the command fail closed;
-  - `@path` mentions in the prompt (Claude Code/Codex block the prompt,
-    OpenCode removes the attachment). `@docs team` is prose; a directory
+    possible, and a `cd` that cannot be resolved withholds the command's output;
+  - `@path` mentions in the prompt (Claude Code/Codex withhold the file from
+    the prompt's masked copy, OpenCode removes the attachment). `@docs team` is prose; a directory
     mention is written `@docs/`.
 - **Normal project work keeps working** in the default `"bash": "paths"` mode:
   project-wide tools that take a directory (`tsc -p .`, `biome check .`,
   `go test ./...`) count as listings, and a program an interpreter runs
   (`node node_modules/x/cli.js`, `python tools/gen.py`) is executed, not
   printed. `"bash": "strict"` treats both as full reads, and additionally
-  refuses what cannot be checked statically: `$(…)`, backticks, variables,
+  withholds the output of what cannot be checked statically: `$(…)`, backticks, variables,
   `eval`, `python -c`, `node -e`, `xargs`, `find -exec`…
-- **The fence cannot be moved from inside**: while a scope is active, any
-  `.secretgate.json`, `.claude/settings*.json`, Codex and OpenCode
-  configuration and secretgate's own state are read-only for the agent. The
-  policy stays readable (`cat .secretgate.json`), and secretgate's own CLI
-  (`secretgate scope`, `status`) always runs.
+- **Moving the fence is flagged**: an agent editing any `.secretgate.json`,
+  `.claude/settings*.json`, Codex or OpenCode configuration or secretgate's own
+  state gets a warning to you, not a refusal (see the tamper note under
+  [Turning it off](#turning-it-off-for-one-run)). The policy stays readable
+  (`cat .secretgate.json`), and secretgate's own CLI (`secretgate scope`,
+  `status`) always runs.
 - **A pause keeps the scope** (it switches off secret scanning, not the
   boundary): lift it with `secretgate disable --scope` or `/secretgate off
   scope`, or edit `.secretgate.json` yourself.
 - **An invalid `.secretgate.json`** (broken JSON, `"allow": "src/**"`, unknown
-  keys in `scope`…) makes every tool call fail closed — except reading and
-  editing that file (the edit asks for your approval) — until it is fixed: it
-  might have held a scope.
+  keys in `scope`…) brings a warning on every prompt, and until it is fixed
+  every tool call's output is masked in sensitive mode (reading and editing
+  that file excepted): it might have held a scope.
 
 `secretgate scope` prints the effective scope; `secretgate scope check <path…>`
 exits 1 if any path is outside it (handy in scripts and CI).
@@ -642,7 +706,7 @@ exits 1 if any path is outside it (handy in scripts and CI).
 Compared with the agents' own `permissions.deny`: one file for three agents,
 an allow-list rather than a deny-list, and it also covers shell commands, search
 results and `@mentions`. It is still a static check of what the agent asks to
-do, not an OS sandbox — pair it with the agent's sandbox when you need a hard
+do, never enforced by refusing — pair it with the agent's sandbox when you need a hard
 guarantee.
 
 ## Commands
@@ -650,7 +714,7 @@ guarantee.
 ```
 secretgate init       Install for the agents on this machine + verify the firewall fires
 secretgate install    --claude-code|--codex|--opencode|--all [--project]
-secretgate uninstall  (same flags — removes exactly what install added)
+secretgate uninstall  (same flags — removes exactly what install added; --purge [--yes] [--dry-run]: every trace, vault included)
 secretgate status     doctor: wiring, engines, vault health, limitations
 secretgate scan       <file|dir|-> [--json] [--exclude <glob>] [--no-gitleaks]   exit 1 on findings
 secretgate pipe       stdin -> stdout, secrets redacted
@@ -672,6 +736,47 @@ Environment: `SECRETGATE_HOME` (state dir, default `~/.secretgate`),
 `SECRETGATE_CLAUDE_CODE_VERSION` (the Claude Code version `init` and `status`
 should assume when `claude --version` cannot be run from their shell).
 
+### Uninstall completely
+
+`secretgate uninstall --all` takes out the hooks, the OpenCode plugin and the
+shell wrapper, and keeps the vault. To leave no trace of secretgate at all:
+
+```bash
+secretgate uninstall --purge --dry-run   # what would go; nothing changes
+secretgate uninstall --purge             # asks before it deletes the vault
+```
+
+`--purge` first stops the background history scrubbers (and keeps new ones
+from starting), then runs `uninstall --all` plus this project's
+`.claude/settings.json`, and removes:
+
+- the `*.secretgate-backup-*` copies next to the files it edited (Claude Code
+  settings, Codex `hooks.json` and `config.toml`, OpenCode config), and Codex's
+  `hooks.json` when nothing else is left in it;
+- in Codex's `config.toml`, its `hooks = true # secretgate` line, and the
+  `[projects."…"]` trust of its own temporary check directories
+  (`secretgate-verify-…` under the system temp directory) that no longer exist
+  — never a checkout of yours, even one that is not reachable right now;
+- the skill `npx skills add` installed: every `secretgate` skill directory
+  whose `SKILL.md` says `name: secretgate` (`~/.agents/skills`,
+  `~/.claude/skills`, `~/.codex/skills`, `~/.continue/skills`, … and the
+  project's), the links to it, and its entry in the skills lock;
+- `~/.secretgate` (or `$SECRETGATE_HOME`), the vault included.
+
+The vault maps every placeholder to its real value: once it is deleted, a
+placeholder already written (in a file, a transcript, a history) can never be
+restored. On a terminal `--purge` asks you to type `purge` first; elsewhere it
+needs `--yes`, and without it keeps the home (everything else still goes). A
+home that holds files secretgate does not know (OS litter such as `.DS_Store`
+aside) is left whole. It only stops a scrubber whose lock it still refreshes
+and whose command line is a scrubber's; a lock holder it cannot stop (an
+OpenCode doing its scrub in its own process) keeps the home until you quit it
+and run `--purge` again. It never removes anything through a link (a skills
+directory linked to a checkout is reported and left alone), and ends with a
+check of anything still naming secretgate. Restart any running agent session
+afterwards: a plugin or hook it already loaded outlives the uninstall. It does not remove the program itself: with
+Homebrew, finish with `brew uninstall secretgate`.
+
 ## How it's validated
 
 - 450+ tests incl. per-event hook replays for all three hosts, the shell
@@ -682,11 +787,11 @@ should assume when `claude --version` cannot be run from their shell).
   payloads and requires the JS engine to find everything gitleaks finds
   (machine check on the Go→JS regex conversion).
 - A **`skills-install` CI job**: `npx skills add` → run the bundle's `install`
-  → adapters installed → a secret-bearing prompt is actually blocked (the whole
+  → adapters installed → a secret-bearing prompt is actually held back (the whole
   no-npm distribution path).
 - A **`binary-smoke` CI job** (Linux and macOS): compile the standalone binary,
   `init --all` in a throwaway home, and require every hook to run the pinned
-  binary and block a secret with no `node` on `PATH`.
+  binary and hold back a secret with no `node` on `PATH`.
 - A **self-scan CI job**: secretgate scans its own repo → 0 findings.
 - The rules' own **false positives on 8,823 real files** with no secret:
   40, then 21 once the rules drop what the text itself makes certain is public
@@ -719,8 +824,8 @@ building, use `bun tests/e2e/paste-agents.mjs codex`.
 and defaults to `claude-fable-5-1` (`SECRETGATE_TEST_MODEL` overrides it). This
 service test complements the deterministic request-capture tests.
 
-Clean hooks are silent. Path exceptions lift Secretgate's read denial while
-keeping output redaction; the agent's own permissions can still deny access.
+Clean hooks are silent. Path exceptions lift sensitive mode for a file while
+keeping the rules' redaction; the agent's own permissions can still deny access.
 OpenCode also scans tool history before model conversion, including restored
 write arguments and errors. Disabling protection intentionally skips this scan.
 

@@ -8,7 +8,8 @@ import { isSecretgateHook } from "./hook-marker.js";
 import { assertWithin, canonicalize, type EditReport, editJsonFile, SettingsParseError } from "./json-merge.js";
 import {
   assertSafeTomlEdit,
-  configUsesHooksFeature,
+  configDefinesHooks,
+  configHasPlugins,
   disableHooksFeature,
   enableHooksFeature,
   type HookTrustEntry,
@@ -226,6 +227,21 @@ export function installCodex({ codexDir, command }: { codexDir: string; command:
   };
 }
 
+// Is a hook handler left in hooks.json (an event emptied of them, `"Stop": []`, holds none)?
+// A shape this does not know counts as one.
+function hasHandlers(hooks: HooksRoot["hooks"] | undefined): boolean {
+  if (hooks === undefined) return false;
+  if (hooks === null || typeof hooks !== "object") return true;
+  return Object.values(hooks as Record<string, unknown>).some(
+    (groups) =>
+      !Array.isArray(groups) ||
+      groups.some((group) => {
+        const handlers = (group as HookGroup | null)?.hooks;
+        return !Array.isArray(handlers) || handlers.length > 0;
+      }),
+  );
+}
+
 export function uninstallCodex({ codexDir }: { codexDir: string }): { hooks: EditReport; configChanged: boolean } {
   const within = codexTree(codexDir);
   const hooksPath = existsSync(codexDir) ? join(realpathSync(codexDir), "hooks.json") : resolve(codexDir, "hooks.json");
@@ -258,10 +274,13 @@ export function uninstallCodex({ codexDir }: { codexDir: string }): { hooks: Edi
     const carried = moveHookTrust(removed.content, moves);
     const stale = staleTrust(carried.content, hooksPath, mine, []);
     const pruned = removeHookTrust(carried.content, stale);
-    // The shared feature gate also enables foreign/inline/plugin hooks.
-    const remaining = (planned as HooksRoot).hooks;
-    const foreignHooks = remaining !== undefined && Object.keys(remaining).length > 0;
-    next = foreignHooks || configUsesHooksFeature(pruned.content) ? pruned.content : disableHooksFeature(pruned.content).content;
+    // The shared feature gate also enables foreign and inline hooks: it stays
+    // while one is left. Plugins may carry hooks too, but the gate was not
+    // theirs: then only what secretgate marked as its own goes (its
+    // `hooks = true # secretgate` line), and a managed block Codex wrote more
+    // settings into stays.
+    if (hasHandlers((planned as HooksRoot).hooks) || configDefinesHooks(pruned.content)) next = pruned.content;
+    else next = disableHooksFeature(pruned.content, { markedOnly: configHasPlugins(pruned.content) }).content;
     assertSafeTomlEdit(current, next, [...trustKeys, ...moves.keys(), ...moves.values(), ...stale]);
   }
 

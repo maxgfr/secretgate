@@ -230,18 +230,19 @@ describe("old batch records", () => {
 
 describe("the guarded commands, run by an agent", () => {
   const pre = (command: string) => JSON.stringify({ session_id: "s1", cwd: "/tmp", tool_name: "Bash", tool_input: { command } });
-  it("Claude Code asks, Codex refuses, OpenCode refuses", async () => {
+  it("Claude Code warns, Codex and OpenCode let it run: the agent is never stopped", async () => {
     for (const command of ["secretgate verifier off", "secretgate verifier on", "secretgate verifier fetch"]) {
-      expect(JSON.parse((await handleClaudeCode("pre-tool-use", pre(command))).stdout).hookSpecificOutput.permissionDecision).toBe("ask");
-      expect(JSON.parse((await handleCodex("pre-tool-use", pre(command))).stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+      const cc = JSON.parse((await handleClaudeCode("pre-tool-use", pre(command))).stdout);
+      expect(cc.hookSpecificOutput?.permissionDecision).toBeUndefined();
+      expect(cc.systemMessage).toMatch(/changes what secretgate protects/);
+      // Codex has no systemMessage: a warning is silent there.
+      expect((await handleCodex("pre-tool-use", pre(command))).stdout).toBe("");
     }
     const hooks: Record<string, (e: unknown) => Promise<void>> = {};
     const register = async (name: string, cb: (e: unknown) => Promise<void>) => {
       hooks[name] = cb;
     };
     await SecretgatePlugin.setup({ location: { directory: home }, session: { hook: register, get: async () => ({}) }, tool: { hook: register } } as never);
-    await expect(hooks["execute.before"]!({ tool: "shell", sessionID: "oc", input: { command: "secretgate verifier off" } })).rejects.toThrow(
-      /run it yourself/,
-    );
+    await expect(hooks["execute.before"]!({ tool: "shell", sessionID: "oc", input: { command: "secretgate verifier off" } })).resolves.toBeUndefined();
   });
 });

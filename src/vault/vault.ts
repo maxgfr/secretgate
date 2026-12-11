@@ -1,6 +1,6 @@
 import { randomBytes, webcrypto } from "node:crypto";
 import { decrypt, encrypt } from "pqbox";
-import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
@@ -45,6 +45,8 @@ export function defaultVaultHome(): string {
 
 const LOCK_WAIT_MS = 3000;
 const LOCK_STALE_MS = 10_000;
+/** How long an uninstall's tombstone holds (as history/agents.ts reads it). */
+const TOMBSTONE_MAX_MS = 60 * 60_000;
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
 // Hooks run as separate processes, several at once when tool calls overlap.
@@ -92,7 +94,14 @@ export class Vault {
     this.vaultPath = join(home, "vault.json");
   }
 
+  // While `uninstall --purge` removes the home (its tombstone, `<home>.uninstalling`,
+  // is there), a vault never makes it again: a plugin already loaded in a running
+  // OpenCode, or a hook already started, would otherwise bring the home back.
   private ensureHome(): void {
+    if (!existsSync(this.home)) {
+      const tombstone = lstatSync(`${this.home.replace(/[\\/]+$/, "")}.uninstalling`, { throwIfNoEntry: false });
+      if (tombstone && Date.now() - tombstone.mtimeMs < TOMBSTONE_MAX_MS) throw new Error("secretgate is being uninstalled");
+    }
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
   }
 

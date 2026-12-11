@@ -38,6 +38,8 @@ export interface ScopeConfig {
 export interface SecretgateConfig {
   /** restore placeholders inside Bash commands (exfiltration risk) — default false */
   restoreBash: boolean;
+  /** pipe a Bash call's stdout/stderr through `secretgate mask-stream` in its own shell — default true */
+  maskBashOutput: boolean;
   /** run the gitleaks binary as a second engine in `scan` when installed */
   hybrid: "auto" | "off";
   /** What the hooks honor: the user's allowlist + TRUSTED project allowlists. */
@@ -205,6 +207,7 @@ export function loadConfig(cwd?: string): SecretgateConfig {
 
   return {
     restoreBash: base.restoreBash === true,
+    maskBashOutput: base.maskBashOutput !== false,
     hybrid: base.hybrid === "off" ? "off" : "auto",
     // Only the user's own config.json: a repository cannot switch it on or off.
     verifier: readVerifierConfig(base.verifier),

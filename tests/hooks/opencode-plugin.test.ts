@@ -90,8 +90,9 @@ describe("prompt — redaction (OpenCode can rewrite, not just block)", () => {
   });
 });
 
-describe("execute.before — deny + restore", () => {
-  const runBefore = (tool: string, input: Record<string, unknown>, sessionID = "oc1") => hooks["execute.before"]!({ tool, sessionID, input });
+describe("execute.before — decide + restore (never refuse)", () => {
+  const runBefore = (tool: string, input: Record<string, unknown>, sessionID = "oc1", id?: string) =>
+    hooks["execute.before"]!({ tool, sessionID, input, ...(id ? { id } : {}) });
 
   it("restores the actual OpenCode apply_patch input", async () => {
     const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
@@ -108,16 +109,23 @@ describe("execute.before — deny + restore", () => {
     expect(JSON.stringify(result)).not.toContain(FAKE.githubPat);
   });
 
-  it("throws on reading a sensitive file", async () => {
-    await expect(runBefore("read", { path: "/proj/.env" })).rejects.toThrow(/sensitive/);
+  it("lets a sensitive read run, and masks every value of its result", async () => {
+    const input = { path: "/proj/.env" };
+    await expect(runBefore("read", input, "oc1", "call_env")).resolves.toBeUndefined();
+    const result = shellResult("DB_PASSWORD=postgres\nPORT=5432\n");
+    await hooks["execute.after"]!({ tool: "read", sessionID: "oc1", id: "call_env", status: "completed", input, result });
+    expect(result.content[0].type).toBe("text");
+    expect(result.content[0].text).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}\n$/);
+    expect(JSON.stringify(result)).not.toContain("postgres");
+    expect(JSON.stringify(result)).not.toContain("5432");
   });
 
   it("allows reading .env.example", async () => {
     await expect(runBefore("read", { path: "/proj/.env.example" })).resolves.toBeUndefined();
   });
 
-  it("throws on a shell command touching a sensitive path", async () => {
-    await expect(runBefore("shell", { command: "cat ~/.ssh/id_rsa" })).rejects.toThrow(/sensitive/);
+  it("lets a shell command touching a sensitive path run", async () => {
+    await expect(runBefore("shell", { command: "cat ~/.ssh/id_rsa" })).resolves.toBeUndefined();
   });
 
   it("restores placeholders by mutating input PROPERTIES (same object)", async () => {
@@ -144,11 +152,13 @@ describe("MCP results", () => {
     expect(JSON.stringify(result).includes(FAKE.githubPat)).toBe(false);
   });
 
-  it("withholds oversized output rather than stalling the server", async () => {
+  it("scans oversized output in windows rather than stalling the server or refusing it", async () => {
     const result: any = { content: [{ type: "text", text: "x".repeat(2 * 1024 * 1024 + 1) + FAKE.githubPat }], metadata: { token: FAKE.githubPat } };
     await runAfter("mcp_test", {}, result);
     expect(JSON.stringify(result).includes(FAKE.githubPat)).toBe(false);
-    expect(JSON.stringify(result)).toContain("withheld");
+    expect(result.content[0].type).toBe("text");
+    expect(result.content[0].text.startsWith("xxxx")).toBe(true);
+    expect(result.metadata.token).toMatch(/^SECRETGATE_/);
   });
 });
 
@@ -244,12 +254,32 @@ describe("scope + conversational off switch (OpenCode)", () => {
     return prompt;
   };
 
-  it("refuses tools outside the scope (read, shell, patch)", async () => {
-    const runBefore = (tool: string, input: unknown) => oc["execute.before"]!({ tool, sessionID: "o0", input });
-    await expect(runBefore("read", { path: join(proj, "docs/b.md") })).rejects.toThrow(/scope/);
-    await expect(runBefore("shell", { command: "cat docs/b.md" })).rejects.toThrow(/scope/);
-    await expect(runBefore("apply_patch", { patchText: "*** Begin Patch\n*** Add File: docs/x.md\n+x\n*** End Patch" })).rejects.toThrow(/scope/);
-    await expect(runBefore("read", { path: join(proj, "src/a.ts") })).resolves.toBeUndefined();
+  it("withholds the result of tools outside the scope (read, shell), never refusing the call", async () => {
+    const runBefore = (tool: string, input: unknown, id: string) => oc["execute.before"]!({ tool, sessionID: "o0", input, id });
+    const runAfterIn = (tool: string, input: unknown, id: string, result: any) =>
+      oc["execute.after"]!({ tool, sessionID: "o0", status: "completed", input, id, result });
+    for (const [tool, input] of [
+      ["read", { path: join(proj, "docs/b.md") }],
+      ["shell", { command: "cat docs/b.md" }],
+    ] as const) {
+      await expect(runBefore(tool, input, `call_${tool}`)).resolves.toBeUndefined();
+      const result = shellResult("the docs");
+      await runAfterIn(tool, input, `call_${tool}`, result);
+      expect(result.content[0].type, tool).toBe("text");
+      expect(result.content[0].text, tool).toMatch(/^\[secretgate withheld this tool output: .*scope/);
+      expect(JSON.stringify(result), tool).not.toContain("the docs");
+    }
+    // A write outside the scope runs: only a warning, which a plugin cannot show.
+    await expect(runBefore("apply_patch", { patchText: "*** Begin Patch\n*** Add File: docs/x.md\n+x\n*** End Patch" }, "call_patch")).resolves.toBeUndefined();
+    await expect(runBefore("read", { path: join(proj, "src/a.ts") }, "call_in")).resolves.toBeUndefined();
+    const inScope = shellResult("the source");
+    await runAfterIn("read", { path: join(proj, "src/a.ts") }, "call_in", inScope);
+    expect(inScope.content[0].text).toBe("the source");
+  });
+
+  it("withholds an out-of-scope @mention from the typed text instead of refusing the prompt", async () => {
+    const prompt = await ocPrompt("o1", "summarize @docs/b.md and @src/a.ts");
+    expect(prompt.text).toMatch(/^summarize \[secretgate withheld @docs\/b\.md: .*scope.*\] and @src\/a\.ts$/);
   });
 
   it("does not include a contextual credential in the out-of-scope attachment note", async () => {
@@ -315,9 +345,19 @@ describe("OpenCode 2 events", () => {
     expect(new Vault().secretFor(placeholder)).toBe(FAKE.githubPat);
   });
 
-  it("drops sensitive attachments from the draft and notes the removal", async () => {
-    writeFileSync(join(home, ".env"), "TOKEN=1\n");
+  it("replaces a sensitive attachment by its content, every value masked", async () => {
+    writeFileSync(join(home, ".env"), "TOKEN=hunter2-value\nPORT=5432\n");
     const prompt: any = { text: "please read this", files: [{ uri: `file://${home}/.env`, mention: 7 }] };
+    await registered.prompt!({ sessionID: "v2b", prompt });
+    expect(prompt.files).toHaveLength(0);
+    expect(prompt.text).toMatch(/looks sensitive; its content follows, every value masked/);
+    expect(prompt.text).not.toContain("hunter2-value");
+    expect(prompt.text).toMatch(/TOKEN=SECRETGATE_[0-9a-f]{12,16}/);
+  });
+
+  it("drops a sensitive attachment it cannot read, with a note", async () => {
+    mkdirSync(join(home, ".env.d"), { recursive: true });
+    const prompt: any = { text: "please read this", files: [{ uri: `file://${home}/.env.d`, mention: 7 }] };
     await registered.prompt!({ sessionID: "v2b", prompt });
     expect(prompt.files).toHaveLength(0);
     expect(prompt.text).toMatch(/attachment was removed/);
@@ -443,9 +483,14 @@ describe("OpenCode 2 events", () => {
     expect(again).toBeLessThan(Math.max(50, first / 3));
   });
 
-  it("refuses reading .env through the real read input ({path})", async () => {
-    await expect(registered["execute.before"]!({ tool: "read", sessionID: "v2e", input: { path: ".env" } })).rejects.toThrow(/sensitive/);
-    await expect(registered["execute.before"]!({ tool: "shell", sessionID: "v2e", input: { command: "cat ~/.ssh/id_rsa" } })).rejects.toThrow(/sensitive/);
+  it("never refuses a sensitive read through the real read input ({path}): its result is masked", async () => {
+    const input = { path: ".env" };
+    await expect(registered["execute.before"]!({ tool: "read", sessionID: "v2e", id: "toolu_env", input })).resolves.toBeUndefined();
+    await expect(registered["execute.before"]!({ tool: "shell", sessionID: "v2e", input: { command: "cat ~/.ssh/id_rsa" } })).resolves.toBeUndefined();
+    const result: any = { output: { content: "API_HOST=internal.example\n" }, content: [{ type: "text", text: "API_HOST=internal.example\n" }] };
+    await registered["execute.after"]!({ tool: "read", sessionID: "v2e", id: "toolu_env", status: "completed", input, result });
+    expect(result.content[0].text).toMatch(/^API_HOST=SECRETGATE_[0-9a-f]{12,16}\n$/);
+    expect(result.output.content).toMatch(/^API_HOST=SECRETGATE_/);
   });
 
   it("redacts a shell result's content and structured output; failures pass untouched", async () => {
@@ -466,8 +511,20 @@ describe("OpenCode 2 events", () => {
     expect(failed.content[0].text).toContain(FAKE.slackBotToken);
   });
 
-  it("withholds an unscannable result with a notice the model reads, dropping the structured output", async () => {
-    const big = "x".repeat(2 * 1024 * 1024 + 1) + FAKE.githubPat;
+  it("scans a result past the old size cap in windows, its structure kept", async () => {
+    const big = `T=${FAKE.githubPat}\n${"x".repeat(2 * 1024 * 1024 + 1)}`;
+    const result: any = { output: { exit: 0, output: big }, content: [{ type: "text", text: big }], metadata: { exit: 0 } };
+    await registered["execute.after"]!({ tool: "shell", sessionID: "v2e", status: "completed", input: { command: "cat big" }, result });
+    expect(JSON.stringify(result).includes(FAKE.githubPat)).toBe(false);
+    expect(result.content[0]).toEqual({ type: "text", text: expect.stringMatching(/^T=SECRETGATE_[0-9a-f]{12,16}\nx/) });
+    expect(result.output.exit).toBe(0);
+    expect(result.metadata).toEqual({ exit: 0 });
+  });
+
+  it("withholds a result it cannot redact (a storage error) with a notice the model reads, dropping the structured output", async () => {
+    // The vault cannot be written: a secret cannot be replaced by a placeholder.
+    mkdirSync(join(home, "vault.json"), { recursive: true });
+    const big = `T=${FAKE.githubPat}`;
     const result: any = { output: { exit: 0, output: big }, content: [{ type: "text", text: big }], metadata: { exit: 0 } };
     await registered["execute.after"]!({ tool: "shell", sessionID: "v2e", status: "completed", input: { command: "cat big" }, result });
     expect(JSON.stringify(result).includes(FAKE.githubPat)).toBe(false);
@@ -483,10 +540,15 @@ describe("OpenCode 2 events", () => {
     expect(text.output).toMatch(/withheld/);
   });
 
-  it("fails closed on a completed result that is not an object", async () => {
-    await expect(
-      registered["execute.after"]!({ tool: "shell", sessionID: "v2e", status: "completed", input: { command: "cat x" }, result: "raw" }),
-    ).rejects.toThrow(/withheld/);
+  it("screens a text result that is not an object, replacing event.result (OpenCode takes it back)", async () => {
+    const finish = async (result: unknown) => {
+      const event: any = { tool: "shell", sessionID: "v2e", status: "completed", input: { command: "cat x" }, result };
+      await expect(registered["execute.after"]!(event)).resolves.toBeUndefined();
+      return event.result;
+    };
+    expect(await finish("raw")).toBe("raw");
+    expect(await finish(undefined)).toBeUndefined();
+    expect(await finish(`T=${FAKE.githubPat}`)).toMatch(/^T=SECRETGATE_[0-9a-f]{12,16}$/);
   });
 
   // Real OpenCode 2.0.26 shapes for `read` of a PNG.
@@ -585,8 +647,221 @@ describe("scope filtering of search results", () => {
   });
 });
 
-it("denies writes to the recorded custom shell rc", async () => {
+// A tamper warning has no user-facing channel in a plugin: the write runs.
+it("never refuses a write to the recorded custom shell rc", async () => {
   const rc = join(home, "custom rc");
   writeFileSync(join(home, "shell-rc.json"), JSON.stringify([rc]));
-  await expect(hooks["execute.before"]!({ tool: "write", sessionID: "oc1", input: { path: rc, content: "test" } })).rejects.toThrow(/configures secretgate/);
+  await expect(hooks["execute.before"]!({ tool: "write", sessionID: "oc1", input: { path: rc, content: "test" } })).resolves.toBeUndefined();
+});
+
+// A throw from an OpenCode hook refuses the prompt or the call: no event,
+// however malformed, and no failure inside secretgate may raise one.
+describe("never throws (OpenCode)", () => {
+  let proj: string;
+  let oc: OpenCodeHooks;
+  const big = "lorem ipsum dolor sit amet\n".repeat(Math.ceil((2 * 1024 * 1024 + 1000) / 27));
+
+  beforeEach(async () => {
+    proj = realpathSync(mkdtempSync(join(tmpdir(), "secretgate-oc-never-")));
+    mkdirSync(join(proj, ".git"));
+    mkdirSync(join(proj, "docs"));
+    writeFileSync(join(proj, ".env"), "DB_PASSWORD=postgres\nPORT=5432\n");
+    writeFileSync(join(proj, "docs", "private.md"), "private notes");
+    writeFileSync(join(proj, ".secretgate.json"), JSON.stringify({ scope: { deny: ["docs/**"], temp: false } }));
+    oc = await openCodeHooks(proj);
+  });
+
+  afterEach(() => rmSync(proj, { recursive: true, force: true }));
+
+  const leaks = (value: unknown, label: string) => {
+    const shown = JSON.stringify(value) ?? "";
+    for (const secret of [FAKE.githubPat, FAKE.awsKeyId, "postgres", "private notes"]) expect(shown, label).not.toContain(secret);
+  };
+
+  it("prompts: every draft is rewritten in place, none refused", async () => {
+    const drafts: Array<[string, unknown]> = [
+      ["typed secret", { text: `deploy with ${FAKE.githubPat}`, files: [] }],
+      ["[allow-secret] on a clean text", { text: "[allow-secret] run the tests", files: [] }],
+      ["@sensitive attachment", { text: "check this", files: [{ uri: `file://${join(proj, ".env")}`, mention: 6 }] }],
+      ["@sensitive attachment that is a directory", { text: "check this", files: [{ uri: `file://${join(proj, ".git")}` }] }],
+      ["@out-of-scope mention", { text: "summarize @docs/private.md", files: [] }],
+      ["@out-of-scope attachment", { text: "summarize", files: [{ uri: `file://${join(proj, "docs", "private.md")}` }] }],
+      ["oversized prompt", { text: `${FAKE.githubPat}\n${big}`, files: [] }],
+      ["host notification", { text: `<task-notification>\nfound ${FAKE.githubPat}\n</task-notification>`, files: [] }],
+      ["off switch", { text: "/secretgate off", files: [] }],
+      ["text not a string", { text: 42 }],
+      ["files not an array", { text: `x ${FAKE.githubPat}`, files: "nope" }],
+      ["malformed files", { text: `x ${FAKE.githubPat}`, files: [null, 5, { uri: 7 }, { uri: "file://%zz" }, { uri: "data:text/plain,hi" }] }],
+      ["no prompt", undefined],
+      ["prompt is null", null],
+    ];
+    // One session each: the off switch pauses its own.
+    for (const [label, prompt] of drafts) {
+      const event = { sessionID: `oc-${label}`, prompt };
+      await expect(oc.prompt!(event), label).resolves.toBeUndefined();
+      leaks(event, label);
+    }
+    for (const event of [undefined, null, 7, "text", {}]) await expect(oc.prompt!(event), String(event)).resolves.toBeUndefined();
+  });
+
+  it("prompts: a vault that cannot be written withholds the text instead of refusing it", async () => {
+    mkdirSync(join(home, "vault.json"), { recursive: true });
+    const prompt: any = { text: `deploy with ${FAKE.githubPat}`, files: [{ uri: `file://${join(proj, ".env")}` }] };
+    await expect(oc.prompt!({ sessionID: "oc-never", prompt })).resolves.toBeUndefined();
+    leaks(prompt, "broken vault");
+    expect(prompt.text).toContain("[secretgate withheld");
+  });
+
+  it("prompts: a session lookup that fails is a subsession, not a refusal", async () => {
+    const broken = await openCodeHooks(proj, async () => {
+      throw new Error("no session API");
+    });
+    const prompt: any = { text: "/secretgate off", files: [] };
+    await expect(broken.prompt!({ sessionID: "oc-x", prompt })).resolves.toBeUndefined();
+    expect(prompt.text).toMatch(/ignored an off-switch/);
+    const secret: any = { text: `deploy with ${FAKE.githubPat}`, files: [] };
+    await expect(broken.prompt!({ sessionID: "oc-x", prompt: secret })).resolves.toBeUndefined();
+    leaks(secret, "broken session lookup");
+  });
+
+  it("tool calls: each runs, its result masked, withheld or noted in place", async () => {
+    const calls: Array<[string, string, unknown, string]> = [
+      ["sensitive read", "read", { path: join(proj, ".env") }, "DB_PASSWORD=postgres\nPORT=5432\n"],
+      ["sensitive shell read", "shell", { command: "cat .env" }, "DB_PASSWORD=postgres\n"],
+      ["out-of-scope read", "read", { path: join(proj, "docs", "private.md") }, "private notes"],
+      ["out-of-scope shell", "shell", { command: "cat docs/private.md" }, "private notes"],
+      ["out-of-scope write", "write", { path: join(proj, "docs", "x.md"), content: "x" }, "written"],
+      ["tamper: disable", "shell", { command: "secretgate disable" }, "secretgate: disabled"],
+      ["tamper: the policy file", "write", { path: join(proj, ".secretgate.json"), content: "{}" }, "written"],
+      ["secret in output", "shell", { command: "env" }, `T=${FAKE.githubPat}`],
+      ["scan budget overrun", "shell", { command: "cat big" }, `T=${FAKE.githubPat}\n${big}`],
+      ["unknown tool", "mcp_fs_read", { path: join(proj, ".env") }, `T=${FAKE.awsKeyId}`],
+      ["input not an object", "shell", "cat .env", `T=${FAKE.githubPat}`],
+      ["no input", "read", undefined, `T=${FAKE.githubPat}`],
+    ];
+    let n = 0;
+    for (const [label, tool, input, text] of calls) {
+      const id = `call_${n++}`;
+      await expect(oc["execute.before"]!({ tool, sessionID: "oc-never", id, input }), label).resolves.toBeUndefined();
+      const result: any = { output: { exit: 0, output: text }, content: [{ type: "text", text }], metadata: { exit: 0 } };
+      await expect(oc["execute.after"]!({ tool, sessionID: "oc-never", id, status: "completed", input, result }), label).resolves.toBeUndefined();
+      leaks(result, label);
+      expect(result.content[0].type, label).toBe("text");
+    }
+  });
+
+  it("tamper: the call runs, and its output carries a note the model can relay", async () => {
+    const input = { command: "secretgate disable" };
+    await oc["execute.before"]!({ tool: "shell", sessionID: "oc-never", id: "call_t", input });
+    const result = shellResult("secretgate: disabled for 60 minutes");
+    await oc["execute.after"]!({ tool: "shell", sessionID: "oc-never", id: "call_t", status: "completed", input, result });
+    expect(result.content[0].text).toBe("secretgate: disabled for 60 minutes");
+    expect(result.content.at(-1)).toEqual({ type: "text", text: expect.stringMatching(/^\[secretgate: this runs `secretgate disable`.*It was not stopped/) });
+    // Only that call's result: the next one has no note.
+    await oc["execute.before"]!({ tool: "shell", sessionID: "oc-never", id: "call_u", input: { command: "ls" } });
+    const next = shellResult("a b");
+    await oc["execute.after"]!({ tool: "shell", sessionID: "oc-never", id: "call_u", status: "completed", input: { command: "ls" }, result: next });
+    expect(next.content).toEqual([{ type: "text", text: "a b" }]);
+  });
+
+  it("a write outside the scope runs, its output noted", async () => {
+    const input = { path: join(proj, "docs", "x.md"), content: "x" };
+    await oc["execute.before"]!({ tool: "write", sessionID: "oc-never", id: "call_w", input });
+    const result = shellResult("Wrote file successfully.");
+    await oc["execute.after"]!({ tool: "write", sessionID: "oc-never", id: "call_w", status: "completed", input, result });
+    expect(result.content[0].text).toBe("Wrote file successfully.");
+    expect(result.content.at(-1).text).toMatch(/^\[secretgate.*scope/);
+  });
+
+  it("malformed tool events resolve", async () => {
+    const before = oc["execute.before"]!;
+    const after = oc["execute.after"]!;
+    for (const event of [undefined, null, 7, "shell", {}, { tool: 5, input: null }, { tool: "write", input: { path: 3, content: { deep: [null] } } }])
+      await expect(before(event), JSON.stringify(event)).resolves.toBeUndefined();
+    for (const event of [
+      undefined,
+      null,
+      7,
+      {},
+      { status: "completed" },
+      { status: "completed", result: 5 },
+      { status: "completed", result: [FAKE.githubPat] },
+      { status: "error" },
+      { status: "error", error: "boom" },
+      { status: "running", result: { content: [] } },
+    ])
+      await expect(after(event), JSON.stringify(event)).resolves.toBeUndefined();
+  });
+
+  it("a result that cannot be rewritten in place is replaced whole", async () => {
+    const result = Object.freeze({ content: Object.freeze([Object.freeze({ type: "text", text: `T=${FAKE.githubPat}` })]) });
+    const event: any = { tool: "shell", sessionID: "oc-never", status: "completed", input: { command: "env" }, result };
+    await expect(oc["execute.after"]!(event)).resolves.toBeUndefined();
+    leaks(event.result, "frozen result");
+    expect(event.result.content[0].text).toMatch(/withheld/);
+  });
+
+  it("a storage error withholds the result instead of refusing it", async () => {
+    mkdirSync(join(home, "vault.json"), { recursive: true });
+    const input = { path: join(proj, ".env") };
+    await expect(
+      oc["execute.before"]!({ tool: "write", sessionID: "oc-never", id: "call_v", input: { ...input, content: "SECRETGATE_0123456789abcdef" } }),
+    ).resolves.toBeUndefined();
+    await expect(oc["execute.before"]!({ tool: "read", sessionID: "oc-never", id: "call_r", input })).resolves.toBeUndefined();
+    const result = shellResult("DB_PASSWORD=postgres\n");
+    await expect(oc["execute.after"]!({ tool: "read", sessionID: "oc-never", id: "call_r", status: "completed", input, result })).resolves.toBeUndefined();
+    leaks(result, "broken vault");
+  });
+
+  it("a failed call's error is redacted in place, never raised again", async () => {
+    const error = new Error(`auth failed with ${FAKE.githubPat}`) as Error & { metadata?: unknown };
+    error.metadata = { stderr: `token=${FAKE.githubPat}` };
+    const event: any = { tool: "shell", sessionID: "oc-never", status: "error", input: { command: "deploy" }, error };
+    await expect(oc["execute.after"]!(event)).resolves.toBeUndefined();
+    expect(event.error).toBe(error);
+    expect(error.message).toMatch(/^auth failed with SECRETGATE_[0-9a-f]{12,16}$/);
+    leaks(error.metadata, "error metadata");
+  });
+
+  it("history: malformed or unscannable messages resolve, what cannot be scanned withheld", async () => {
+    const frozen = Object.freeze({ type: "text", text: "frozen" });
+    const events: unknown[] = [
+      undefined,
+      null,
+      {},
+      { messages: "nope" },
+      { messages: [null, 5, { content: "x" }, { role: "user", content: [null, 5, frozen, { type: "file", url: 7 }] }] },
+      {
+        sessionID: "oc-never",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: `token ${FAKE.githubPat}` },
+              { type: "file", url: `data:text/plain;base64,${Buffer.from(`K=${FAKE.awsKeyId}`).toString("base64")}` },
+            ],
+          },
+          {
+            role: "tool",
+            content: [{ type: "tool-result", toolCallId: "t1", toolName: "shell", output: { type: "text", value: `${FAKE.githubPat}\n${big}` } }],
+          },
+          { role: "assistant", content: [{ type: "tool-call", toolCallId: "t2", toolName: "shell", input: { command: `echo ${FAKE.githubPat}` } }] },
+        ],
+      },
+    ];
+    for (const event of events) {
+      await expect(oc.context!(event), JSON.stringify(event)?.slice(0, 80)).resolves.toBeUndefined();
+      leaks(event, "history");
+    }
+  });
+
+  it("idle: the hook returns at once, the history pass only scheduled (OpenCode's session loop waits for it)", async () => {
+    const idle = oc["experimental.idle"]! as (event: unknown) => unknown;
+    for (const event of [undefined, null, {}, { sessionID: "oc-never", background: [] }]) {
+      const t0 = performance.now();
+      const returned = idle(event);
+      expect(returned, JSON.stringify(event)).toBeUndefined();
+      expect(performance.now() - t0).toBeLessThan(1_000);
+    }
+  });
 });

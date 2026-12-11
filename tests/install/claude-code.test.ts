@@ -2,7 +2,13 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CC_DENY_RULES, claudeCodeBatchHookWired, claudeCodeTakesBatchHook, installClaudeCode, uninstallClaudeCode } from "../../src/install/claude-code.js";
+import {
+  claudeCodeBatchHookWired,
+  claudeCodeTakesBatchHook,
+  installClaudeCode,
+  RETIRED_DENY_RULES,
+  uninstallClaudeCode,
+} from "../../src/install/claude-code.js";
 import { SettingsLinkError, SettingsParseError } from "../../src/install/json-merge.js";
 
 let dir: string;
@@ -97,7 +103,7 @@ describe("installClaudeCode", () => {
     expect(claudeCodeBatchHookWired(read())).toBe(false);
   });
 
-  it("creates settings.json from scratch with its hook events + deny rules", () => {
+  it("creates settings.json from scratch with its hook events and no deny rule", () => {
     const r = installClaudeCode({ settingsPath, command });
     expect(r.changed).toBe(true);
     const s = read();
@@ -105,7 +111,45 @@ describe("installClaudeCode", () => {
     expect(s.hooks.PreToolUse[0].matcher).toBe("Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|mcp__.*");
     // PostToolUse redacts EVERY tool's output (incl. MCP/custom), so matcher is "*"
     expect(s.hooks.PostToolUse[0].matcher).toBe("*");
-    for (const rule of CC_DENY_RULES) expect(s.permissions.deny).toContain(rule);
+    // A deny rule makes Claude Code refuse the call natively; secretgate never stops the agent.
+    expect(s.permissions).toBeUndefined();
+  });
+
+  it("removes every deny rule an earlier secretgate installed and recorded, and only those", () => {
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [...FORMER, "Read(./private/**)"], defaultMode: "auto" } }));
+    writeFileSync(`${settingsPath}.secretgate-ownership.json`, JSON.stringify({ deny: FORMER }));
+    installClaudeCode({ settingsPath, command });
+    expect(read().permissions).toEqual({ deny: ["Read(./private/**)"], defaultMode: "auto" });
+    expect(JSON.parse(readFileSync(`${settingsPath}.secretgate-ownership.json`, "utf8")).deny).toEqual([]);
+    for (const rule of FORMER) expect(RETIRED_DENY_RULES).toContain(rule);
+  });
+
+  it("drops the permissions object when the rules it removed were all it held", () => {
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: FORMER }, model: "fable" }));
+    writeFileSync(`${settingsPath}.secretgate-ownership.json`, JSON.stringify({ deny: FORMER }));
+    installClaudeCode({ settingsPath, command });
+    const s = read();
+    expect(s.permissions).toBeUndefined();
+    expect(s.model).toBe("fable");
+  });
+
+  it("removes a complete <= 1.4 rule set on init, and the kept-legacy rules a 1.5 – 1.7 upgrade did not record", () => {
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [...LEGACY, "Read(./mine/**)"] } }));
+    installClaudeCode({ settingsPath, command });
+    expect(read().permissions).toEqual({ deny: ["Read(./mine/**)"] });
+
+    const kept = LEGACY.filter((r) => FORMER.includes(r));
+    const addedLater = FORMER.filter((r) => !kept.includes(r));
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [...kept, ...addedLater, "Read(./mine/**)"] } }));
+    writeFileSync(`${settingsPath}.secretgate-ownership.json`, JSON.stringify({ deny: addedLater }));
+    installClaudeCode({ settingsPath, command });
+    expect(read().permissions).toEqual({ deny: ["Read(./mine/**)"] });
+  });
+
+  it("keeps a former rule the user wrote themselves (not recorded, not a complete legacy set)", () => {
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ["Read(**/.env)"] } }));
+    installClaudeCode({ settingsPath, command });
+    expect(read().permissions.deny).toEqual(["Read(**/.env)"]);
   });
 
   it("preserves existing user hooks and permissions", () => {
@@ -135,7 +179,7 @@ describe("installClaudeCode", () => {
     const s = read();
     expect(s.hooks.UserPromptSubmit).toHaveLength(1);
     expect(s.hooks.UserPromptSubmit[0].hooks[0].command).toContain("/new/path/");
-    expect(s.permissions.deny.filter((d: string) => d === CC_DENY_RULES[0])).toHaveLength(1);
+    expect(s.permissions).toBeUndefined();
   });
 
   it("backs up an existing file before the first change", () => {
@@ -299,12 +343,12 @@ describe.runIf(process.platform !== "win32")("installClaudeCode — a link that 
 });
 
 describe("uninstallClaudeCode", () => {
-  it("preserves a preexisting deny even when it is also one of our defaults", () => {
-    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [CC_DENY_RULES[0]] } }));
+  it("preserves a preexisting deny even when it is also one secretgate used to install", () => {
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [FORMER[0]] } }));
     installClaudeCode({ settingsPath, command });
     installClaudeCode({ settingsPath, command });
     uninstallClaudeCode({ settingsPath });
-    expect(read().permissions.deny).toEqual([CC_DENY_RULES[0]]);
+    expect(read().permissions.deny).toEqual([FORMER[0]]);
   });
   it("removes exactly what install added, leaving user config intact", () => {
     writeFileSync(
@@ -338,6 +382,29 @@ describe("uninstallClaudeCode", () => {
     expect(existsSync(settingsPath)).toBe(false);
   });
 });
+
+// The rules secretgate 1.5 – 1.12 installed; it installs none any more.
+const FORMER = [
+  "Read(**/.env)",
+  "Read(**/.env.local)",
+  "Read(**/.env.*.local)",
+  "Read(**/.envrc)",
+  "Read(**/.dev.vars)",
+  "Read(~/.aws/**)",
+  "Read(**/.aws/**)",
+  "Read(~/.ssh/**)",
+  "Read(**/.ssh/**)",
+  "Read(~/.kube/config)",
+  "Read(**/.kube/config)",
+  "Read(**/.netrc)",
+  "Read(**/.npmrc)",
+  "Read(**/.docker/config.json)",
+  "Read(**/.git-credentials)",
+  "Read(**/.pgpass)",
+  "Read(**/.pypirc)",
+  "Read(~/.secretgate/vault.json)",
+  "Read(~/.secretgate/vault.key)",
+];
 
 // Everything secretgate <= 1.4 installed, before it recorded ownership.
 const LEGACY = [
@@ -396,8 +463,8 @@ describe("uninstallClaudeCode — leaves nothing behind", () => {
   });
 
   it("removes the <= 1.4 rules an earlier upgrade left out of its ownership record", () => {
-    const kept = LEGACY.filter((r) => CC_DENY_RULES.includes(r));
-    const addedLater = CC_DENY_RULES.filter((r) => !kept.includes(r));
+    const kept = LEGACY.filter((r) => FORMER.includes(r));
+    const addedLater = FORMER.filter((r) => !kept.includes(r));
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: [...kept, ...addedLater, "Read(./mine/**)"] } }));
     writeFileSync(`${settingsPath}.secretgate-ownership.json`, JSON.stringify({ deny: addedLater }));
     uninstallClaudeCode({ settingsPath });

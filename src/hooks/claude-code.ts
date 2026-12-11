@@ -1,17 +1,41 @@
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { loadConfig, type SecretgateConfig } from "../config.js";
 import { type DisableState, describeDisable, disableState, recordSession } from "../disable.js";
-import { clearPendingPrompt, savePendingPrompt, takePendingPrompt } from "../pending-prompt.js";
+import { ScanBudgetError } from "../engine/scanner.js";
+import { clearPendingPrompt, savePendingPrompt, takePendingCopy, takePendingPrompt } from "../pending-prompt.js";
 import { requestBackgroundScrub } from "../history/agents.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
-import { type RedactResult, redactReason, redactText, redactTextSafely } from "../redact.js";
-import { restorePlaceholders } from "../redact.js";
+import {
+  detectWindows,
+  expandCopies,
+  maskSensitiveText,
+  maskSensitiveValues,
+  type RedactResult,
+  RedactionUnsettledError,
+  redactText,
+  redactTextSafely,
+  redactTextWindowed,
+  restorePlaceholders,
+  WINDOW_CHARS,
+} from "../redact.js";
 import { sensitivePathMatch } from "../paths.js";
-import { filterSearchOutput, promptMentions, promptScopeViolation } from "../scope.js";
-import { Vault } from "../vault/vault.js";
+import { filterSearchOutput, promptMentions, promptScopeViolations } from "../scope.js";
+import { defaultVaultHome, Vault } from "../vault/vault.js";
 import type { Seen } from "../verifier/hook.js";
-import { preToolPolicy } from "./policy.js";
-import { eventRedactor, isAttachmentPayload, isBinaryField, resultScanner, SCAN_CAP, SCAN_DEADLINE_MS, scanDeadlineMs } from "./scan-budget.js";
-import { isStoppedSession, stopSession } from "./stopped-session.js";
+import { type PreDecision, preToolPolicy } from "./policy.js";
+import {
+  eventRedactor,
+  isAttachmentPayload,
+  isBinaryField,
+  resultScanner,
+  SCAN_CAP,
+  SCAN_DEADLINE_MS,
+  scanDeadlineMs,
+  UNSCANNED_PROMPT_NOTICE,
+} from "./scan-budget.js";
+import { isWrapped, maskerCommand, maskerInvocation, wrapBashCommand, wrapShellInput } from "./bash-mask.js";
+import { saveTaskDecision, saveToolDecision, takeToolDecision, taskDecision } from "./tool-decisions.js";
 import { extractToolCall } from "./tool-call.js";
 import { mapStrings } from "./walk.js";
 
@@ -19,6 +43,16 @@ export interface HookResult {
   stdout: string;
   exit: number;
 }
+
+// secretgate never stops the agent. It masks (vault placeholders) or
+// withholds by REPLACING output, and the agent always goes on: no hook here
+// ends a turn or a session, nor refuses a tool call. The one refusal left is a
+// prompt that cannot go as typed — the host can rewrite neither a prompt nor
+// the files it inlines for an @mention: one the user typed with a secret in
+// it, one that mentions a sensitive file with values or a file outside the
+// project scope, one that could not be read or scanned whole. It is held back
+// and a masked copy is sent in its place (the pending-prompt resend, automatic
+// under `secretgate run`). A prompt the host wrote is never held back.
 
 const ALLOW_TAG = "[allow-secret]";
 const isResend = (prompt: string): boolean => /^(go|\.)$/i.test(prompt.trim());
@@ -30,44 +64,139 @@ const PASS: HookResult = { stdout: "", exit: 0 };
 // value is rejected by Claude Code <= 2.1.212.
 export const DEFER: HookResult = { stdout: "{}", exit: 0 };
 
-// Handle scan failures using each host's contract: block prompts, deny calls,
-// replace supported output envelopes, or stop when no safe rewrite is known.
-// Host timeouts and transports outside these hooks remain outside this guard.
-function withholdOutput(reason: string, input?: Record<string, any>, blockFallback = false): HookResult {
-  const notice = `[secretgate withheld this tool output: ${reason}]`;
-  const tool = String(input?.tool_name ?? "");
-  let replacement: unknown;
-  if (tool === "Bash") {
-    replacement = { stdout: notice, stderr: "", interrupted: false, isImage: false };
-  } else if (tool === "Read" && input?.tool_response?.type === "text" && typeof input.tool_response.file?.filePath === "string") {
-    replacement = { type: "text", file: { filePath: input.tool_response.file.filePath, content: notice, numLines: 1, startLine: 1, totalLines: 1 } };
-  } else if (tool.startsWith("mcp__")) {
-    replacement = Array.isArray(input?.tool_response) ? [{ type: "text", text: notice }] : { content: [{ type: "text", text: notice }], isError: true };
+const FAIL_REASON = "secretgate could not scan this safely (invalid input, scan budget or local storage error)";
+
+// Prompts the host writes itself, not the user: a background task's
+// completion. Nobody can retype or resend one, so it is never blocked. Only
+// one as Claude Code writes it (2.1.345) counts: ONE `<task-notification>`
+// element (after an optional `[…]` stamp), `<task-id>` first, then known
+// children one per line, and nothing typed around it. Text that merely starts
+// with the tag (a notification pasted from a log, with a token after it) is a
+// prompt like any other. The hook is not told who wrote a prompt: a user who
+// types a well-formed notification by hand is taken at their word.
+const HOST_NOTIFICATION_CHILDREN = new Set(["task-id", "tool-use-id", "task-type", "output-file", "status", "summary", "result", "usage", "event", "worktree"]);
+const CLOSE_NOTIFICATION = "</task-notification>";
+
+/** Is this prompt one the host generated (not typed by the user)? */
+export function isHostGeneratedPrompt(prompt: string): boolean {
+  const head = /^\s*(?:\[[^\]\n]{1,80}\][ \t]*)?<task-notification>\n/.exec(prompt);
+  if (!head) return false;
+  const whole = prompt.trimEnd();
+  if (!whole.endsWith(CLOSE_NOTIFICATION)) return false;
+  const body = whole.slice(head[0].length, whole.length - CLOSE_NOTIFICATION.length);
+  if (body.includes("<task-notification>") || body.includes(CLOSE_NOTIFICATION)) return false;
+  let at = 0;
+  let children = 0;
+  while (at < body.length) {
+    const open = /^<([a-z][a-z-]*)>/.exec(body.slice(at, at + 64));
+    if (!open || !HOST_NOTIFICATION_CHILDREN.has(open[1]!) || (children === 0 && open[1] !== "task-id")) return false;
+    const close = `</${open[1]}>`;
+    // A result is free text, `</result>` included: it ends at the last one.
+    const end = open[1] === "result" ? body.lastIndexOf(close) : body.indexOf(close, at + open[0].length);
+    if (end < at + open[0].length) return false;
+    at = end + close.length;
+    children++;
+    if (body[at] === "\n") at++;
+    else if (at < body.length) return false;
   }
-  if (replacement === undefined && blockFallback) replacement = notice;
-  // Unknown/malformed envelopes cannot safely be replaced with a string:
-  // Claude silently ignores schema-invalid replacements. Stop this turn.
-  if (replacement === undefined) return stopTurn(reason, input?.session_id, "start a fresh session before retrying with smaller output");
-  return {
-    stdout: JSON.stringify({
-      systemMessage: `secretgate: ${reason} — tool output withheld`,
-      hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: replacement },
-    }),
-    exit: 0,
-  };
+  return children > 0;
 }
 
-// Stop the turn before the next model request, and close the session: what
-// could not be withheld stays in its transcript, and a later prompt would send
-// it along.
-function stopTurn(reason: string, session: unknown, advice: string): HookResult {
+// secretgate <= 1.12.1 closed a session for good after an output it could not
+// replace, and kept that in `stopped-sessions/`: every later prompt of the
+// session was refused. Nothing reads it any more; removing it is cheap, and
+// leaves nothing behind that an older pinned hook could still act on.
+function purgeStoppedSessions(): void {
   try {
-    stopSession(session);
+    const dir = join(defaultVaultHome(), "stopped-sessions");
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
   } catch {
-    // Unwritable state dir: still stop THIS turn. Throwing here would crash
-    // the hook with empty stdout, which the host treats as a pass.
+    // Housekeeping: the next hook retries.
   }
-  return { stdout: JSON.stringify({ continue: false, stopReason: `secretgate: ${reason}. Processing stopped; ${advice}.` }), exit: 0 };
+}
+
+const sg = (reason: string): string => (reason.startsWith("secretgate") ? reason : `secretgate: ${reason}`);
+
+// Keys that hold an envelope's structure, not output (a content block's
+// `type`, a Read's `filePath`, an Agent result's `status`): a replaced output
+// keeps them, or the host rejects the envelope — and then ignores it, letting
+// the original through.
+// Enum-typed fields too (Grep's `mode`, a notebook cell's `cellType`): the
+// note is not one of their values.
+const STRUCTURAL_KEYS = new Set([
+  "type",
+  "mimeType",
+  "mime",
+  "media_type",
+  "mediaType",
+  "encoding",
+  "role",
+  "status",
+  "filePath",
+  "file_path",
+  "mode",
+  "cellType",
+  "cell_type",
+  "output_type",
+  "language",
+  "kind",
+  "subtype",
+  "id",
+  "cell_id",
+  "tool_use_id",
+  "agentId",
+  "taskId",
+  "backgroundTaskId",
+]);
+const isStructural = (key: string, v: unknown): boolean => STRUCTURAL_KEYS.has(key) && typeof v === "string" && v.length <= 256;
+
+// The tool's own envelope, every string in it replaced by `notice`: valid for
+// any tool (Agent, WebFetch, MCP, an unknown one) because only values change.
+// Built-in tools whose output shape the notice alone would break (Claude Code
+// then ignores the replacement, and the original goes through) get their own
+// shape: Grep in content mode with the note as its content, Glob with the
+// note as its one name, a Read of an image or a PDF as a text read, a
+// notebook's cell outputs dropped.
+function withheldEnvelope(toolName: string, response: unknown, notice: string, toolInput?: Record<string, any>): unknown {
+  // (Absent: the event was too large to be read whole, cli.ts.)
+  if (typeof response === "string") return notice;
+  if (response !== null && typeof response === "object" && !Array.isArray(response)) {
+    const r = response as Record<string, any>;
+    if (toolName === "Read" && r.type !== "text" && r.type !== "notebook")
+      return {
+        type: "text",
+        file: { filePath: String(r.file?.filePath ?? toolInput?.file_path ?? ""), content: notice, numLines: 1, startLine: 1, totalLines: 1 },
+      };
+  }
+  if (response !== null && typeof response === "object") {
+    const mapped = mapStrings(
+      response,
+      () => notice,
+      (key, v, parent) => isBinaryField(key, v, parent) || isStructural(key, v),
+      (k) => k,
+    ).value as Record<string, any>;
+    if (Array.isArray(mapped)) return mapped;
+    if (toolName === "Grep") return { ...mapped, mode: "content", content: notice, filenames: [], numFiles: 0, numLines: 1 };
+    if (toolName === "Glob") return { ...mapped, filenames: [notice], numFiles: 1, truncated: false };
+    if (toolName === "Read" && mapped.type === "notebook" && Array.isArray(mapped.file?.cells))
+      return { ...mapped, file: { ...mapped.file, cells: mapped.file.cells.map((c: unknown) => (c && typeof c === "object" ? { ...c, outputs: [] } : c)) } };
+    return mapped;
+  }
+  // No response at hand (too large to read whole): the envelopes known by shape.
+  if (toolName === "Bash") return { stdout: notice, stderr: "", interrupted: false, isImage: false };
+  if (toolName.startsWith("mcp__")) return { content: [{ type: "text", text: notice }], isError: true };
+  // A subagent's result is its text content blocks.
+  if (toolName === "Agent" || toolName === "Task") return { status: "completed", content: [{ type: "text", text: notice }] };
+  // Any other tool: the note itself, the text the model reads.
+  return notice;
+}
+
+function withholdOutput(reason: string, input?: Record<string, any>): HookResult {
+  const notice = `[secretgate withheld this tool output: ${reason}]`;
+  return updatedOutput(
+    withheldEnvelope(String(input?.tool_name ?? ""), input?.tool_response, notice, input?.tool_input),
+    `${sg(reason)} — tool output withheld`,
+  );
 }
 
 // Best-effort parse used to resolve the disable state before the guarded block.
@@ -82,21 +211,86 @@ function parseOrUndefined(raw: string): Record<string, any> | undefined {
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 
-/** The fail-closed answer for an event, when the hook itself cannot decide. */
-export function failClosed(event: string, input?: Record<string, any>, blockFallback = false): HookResult {
-  const reason = "secretgate could not scan this safely (invalid input, scan budget or local storage error)";
-  if (event === "user-prompt-submit") return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
-  if (event === "pre-tool-use") return deny(reason);
-  // A batch carries several results and no envelope to replace: stop the turn.
-  if (event === "post-tool-batch") return withholdOutput(reason, { session_id: input?.session_id });
-  return withholdOutput(reason, input, blockFallback);
+/** The answer for an event when the hook itself cannot decide. It never stops the agent. */
+export function failClosed(event: string, input?: Record<string, any>, blockFallback = false, opts: HookOptions = {}): HookResult {
+  switch (event) {
+    case "user-prompt-submit":
+      return promptFailure(input, opts);
+    case "pre-tool-use":
+      // The call runs; its output is masked as sensitive — not a write's:
+      // its output is what the agent wrote.
+      if (input && !writesFiles(input))
+        try {
+          saveToolDecision(input, { action: "mask-output", reason: "secretgate: this call could not be checked before it ran" });
+        } catch {
+          // Its output is still redacted as any other.
+        }
+      return blockFallback ? PASS : DEFER;
+    case "post-tool-use":
+      return withholdOutput(FAIL_REASON, input);
+    case "post-tool-batch":
+      return { stdout: JSON.stringify({ systemMessage: `${FAIL_REASON} — the results of this batch were not checked` }), exit: 0 };
+    default:
+      return PASS;
+  }
+}
+
+// A prompt the hook could not handle (a storage error, an unreadable event).
+// Typed text with a secret in it is still held back — without a copy to
+// resend, since the copy could not be made. One whose scanned part holds no
+// secret but whose rest could not be scanned in time goes the way of any held
+// copy: the scanned part, the rest withheld, resent by itself. Anything else
+// goes as it is.
+function promptFailure(input: Record<string, any> | undefined, opts: HookOptions): HookResult {
+  const prompt = typeof input?.prompt === "string" ? input.prompt : undefined;
+  if (prompt === undefined) {
+    // Nothing of it could be read (cli.ts): there is no text to mask, nor to
+    // hold back for. It goes, with a warning.
+    if (input?.__secretgate_host_prompt)
+      return {
+        stdout: JSON.stringify({ systemMessage: "secretgate: a message from the agent host (a background task's notification) was too large to be scanned." }),
+        exit: 0,
+      };
+    if (input?.__secretgate_unscannable)
+      return { stdout: JSON.stringify({ systemMessage: "secretgate: this prompt was too large to be read, and was sent unscanned." }), exit: 0 };
+    return PASS;
+  }
+  if (isHostGeneratedPrompt(prompt) || input?.__secretgate_host_prompt || prompt.includes(ALLOW_TAG)) return PASS;
+  let allowlist: SecretgateConfig["allowlist"] = {};
+  try {
+    allowlist = loadConfig(str(input?.cwd)).allowlist;
+  } catch {
+    // The user's allowlist is not at hand: every finding counts.
+  }
+  let safeEnd = 0;
+  let rules: string[] = [];
+  try {
+    const d = detectWindows(prompt, { allowlist }, performance.now() + scanDeadlineMs());
+    safeEnd = d.safeEnd;
+    rules = [...new Set(d.findings.map((f) => f.ruleId))];
+  } catch {
+    safeEnd = 0;
+  }
+  if (input?.__secretgate_prompt_truncated !== true && rules.length === 0 && safeEnd >= prompt.length) return PASS;
+  if (rules.length > 0) {
+    const reason = `secretgate blocked this prompt: detected ${rules.join(", ")}, and no masked copy could be saved (${FAIL_REASON}). Remove the secret and send it again, or add ${ALLOW_TAG} to send it anyway.`;
+    return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
+  }
+  const scanned = prompt.slice(0, safeEnd);
+  return maskedCopyFlow(
+    prompt,
+    { text: `${scanned}${scanned ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}`, findings: [], withheld: true },
+    { text: prompt, withheld: [], masked: [], context: [] },
+    str(input?.session_id),
+    opts,
+  );
 }
 
 // What each event does while secretgate is off. Restore keeps running (a
 // disabled run must never leave dead SECRETGATE_ placeholders behind in files
 // the agent writes), and so does the project scope: a pause switches off
 // secret scanning, not the boundary the repository declared.
-function disabledResult(event: string, input: Record<string, any> | undefined, state: DisableState, notices: boolean): HookResult {
+function disabledResult(event: string, input: Record<string, any> | undefined, state: DisableState, opts: HookOptions, notices: boolean): HookResult {
   // `disable --scope` lifts the project scope as well.
   const load = (cwd: string | undefined): SecretgateConfig => {
     const cfg = loadConfig(cwd);
@@ -104,24 +298,27 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
   };
   if (event === "pre-tool-use") {
     if (input === undefined) return DEFER;
-    const cfg = load(str(input.cwd));
-    const decision = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, str(input.cwd) ?? process.cwd(), { disabled: true });
-    if (decision) return decision.action === "ask" ? ask(decision.reason) : deny(decision.reason);
     try {
-      return restoreOnly(input, cfg);
+      return preToolUse(input, load(str(input.cwd)), true);
     } catch {
       // A disabled hook must never crash the tool call it is not policing.
       return DEFER;
     }
   }
   if (event === "user-prompt-submit") {
-    const cfg = input ? load(str(input.cwd)) : undefined;
-    const outOfScope = cfg && input ? promptScopeViolation(cfg.scopes, String(input.prompt ?? ""), str(input.cwd) ?? process.cwd()) : undefined;
-    if (outOfScope)
-      return {
-        stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(String(input?.prompt ?? ""), outOfScope) }),
-        exit: 0,
-      };
+    const prompt = typeof input?.prompt === "string" ? input.prompt : undefined;
+    const session = str(input?.session_id);
+    if (input && prompt !== undefined) {
+      const cwd = str(input.cwd) ?? process.cwd();
+      // A copy made while paused (for an out-of-scope mention) is resent; one
+      // masked for secrets before the pause is dropped, never replayed.
+      const pending = session && isResend(prompt) ? takePendingCopy(session) : undefined;
+      if (pending?.scopeOnly) return resendCopy(pending.masked, load(cwd), cwd, false);
+      if (!isHostGeneratedPrompt(prompt)) {
+        const copy = mentionCopy(prompt, load(cwd), cwd, undefined);
+        if (copy.withheld.length > 0) return maskedCopyFlow(prompt, { text: copy.text, findings: [], withheld: false }, copy, session, opts, undefined, true);
+      }
+    }
     if (!notices) return PASS;
     // Announced on every prompt, not on every tool call: once per turn is loud
     // enough to be impossible to forget, quiet enough to stay usable.
@@ -135,11 +332,13 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
   if (event === "post-tool-use") {
     if (input === undefined || !("tool_response" in input)) return PASS;
     const cfg = load(str(input.cwd));
+    const decision = takeToolDecision(input) ?? taskDecision(input);
+    // The scope holds while paused: what PreToolUse decided still applies.
+    if (decision) return postToolUse(input, cfg, undefined, decision);
     const filtered = scopeFilter(input, cfg);
     return filtered.changed ? updatedOutput(filtered.value) : PASS;
   }
-  if (event === "post-tool-batch") return PASS;
-  return { stdout: "", exit: 2 };
+  return PASS;
 }
 
 interface HookOptions {
@@ -150,6 +349,7 @@ interface HookOptions {
 }
 
 export async function handleClaudeCode(event: string, rawStdin: string, opts: HookOptions = {}): Promise<HookResult> {
+  purgeStoppedSessions();
   // Parse best-effort so explicit pauses also apply to malformed events.
   const parsed = parseOrUndefined(rawStdin);
   // The host may have saved the prompt as typed before this hook ran (Codex
@@ -157,14 +357,26 @@ export async function handleClaudeCode(event: string, rawStdin: string, opts: Ho
   // `queue-operation` record): once the decision is made, a detached
   // background pass masks it in the local prompt history and in this
   // session's transcript, queued for it. Stop catches what is written after
-  // the hook, at the end of every turn. The hook never waits for that pass.
+  // the hook, at the end of every turn; PostToolBatch asks for it when a
+  // secret reached the model through a failed call's output. The hook never
+  // waits for that pass.
   let scrub = false;
+  let wanted = false;
   try {
-    return await decide(event, rawStdin, parsed, opts, (on) => {
-      scrub = on && (event === "user-prompt-submit" || event === "stop");
-    });
+    return await decide(
+      event,
+      rawStdin,
+      parsed,
+      opts,
+      (on) => {
+        scrub = on && (event === "user-prompt-submit" || event === "stop");
+      },
+      () => {
+        wanted = true;
+      },
+    );
   } finally {
-    if (scrub) {
+    if (scrub || wanted) {
       const transcript = str(parsed?.transcript_path);
       requestBackgroundScrub(str(parsed?.cwd), process.env, transcript ? [transcript] : []);
     }
@@ -177,6 +389,7 @@ async function decide(
   parsed: Record<string, any> | undefined,
   opts: HookOptions,
   enabled: (on: boolean) => void,
+  queueScrub: () => void,
 ): Promise<HookResult> {
   try {
     // `/secretgate off` typed by the user pauses this session, and it
@@ -194,7 +407,7 @@ async function decide(
     // Stop only scrubs: it never holds the turn back.
     if (event === "stop") return PASS;
     const session = str(parsed?.session_id);
-    if (event === "user-prompt-submit" && session && (state.disabled || !isResend(String(parsed?.prompt ?? "")))) {
+    if (event === "user-prompt-submit" && session && !isResend(String(parsed?.prompt ?? ""))) {
       // A different prompt (including a pause directive) supersedes the copy.
       try {
         clearPendingPrompt(session);
@@ -203,12 +416,12 @@ async function decide(
         // Pending storage must not change the disabled path's decision.
       }
     }
-    if (state.disabled) return withNotice(disabledResult(event, parsed, state, opts.notices !== false && !notice));
-    if (notice) return withNotice(await handleEnabled(event, rawStdin, parsed, opts));
-    return await handleEnabled(event, rawStdin, parsed, opts);
+    if (state.disabled) return withNotice(disabledResult(event, parsed, state, opts, opts.notices !== false && !notice));
+    if (notice) return withNotice(await handleEnabled(event, rawStdin, parsed, opts, queueScrub));
+    return await handleEnabled(event, rawStdin, parsed, opts, queueScrub);
   } catch {
     // Parser/vault error messages can contain raw input. Never echo them.
-    return failClosed(event, parsed, opts.blockFallback);
+    return failClosed(event, parsed, opts.blockFallback, opts);
   }
 }
 
@@ -232,128 +445,317 @@ async function verifierFor(event: string, cfg: SecretgateConfig): Promise<Verifi
   }
 }
 
-async function handleEnabled(event: string, rawStdin: string, parsed: Record<string, any> | undefined, opts: HookOptions): Promise<HookResult> {
-  if (!opts.blockFallback && isStoppedSession(parsed?.session_id)) {
-    const reason = "secretgate stopped this session after an unscannable tool result. Start a fresh session; resuming may expose the old result.";
-    if (event === "user-prompt-submit") return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
-    if (event === "pre-tool-use") return deny(reason);
-    return { stdout: JSON.stringify({ continue: false, stopReason: reason }), exit: 0 };
-  }
+async function handleEnabled(
+  event: string,
+  rawStdin: string,
+  parsed: Record<string, any> | undefined,
+  opts: HookOptions,
+  queueScrub: () => void,
+): Promise<HookResult> {
   // Re-parse only on the failure path; the catch never exposes parser text.
   const input = parsed ?? (JSON.parse(rawStdin) as Record<string, any>);
   if (input === null || typeof input !== "object") throw new Error("event is not an object");
-  // Tool results have their own budget (one per result): only prompts and tool
-  // input are bounded by the size of the event itself.
-  const carriesResults = event === "post-tool-use" || event === "post-tool-batch";
-  if ((!carriesResults && rawStdin.length > SCAN_CAP) || input.__secretgate_unscannable) throw new Error("input exceeds scan budget");
+  // Prompts and tool results are scanned in windows under the event's
+  // deadline, whatever their size. Tool input is not scanned, only analysed.
+  if (input.__secretgate_unscannable) throw new Error("input exceeds scan budget");
   // One config read per event (it walks up to the project root).
   const cfg = loadConfig(str(input.cwd));
+  // Past the cap, a call is not analysed (scope, sensitive paths, tamper):
+  // its placeholders are still restored, and its output masked.
+  if (event === "pre-tool-use" && rawStdin.length > SCAN_CAP) return oversizedPreToolUse(input, cfg);
   switch (event) {
     case "user-prompt-submit":
-      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false, opts.autoResendMultiline === true);
+      return userPromptSubmit(input, cfg, opts);
     case "pre-tool-use":
-      return preToolUse(input, cfg);
+      return preToolUse(input, cfg, false);
     case "post-tool-use":
-      return postToolUse(input, cfg, await verifierFor(event, cfg));
+      return postToolUse(input, cfg, await verifierFor(event, cfg), takeToolDecision(input) ?? taskDecision(input));
     case "post-tool-batch":
-      return postToolBatch(input, cfg, await verifierFor(event, cfg));
+      return postToolBatch(input, cfg, await verifierFor(event, cfg), queueScrub);
     default:
-      return { stdout: "", exit: 2 };
+      // An event secretgate does not handle: an exit code 2 would block it.
+      return PASS;
   }
 }
 
-function redactPromptReason(prompt: string, reason: string): string {
-  return redactReason(prompt, reason, new Vault(), SCAN_DEADLINE_MS);
+// ── UserPromptSubmit ─────────────────────────────────────────────────────────
+
+/** A prompt's text with its secrets masked; past the deadline, the unscanned rest withheld. */
+interface MaskedPrompt {
+  text: string;
+  findings: RedactResult["findings"];
+  withheld: boolean;
+  /** every value masked in the copy: what the reason shown with it must not hold either */
+  seeds?: RedactResult["findings"];
 }
 
-function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, suppressOriginalPrompt: boolean, autoResendMultiline: boolean): HookResult {
+// The budget of the windowed pass that takes over a short prompt whose
+// whole-text redaction ran out of time or did not settle.
+const FALLBACK_MS = SCAN_DEADLINE_MS / 2;
+
+function maskPrompt(text: string, vault: Vault, cfg: SecretgateConfig): MaskedPrompt {
+  if (text.length <= WINDOW_CHARS) {
+    try {
+      return { ...redactTextSafely(text, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: scanDeadlineMs() }), withheld: false };
+    } catch (err) {
+      if (!(err instanceof ScanBudgetError) && !(err instanceof RedactionUnsettledError)) throw err;
+    }
+    // What the windows scan is kept; only what they could not is withheld.
+    return maskWindowed(text, vault, cfg, performance.now() + FALLBACK_MS);
+  }
+  return maskWindowed(text, vault, cfg, performance.now() + scanDeadlineMs());
+}
+
+function maskWindowed(text: string, vault: Vault, cfg: SecretgateConfig, deadline: number): MaskedPrompt {
+  let r: ReturnType<typeof redactTextWindowed>;
+  try {
+    r = redactTextWindowed(text, vault, "claude-code:prompt", { allowlist: cfg.allowlist }, deadline);
+  } catch (err) {
+    if (!(err instanceof RedactionUnsettledError)) throw err;
+    return { text: UNSCANNED_PROMPT_NOTICE, findings: [], withheld: true };
+  }
+  return { text: r.withheld ? `${r.text}${r.text ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}` : r.text, findings: r.findings, withheld: r.withheld };
+}
+
+// What the @mentions of a prompt make of its copy. The host inlines a
+// mentioned file into the prompt itself, with no tool call to rewrite: a
+// mention outside the project scope is withheld from the copy; a sensitive
+// one whose content holds values is replaced by that content, masked
+// (sensitive mode); a sensitive one with nothing to mask passes, the model
+// told to treat its content as secret.
+interface MentionCopy {
+  text: string;
+  /** mentions taken out of the copy */
+  withheld: string[];
+  /** sensitive mentions whose masked content the copy carries */
+  masked: string[];
+  /** for the model, when the prompt passes */
+  context: string[];
+}
+
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function replaceMention(text: string, raw: string, replacement: string): string {
+  const re = new RegExp(`(^|[\\s(])@(?:"${escapeRe(raw)}"|${escapeRe(raw)}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
+  return text.replace(re, (_m, lead: string) => lead + replacement);
+}
+
+// The content the host would inline: a regular file, read whole when small
+// enough to scan. Undefined: nothing to inline (a directory, unreadable);
+// null: too large to scan.
+function mentionedContent(abs: string): string | null | undefined {
+  try {
+    const st = statSync(abs.replace(/#L?\d+(?:-\d+)?$/, ""));
+    if (!st.isFile()) return undefined;
+    if (st.size > SCAN_CAP) return null;
+    return readFileSync(abs.replace(/#L?\d+(?:-\d+)?$/, ""), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+// The sensitive files a prompt mentions are masked under ONE deadline, and
+// this much of them at most, together: past either, a mention is withheld.
+const MENTIONS_CAP = SCAN_CAP;
+
+function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: Vault | undefined): MentionCopy {
+  const out: MentionCopy = { text: prompt, withheld: [], masked: [], context: [] };
+  const deadline = performance.now() + SCAN_DEADLINE_MS;
+  let total = 0;
+  const outside = promptScopeViolations(cfg.scopes, prompt, cwd);
+  for (const v of outside) {
+    out.text = replaceMention(out.text, v.raw, `[secretgate withheld @${v.raw}: ${v.reason}]`);
+    out.withheld.push(v.raw);
+  }
+  // Without a vault (secretgate paused), only the scope applies.
+  if (!vault) return out;
+  for (const m of promptMentions(prompt, cwd)) {
+    if (outside.some((o) => o.raw === m.raw) || out.masked.includes(m.raw) || out.withheld.includes(m.raw)) continue;
+    const hit = sensitivePathMatch(m.abs, cfg.allowlist, cwd);
+    if (!hit) continue;
+    const content = mentionedContent(m.abs);
+    let masked: string | undefined;
+    if (typeof content === "string" && total + content.length <= MENTIONS_CAP && performance.now() < deadline) {
+      total += content.length;
+      try {
+        masked = maskSensitiveText(content, vault, "claude-code:mention", { allowlist: cfg.allowlist }, deadline);
+      } catch (err) {
+        if (!(err instanceof ScanBudgetError) && !(err instanceof RedactionUnsettledError)) throw err;
+      }
+    }
+    // Unchanged: blank, comments and structure only (sensitive mode masks
+    // every line it does not understand) — nothing of value is inlined.
+    if (content === undefined || masked === content) {
+      out.context.push(
+        `secretgate: @${m.raw} looks sensitive (${hit}). Treat its content, included with this prompt, as secret: do not repeat, copy or send its values anywhere; refer to them by name.`,
+      );
+      continue;
+    }
+    if (masked === undefined) {
+      // Too large (alone or with the others), not text, or not maskable in time.
+      out.text = replaceMention(out.text, m.raw, `[secretgate withheld @${m.raw}: it looks sensitive (${hit}) and could not be masked]`);
+      out.withheld.push(m.raw);
+      continue;
+    }
+    out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (a sensitive file: its content follows, masked by secretgate)`)}\n\n--- ${m.raw} (masked by secretgate) ---\n${masked}\n--- end of ${m.raw} ---`;
+    out.masked.push(m.raw);
+  }
+  return out;
+}
+
+function userPromptSubmit(input: Record<string, any>, cfg: SecretgateConfig, opts: HookOptions): HookResult {
+  const r = promptDecision(input, cfg, opts);
+  // An unusable project policy is announced on every prompt (tool output is
+  // masked as sensitive meanwhile, see policy.ts); the prompt goes on.
+  if (!cfg.error) return r;
+  return addSystemMessage(
+    r,
+    `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). It may declare a scope, so tool output is masked as sensitive until it is fixed.`,
+  );
+}
+
+function promptDecision(input: Record<string, any>, cfg: SecretgateConfig, opts: HookOptions): HookResult {
   const original = String(input.prompt ?? "");
   const session = str(input.session_id);
-  const masked = session && isResend(original) ? takePendingPrompt(session) : undefined;
-  const prompt = masked ?? original;
-  // @file mentions inline file content without firing a tool hook.
   const cwd = str(input.cwd) ?? process.cwd();
-  const outOfScope = promptScopeViolation(cfg.scopes, prompt, cwd);
-  if (outOfScope)
-    return {
-      stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(prompt, outOfScope) }),
-      exit: 0,
-    };
-  if (masked === undefined && prompt.includes(ALLOW_TAG)) return PASS;
-  // The host inlines an @-mentioned file with no tool call to deny: check the
-  // mention itself (test fixtures are exempt, as for Read).
-  const sensitive = promptMentions(prompt, cwd).find((m) => sensitivePathMatch(m.abs, cfg.allowlist, cwd));
-  if (sensitive) {
-    const reason = `secretgate blocked this prompt: @${sensitive.raw} looks sensitive, and mentioning it would send its content to the model. Reference the values as env vars instead, allow the file with \`secretgate allow --path '${sensitive.raw}'\`, or add ${ALLOW_TAG} to send it anyway.`;
-    return {
-      stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(prompt, reason) }),
-      exit: 0,
-    };
-  }
-  if (masked !== undefined) {
-    return {
-      stdout: JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: "UserPromptSubmit",
-          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${redactTextSafely(masked, new Vault(), "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS }).text}\n>>>`,
-        },
-      }),
-      exit: 0,
-    };
-  }
+  const pending = session && isResend(original) ? takePendingPrompt(session) : undefined;
+  if (pending !== undefined) return resendCopy(pending, cfg, cwd, true);
+  // Too large to be read whole (cli.ts): what was read is the prompt, the rest withheld.
+  const truncated = input.__secretgate_prompt_truncated === true;
+  if (isHostGeneratedPrompt(original) || input.__secretgate_host_prompt === true) return hostPrompt(original, cfg, truncated);
   const vault = new Vault();
-  const r = redactTextSafely(prompt, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS });
-  if (r.findings.length === 0) return PASS;
+  // [allow-secret] sends what the user typed, and the files it mentions, as
+  // they are — never one outside the project scope.
+  const allow = original.includes(ALLOW_TAG);
+  const copy = mentionCopy(original, cfg, cwd, allow ? undefined : vault);
+  if (allow && copy.withheld.length === 0) return PASS;
+  const r: MaskedPrompt = allow ? { text: copy.text, findings: [], withheld: false } : maskPrompt(copy.text, vault, cfg);
+  if (truncated) {
+    r.text = `${r.text}${r.text ? "\n" : ""}${UNREAD_PROMPT_NOTICE}`;
+    r.withheld = true;
+  }
+  if (r.findings.length === 0 && !r.withheld && copy.withheld.length === 0 && copy.masked.length === 0) {
+    if (copy.context.length === 0) return PASS;
+    return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: copy.context.join("\n") } }), exit: 0 };
+  }
+  // The copy itself ignores the allowlist: an allowed value is the user's to
+  // send in a prompt, not one to keep in a file or to resend.
+  const strict = allow || !hasAllowlist(cfg.allowlist) ? r : maskPrompt(copy.text, vault, { ...cfg, allowlist: {} });
+  if (truncated && strict !== r) strict.text = `${strict.text}${strict.text ? "\n" : ""}${UNREAD_PROMPT_NOTICE}`;
+  return maskedCopyFlow(
+    original,
+    { ...r, text: strict.text, withheld: r.withheld || strict.withheld, seeds: [...r.findings, ...strict.findings] },
+    copy,
+    session,
+    opts,
+    vault,
+  );
+}
+
+const hasAllowlist = (a: SecretgateConfig["allowlist"]): boolean => Boolean(a?.sha256?.length || a?.rules?.length || a?.paths?.length);
+
+// What stands for the part of a prompt too large to be read whole.
+const UNREAD_PROMPT_NOTICE = "[secretgate withheld the rest of this prompt: it is too large to be read whole]";
+
+// The shown copy is cut past this: the whole copy is what is resent.
+const PREVIEW_CHARS = 64 * 1024;
+
+// The prompt is held back, and its masked copy saved to be resent in its
+// place (by itself, or when the user types `go`).
+function maskedCopyFlow(
+  original: string,
+  r: MaskedPrompt,
+  copy: MentionCopy,
+  session: string | undefined,
+  opts: HookOptions,
+  vault = new Vault(),
+  scopeOnly = false,
+): HookResult {
   const rules = [...new Set(r.findings.map((f) => f.ruleId))].join(", ");
   let saved = false;
   let automatic = false;
   if (session) {
     try {
-      // Claude restores the original multiline composer. Ctrl-U cannot
-      // reliably clear all its lines; in that case offer manual resend.
-      automatic = savePendingPrompt(session, original, autoResendMultiline || !/[\r\n]/.test(original));
+      // Claude restores the original composer, every line of it: the wrapper
+      // erases as many characters as the prompt holds (resendKeys) before `go`.
+      automatic = savePendingPrompt(session, original, opts.autoResendMultiline !== false || !/[\r\n]/.test(original), r.text, scopeOnly);
       saved = true;
     } catch {
       // The copy is still safe to offer manually; never pass the original.
     }
   }
-  const heading = saved
-    ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) — nothing was sent.\n${automatic ? "Resending this masked version automatically — if nothing happens, type `go`." : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):`
-    : `secretgate blocked this prompt: detected ${rules}.\n\nA redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):`;
-  const reason = [
-    heading,
-    "",
-    redactTextSafely(prompt, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
-    "",
-    `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`,
-  ].join("\n");
+  // A mention's name is the user's text: it can hold a value masked elsewhere
+  // in the prompt (`api_key=… @./.env.…`). The reason is redacted with every
+  // value the copy masked; if one still shows, the names are left out.
+  const render = (names: boolean): string => {
+    const what: string[] = [];
+    if (r.findings.length > 0) what.push(`masked ${r.findings.length} secret(s) in this prompt (rules: ${rules})`);
+    for (const raw of copy.masked)
+      what.push(names ? `masked the values of @${raw}, which looks sensitive` : "masked the values of a sensitive file it mentions");
+    for (const raw of copy.withheld) what.push(names ? `withheld @${raw}` : "withheld a file it mentions");
+    if (r.withheld) what.push("withheld the part of it that could not be scanned in time");
+    const heading = saved
+      ? `secretgate ${what.join("; ")} — nothing was sent.\n${automatic ? "Resending this masked version automatically — if nothing happens, type `go`." : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):`
+      : `secretgate blocked this prompt: ${r.findings.length > 0 ? `detected ${rules}` : what.join("; ")}.\n\nA redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):`;
+    const preview =
+      r.text.length > PREVIEW_CHARS ? `${r.text.slice(0, PREVIEW_CHARS)}\n… (${r.text.length - PREVIEW_CHARS} more characters in the copy)` : r.text;
+    const lines = [heading, "", preview];
+    if (r.findings.length > 0 || copy.masked.length > 0)
+      lines.push("", `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`);
+    const text = lines.join("\n");
+    try {
+      return redactText(text, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }, (t, found) => expandCopies(t, found, seeds)).text;
+    } catch {
+      // Built from masked parts: a second pass is a check, not a need.
+      return text;
+    }
+  };
+  const seeds = r.seeds ?? r.findings;
+  let reason = render(true);
+  if (seeds.some((f) => reason.includes(f.secret))) reason = render(false);
   return {
     stdout: JSON.stringify({
       decision: "block",
-      reason: redactTextSafely(reason, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
-      ...(suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
+      reason,
+      ...(opts.suppressOriginalPrompt !== false ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}),
     }),
     exit: 0,
   };
 }
 
-function deny(reason: string): HookResult {
+// `go` after a held-back prompt: its masked copy goes to the model instead,
+// checked again (the scope may have changed since; while paused, only the scope).
+function resendCopy(masked: string, cfg: SecretgateConfig, cwd: string, scan: boolean): HookResult {
+  const scoped = mentionCopy(masked, cfg, cwd, undefined).text;
+  const text = scan ? maskPrompt(scoped, new Vault(), cfg).text : scoped;
   return {
     stdout: JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.\n\n<<<\n${text}\n>>>`,
+      },
     }),
     exit: 0,
   };
 }
 
-function ask(reason: string): HookResult {
-  return {
-    stdout: JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason },
-    }),
-    exit: 0,
-  };
+// A prompt the host wrote (a background task's notification) cannot be
+// retyped: it is never blocked. A secret in it is reported to the user (never
+// its value); the session's transcript is masked in the background, queued
+// as for every prompt.
+function hostPrompt(prompt: string, cfg: SecretgateConfig, truncated = false): HookResult {
+  let unscanned = truncated;
+  const rules = new Set(resultScanner(cfg.allowlist, performance.now() + SCAN_DEADLINE_MS, () => (unscanned = true))(prompt).map((f) => f.ruleId));
+  const messages: string[] = [];
+  if (rules.size > 0)
+    messages.push(
+      `secretgate: a message from the agent host (a background task's notification) holds a secret (${[...rules].join(", ")}) and reached the model as it is: it is not a prompt you typed, so it was not held back. secretgate masks it in this session's transcript; rotate the value if it is real.`,
+    );
+  if (unscanned) messages.push("secretgate: part of a message from the agent host (a background task's notification) could not be scanned in time.");
+  return messages.length > 0 ? { stdout: JSON.stringify({ systemMessage: messages.join("\n") }), exit: 0 } : PASS;
 }
+
+// ── PreToolUse ───────────────────────────────────────────────────────────────
 
 // Tool names vary across agents (Claude Code: Write/Edit…; Codex:
 // apply_patch…). Only restore needs this; policies use extractToolCall.
@@ -388,31 +790,98 @@ function normalizeToolName(name: string): string {
 // Tools whose input may legitimately carry placeholders back to disk.
 const RESTORE_TOOLS = new Set(["Write", "Edit"]);
 
-function preToolUse(input: Record<string, any>, cfg: SecretgateConfig): HookResult {
+// No call is refused: a decision is about the call's OUTPUT, kept for its
+// PostToolUse (masked or withheld there), and the user is told. Restore runs
+// as for any call; a Bash call's output is then masked in its own shell.
+function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled: boolean): HookResult {
   const cwd = str(input.cwd) ?? process.cwd();
-  const decision = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, cwd, { disabled: false });
-  if (decision?.action === "deny") return deny(decision.reason);
-  if (decision?.action === "ask") return ask(decision.reason);
-  return restoreOnly(input, cfg);
+  const decision = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, cwd, { disabled });
+  if (decision && decision.action !== "warn") {
+    try {
+      saveToolDecision(input, decision);
+    } catch {
+      // Unwritable state: the output is still redacted as any other.
+    }
+  }
+  const restored = restoredInput(input, cfg);
+  // While paused, only the scope holds: a call whose output it withholds is still wrapped.
+  const masked = disabled && decision?.action !== "withhold-output" ? undefined : maskBashCall(input, restored ?? input.tool_input, cfg, decision);
+  const updated = masked ?? restored;
+  const result: HookResult =
+    updated === undefined ? DEFER : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: updated } }), exit: 0 };
+  return decision ? addSystemMessage(result, decisionMessage(decision)) : result;
 }
 
-// Placeholder restore, in isolation. Split out because it runs on BOTH paths:
-// with the firewall on it is the last step of preToolUse, and with the firewall
-// off it still runs — otherwise a disabled run would write dead SECRETGATE_
+function decisionMessage(d: PreDecision): string {
+  return d.action === "withhold-output" ? `${d.reason} The call runs; its output is withheld from the model.` : d.reason;
+}
+
+// Placeholder restore: the tool input with its placeholders restored,
+// undefined when nothing changed. It runs on BOTH paths: with the firewall off
+// it still runs — otherwise a disabled run would write dead SECRETGATE_
 // placeholders into the user's files.
-function restoreOnly(input: Record<string, any>, cfg: SecretgateConfig): HookResult {
+function restoredInput(input: Record<string, any>, cfg: SecretgateConfig): unknown {
   const toolName = normalizeToolName(String(input.tool_name ?? ""));
   const toolInput = input.tool_input ?? {};
-  if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return DEFER;
+  if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return undefined;
   const vault = new Vault();
   const { value, changed } = mapStrings(toolInput, (s) => restorePlaceholders(s, vault).text);
-  if (!changed) return DEFER;
-  return {
-    stdout: JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: value },
-    }),
-    exit: 0,
-  };
+  return changed ? value : undefined;
+}
+
+const writesFiles = (input: Record<string, any>): boolean => RESTORE_TOOLS.has(normalizeToolName(String(input.tool_name ?? "")));
+
+// A call too large to analyse (over SCAN_CAP): it runs, its placeholders
+// restored (a linear pass that needs no scan budget: a Write must never put a
+// dead SECRETGATE_ token on disk), its output masked as sensitive unless it
+// is a write's own report, and the user told it was not checked.
+function oversizedPreToolUse(input: Record<string, any>, cfg: SecretgateConfig): HookResult {
+  const write = writesFiles(input);
+  if (!write)
+    try {
+      saveToolDecision(input, { action: "mask-output", reason: "secretgate: this call could not be checked before it ran" });
+    } catch {
+      // Its output is still redacted as any other.
+    }
+  let restored: unknown;
+  try {
+    restored = restoredInput(input, cfg);
+  } catch {
+    // The vault cannot be read: the call runs with its placeholders.
+  }
+  const result: HookResult =
+    restored === undefined ? DEFER : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
+  return addSystemMessage(
+    result,
+    `secretgate: this ${String(input.tool_name ?? "tool")} call is too large to be checked before it runs (project scope, sensitive paths, secretgate's own settings)${write ? "" : "; every value in its output is masked"}.`,
+  );
+}
+
+// A Bash call's stdout and stderr, piped through `secretgate mask-stream` in
+// the call's own shell (src/hooks/bash-mask.ts): a call that fails has no
+// PostToolUse its output could be masked in. Wraps the command as restore
+// left it. Claude Code checks its permission rules against the rewritten
+// command (2.1.345: no allow rule matches it, and it refuses to check the
+// wrapper's `exec`), so every call would ask: an ordinary call is wrapped
+// only in bypassPermissions mode, where no call asks. A call whose output
+// must be masked or withheld (it reads a sensitive file, or out of the
+// scope) is wrapped in every mode: it is rare, and a permission prompt is not
+// a refusal — while without it, the output of such a call that FAILS reaches
+// the model as printed. Codex gets the same rewrite, with the allow it
+// requires. Undefined: left as it is.
+function maskBashCall(input: Record<string, any>, toolInput: unknown, cfg: SecretgateConfig, decision: PreDecision | undefined): unknown {
+  const guarded = decision?.action === "mask-output" || decision?.action === "withhold-output";
+  if (!cfg.maskBashOutput || (input.permission_mode !== "bypassPermissions" && !guarded)) return undefined;
+  if (normalizeToolName(String(input.tool_name ?? "")) !== "Bash") return undefined;
+  try {
+    const mode = decision?.action === "mask-output" ? "sensitive" : decision?.action === "withhold-output" ? "withhold" : "rules";
+    const masker = maskerCommand(maskerInvocation(), mode);
+    if (masker === undefined) return undefined;
+    return wrapShellInput(toolInput, (command) => wrapBashCommand(command, masker));
+  } catch {
+    // No invocation to trust: the call runs as it is, its output masked by PostToolUse.
+    return undefined;
+  }
 }
 
 // Glob/Grep/LS over a partly in-scope tree: drop the out-of-scope entries.
@@ -423,17 +892,28 @@ function scopeFilter(input: Record<string, any>, cfg: SecretgateConfig): { value
   return filterSearchOutput(cfg.scopes, input.tool_response, str(input.cwd) ?? process.cwd());
 }
 
-function updatedOutput(value: unknown): HookResult {
+function updatedOutput(value: unknown, systemMessage?: string): HookResult {
   return {
     stdout: JSON.stringify({
+      ...(systemMessage ? { systemMessage } : {}),
       hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: value },
     }),
     exit: 0,
   };
 }
 
-function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: VerifierLib): HookResult {
+const SENSITIVE_UNMASKABLE = "[secretgate withheld this part of the tool output: it comes from a sensitive file and is not text that can be masked]";
+
+// `decision`: what PreToolUse decided about this call. Withheld: every string
+// of the output replaced by the reason. Masked (sensitive mode): every value
+// in it replaced by a placeholder, after the rules' redaction.
+function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: VerifierLib, decision?: PreDecision): HookResult {
   if (!("tool_response" in input)) return PASS;
+  if (decision && decision.action !== "warn") keepForBackgroundTask(input, decision);
+  if (decision?.action === "withhold-output") return withholdOutput(decision.reason, input);
+  const sensitive = decision?.action === "mask-output";
+  // Every value is masked anyway: the verifier has nothing to add.
+  if (sensitive) lib = undefined;
   const toolName = String(input.tool_name ?? "");
   const filtered = scopeFilter(input, cfg);
   const vault = new Vault();
@@ -465,7 +945,16 @@ function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: Ve
         }
       }
     : undefined;
-  const redact = eventRedactor(vault, source, cfg.allowlist, remember);
+  // What the rules' pass returned for every value, including those it withheld
+  // (never handed to `remember`): a later pass starts from there, never from
+  // the original.
+  const firstOut = new Map<string, string>();
+  const ruleRedact = eventRedactor(vault, source, cfg.allowlist, remember);
+  const redact = (s: string): string => {
+    const out = ruleRedact(s);
+    if (lib && !inKey) firstOut.set(s, out);
+    return out;
+  };
   const redactKey = (k: string): string => {
     inKey = true;
     try {
@@ -494,7 +983,7 @@ function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: Ve
       const known = answered.get(s);
       if (known !== undefined) return known;
       const pass = first.get(s);
-      let out = pass?.text ?? s;
+      let out = pass?.text ?? firstOut.get(s) ?? s;
       const extra = v.extra.get(s);
       if (extra && pass !== undefined) {
         const left = v.deadline - lib.verifierNow();
@@ -521,8 +1010,36 @@ function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: Ve
     } else for (const [s, p] of first) answered.set(s, p.text);
     if (v.completed) lib.recordHandled(input.session_id, [...answered.values()]);
   }
+  if (sensitive) {
+    // Under its own deadline, after the rules' pass: past it, the rest of a string is withheld.
+    const deadline = performance.now() + scanDeadlineMs();
+    const masked = mapStrings(
+      value,
+      (s) => maskSensitiveValues(s, vault, source, deadline) ?? SENSITIVE_UNMASKABLE,
+      (k, v, parent) => skip(k, v, parent) || isStructural(k, v),
+      (k) => k,
+    );
+    value = masked.value;
+    changed ||= masked.changed;
+  }
   if (!changed && !filtered.changed) return PASS;
   return updatedOutput(value);
+}
+
+// A Bash call run in the background: its launch's output is only the task's
+// id, and its real output comes later (Claude Code 2.1.345: a Read of the
+// task's `<id>.output` file; earlier: TaskOutput/BashOutput). The decision
+// goes on to those, under the task's id (see taskDecision).
+function keepForBackgroundTask(input: Record<string, any>, decision: PreDecision): void {
+  if (normalizeToolName(String(input.tool_name ?? "")) !== "Bash") return;
+  const response = input.tool_response;
+  const id = [response?.backgroundTaskId, response?.shellId, response?.taskId, response?.bash_id].find((v) => typeof v === "string" && v);
+  if (!id && input.tool_input?.run_in_background !== true) return;
+  try {
+    if (id) saveTaskDecision(str(input.session_id) ?? "", id, decision);
+  } catch {
+    // Its later output is still redacted as any other.
+  }
 }
 
 // The last gate before the next model request. PostToolBatch receives every
@@ -532,18 +1049,41 @@ function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: Ve
 // replaced: PostToolUse fires only for a call that succeeded, so the output of
 // a failed one (a shell command exiting non-zero, an MCP error result) reaches
 // the model as the tool printed it — or the host did not apply a replacement.
-// It cannot be replaced here either; the turn can be stopped, and that is
-// what happens.
-function postToolBatch(input: Record<string, any>, cfg: SecretgateConfig, lib?: VerifierLib): HookResult {
+// It cannot be replaced here either. The agent goes on: the user is told
+// which tool and which rule (never the value), and the session's transcript
+// is masked in the background.
+function postToolBatch(input: Record<string, any>, cfg: SecretgateConfig, lib: VerifierLib | undefined, queueScrub: () => void): HookResult {
   const calls: unknown[] = Array.isArray(input.tool_calls) ? input.tool_calls : [];
   const deadline = performance.now() + scanDeadlineMs();
   const tools = new Set<string>();
   const rules = new Set<string>();
+  const unscanned = new Set<string>();
   const results: Array<{ tool: string; strings: string[] }> = [];
+  // A decision PreToolUse recorded that no PostToolUse took: the call failed,
+  // and its output reached the model as printed — masked at the source only
+  // when its command was wrapped.
+  const unapplied = new Map<string, Set<string>>();
+  for (const call of calls) {
+    if (call === null || typeof call !== "object") continue;
+    const c = call as Record<string, any>;
+    let decision: PreDecision | undefined;
+    try {
+      decision = takeToolDecision({ session_id: input.session_id, tool_use_id: c.tool_use_id, tool_name: c.tool_name, tool_input: c.tool_input });
+    } catch {
+      decision = undefined;
+    }
+    if (!decision || decision.action === "warn") continue;
+    const command = c.tool_input?.command;
+    if (typeof command === "string" && isWrapped(command)) continue;
+    const what = decision.action === "withhold-output" ? "out of the project scope" : "from a sensitive file";
+    const tools = unapplied.get(what) ?? new Set<string>();
+    tools.add(String(c.tool_name ?? "a tool"));
+    unapplied.set(what, tools);
+  }
   for (const call of calls) {
     if (call === null || typeof call !== "object" || !("tool_response" in call)) continue;
-    const findings = resultScanner(cfg.allowlist, deadline);
     const tool = String((call as { tool_name?: unknown }).tool_name ?? "a tool");
+    const findings = resultScanner(cfg.allowlist, deadline, () => unscanned.add(tool));
     const strings: string[] = [];
     results.push({ tool, strings });
     // An image or a PDF arrives as a content block of the result, `{type:
@@ -571,12 +1111,23 @@ function postToolBatch(input: Record<string, any>, cfg: SecretgateConfig, lib?: 
       scanned,
     );
   }
-  if (rules.size === 0) return lib ? verifierBatchReport(results, cfg, lib, input.session_id) : PASS;
-  return stopTurn(
-    `the result of ${[...tools].join(", ")} still holds a secret (${[...rules].join(", ")}) on its way to the model. A hook can rewrite the output of a successful call only: this is the output of a call that failed (a command that exits non-zero, a tool error), or one whose redacted output Claude Code did not apply`,
-    input.session_id,
-    "that result stays in this session's transcript, so start a fresh session (if the value is not a secret, `secretgate allow` it first)",
-  );
+  if (rules.size === 0 && unscanned.size === 0 && unapplied.size === 0) return lib ? verifierBatchReport(results, cfg, lib, input.session_id) : PASS;
+  const messages: string[] = [];
+  if (unapplied.size > 0) {
+    queueScrub();
+    for (const [what, tools] of unapplied)
+      messages.push(
+        `secretgate: the output of ${[...tools].join(", ")} (${what}) could not be masked: the call failed, and a hook can rewrite the output of a successful call only. It reached the model as printed. secretgate masks this session's transcript; rotate any value it showed if it is real.`,
+      );
+  }
+  if (rules.size > 0) {
+    queueScrub();
+    messages.push(
+      `secretgate: the result of ${[...tools].join(", ")} holds a secret (${[...rules].join(", ")}) that reached the model as the tool printed it. A hook can rewrite the output of a successful call only: this is the output of a call that failed (a command that exits non-zero, a tool error), or one whose redacted output Claude Code did not apply. The session goes on; secretgate masks the value in this session's transcript. Rotate it if it is real (if it is not a secret, \`secretgate allow\` it).`,
+    );
+  }
+  if (unscanned.size > 0) messages.push(`secretgate: part of the result of ${[...unscanned].join(", ")} could not be scanned in time on its way to the model.`);
+  return { stdout: JSON.stringify({ systemMessage: messages.join("\n") }), exit: 0 };
 }
 
 // The verifier at the last gate, after the rules found nothing: it reports,

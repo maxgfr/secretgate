@@ -23,7 +23,6 @@ import { agentsOfCommand, backgroundScrub, historyFiles, setScrubSpawner } from 
 import { runStepsSliced } from "../../src/history/scrub.js";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
 import { handleCodex } from "../../src/hooks/codex.js";
-import { isStoppedSession, stopSession } from "../../src/hooks/stopped-session.js";
 import { bakedInvocation, bakeInvocation } from "../../src/install/opencode.js";
 import { restorePlaceholders } from "../../src/redact.js";
 import { isPolicyFile } from "../../src/scope.js";
@@ -51,6 +50,8 @@ beforeEach(() => {
   saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   dir = mkdtempSync(join(tmpdir(), "secretgate-history-"));
   process.env.SECRETGATE_HOME = join(dir, "state");
+  // As `init` leaves it: a background pass never makes secretgate's home.
+  mkdirSync(join(dir, "state"), { mode: 0o700 });
   process.env.CLAUDE_CONFIG_DIR = join(dir, "claude");
   process.env.CODEX_HOME = join(dir, "codex");
   process.env.XDG_STATE_HOME = join(dir, "xdg-state");
@@ -142,12 +143,14 @@ describe("Claude Code hooks", () => {
     expect(readFileSync(path, "utf8")).not.toContain(SECRET);
   });
 
-  it("Stop stays silent on a session closed after an unscannable result", async () => {
-    stopSession("s1");
-    expect(isStoppedSession("s1")).toBe(true);
+  it("a session an older secretgate closed is open again: its leftover state is removed", async () => {
+    // secretgate <= 1.12.1 recorded sessions it had stopped there, and refused their prompts.
+    const stopped = join(dir, "state", "stopped-sessions");
+    mkdirSync(stopped, { recursive: true });
+    writeFileSync(join(stopped, "0".repeat(64)), "unscannable tool result\n");
     expect(await handleClaudeCode("stop", event("Stop"))).toEqual({ stdout: "", exit: 0 });
-    // The prompt hook, by contrast, refuses that session.
-    expect(JSON.parse((await handleClaudeCode("user-prompt-submit", event("UserPromptSubmit", { prompt: "hi" }))).stdout).decision).toBe("block");
+    expect(existsSync(stopped)).toBe(false);
+    expect((await handleClaudeCode("user-prompt-submit", event("UserPromptSubmit", { prompt: "hi" }))).stdout).toBe("");
   });
 
   it("no other event starts a pass", async () => {

@@ -1,19 +1,23 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
 import { agentsOfCommand, historyScrubDisabled, scrubHistory } from "../history/agents.js";
 import { SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
-import { redactText, redactTextSafely } from "../redact.js";
+import { redactText, redactTextSafely, redactTextWindowed } from "../redact.js";
 import { Vault } from "../vault/vault.js";
 import { privateCodexArgv } from "./codex.js";
 import { createPasteFilter, PASTE_IDLE_MS } from "./paste-filter.js";
 import { currentContext, findBun, selfForm } from "../self.js";
-const SCAN_CAP = 4 * 1024 * 1024;
-const SHUTDOWN_MS = 2000;
 import { watchPendingPrompt } from "./signal.js";
+import { createWindowMasker } from "./windows.js";
+
+const SHUTDOWN_MS = 2000;
+// Time a window the rules could not cover in one pass gets, scanned in smaller windows.
+const WINDOWED_DEADLINE_MS = 20_000;
 
 interface Terminal {
   write(data: string): number;
@@ -133,27 +137,33 @@ export function machineProtocol(_cmd: string, args: string[]): boolean {
   return false;
 }
 
-async function readInput(io: Io): Promise<string> {
-  if (io.stdin) {
-    const text = await io.stdin();
-    if (Buffer.byteLength(text) > SCAN_CAP) throw new Error("stdin too large");
-    return text;
+// Piped stdin, read to EOF and masked a window at a time as it comes. A read
+// error ends it: what was read is still masked and forwarded.
+async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text: string; complete: boolean }> {
+  const masker = createWindowMasker(mask);
+  const out: string[] = [];
+  let complete = true;
+  try {
+    if (io.stdin) out.push(masker.push(await io.stdin()));
+    else {
+      const decoder = new StringDecoder("utf8");
+      for await (const chunk of process.stdin) out.push(masker.push(decoder.write(Buffer.from(chunk))));
+      out.push(masker.push(decoder.end()));
+    }
+  } catch {
+    complete = false;
   }
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of process.stdin) {
-    const bytes = Buffer.from(chunk);
-    size += bytes.length;
-    if (size > SCAN_CAP) throw new Error("stdin too large");
-    chunks.push(bytes);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+  out.push(masker.end());
+  return { text: out.join(""), complete };
 }
 
 async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redact: (text: string) => string): Promise<number> {
   const { stdin, stdout } = process;
   const filter = createPasteFilter({ redact });
   const id = randomBytes(16).toString("hex");
+  // Claude Code puts a held-back prompt back in its input box, every line of
+  // it; Codex clears its own. An unknown command may be either.
+  const erase = agentsOfCommand(argv[0]!).includes("claude-code");
   const wasRaw = stdin.isRaw;
   let fail: (err: unknown) => void;
   const failed = new Promise<never>((_resolve, reject) => {
@@ -169,7 +179,7 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
     }
   };
   let terminal: Terminal;
-  const watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)));
+  const watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)), undefined, undefined, undefined, { erase });
   let proc: PtyProcess;
   try {
     proc = Bun!.spawn(privateCodexArgv(argv, undefined, env), {
@@ -352,6 +362,26 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
     disableState({ cwd }).disabled
       ? { text, replaced: [], findings: [] }
       : (source === "run:paste" ? redactTextSafely : redactText)(text, vault, source, { allowlist: loadConfig(cwd).allowlist, deadlineMs: SCAN_DEADLINE_MS });
+  // A paste or piped input is never dropped. What one pass of the rules does
+  // not cover in time is scanned in smaller windows; what even those leave
+  // unscanned is left out, a note in its place: never forwarded as it came.
+  let leftOut = false;
+  const mask = (text: string, source: string): string => {
+    try {
+      return redact(text, source).text;
+    } catch {
+      // Too long, or too slow, for one pass.
+    }
+    try {
+      const r = redactTextWindowed(text, vault, source, { allowlist: loadConfig(cwd).allowlist }, performance.now() + WINDOWED_DEADLINE_MS);
+      if (!r.withheld) return r.text;
+      leftOut = true;
+      return r.text + "\n[secretgate: the rest of this input could not be scanned in time and was left out]\n";
+    } catch {
+      leftOut = true;
+      return `[secretgate: ${text.length} characters that could not be masked were left out]`;
+    }
+  };
   let masked: string[];
   try {
     masked = args;
@@ -407,18 +437,16 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
   if (!tty) {
     let input: string | undefined;
     if ((io.stdin || !process.stdin.isTTY) && !machineProtocol(cmd, args)) {
-      try {
-        input = redact(await readInput(io), "run:stdin").text;
-      } catch {
-        io.stderr("secretgate run: dropped unscannable stdin\n");
-        input = "";
-      }
+      const read = await maskStdin(io, (text) => mask(text, "run:stdin"));
+      input = read.text;
+      if (!read.complete) io.stderr("secretgate run: stdin could not be read to its end; forwarding what was read\n");
+      if (leftOut) io.stderr("secretgate run: part of stdin could not be scanned and was left out\n");
     }
     return exited(await plain(cmd, masked, io, env, input));
   }
   if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
     try {
-      return exited(await runPty([cmd, ...masked], cwd, env, (text) => redact(text, "run:paste").text));
+      return exited(await runPty([cmd, ...masked], cwd, env, (text) => mask(text, "run:paste")));
     } catch (err) {
       return spawnFailure(err, io);
     }

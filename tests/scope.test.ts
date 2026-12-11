@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig, type ScopeConfig, setTrust } from "../src/config.js";
 import { extractToolCall } from "../src/hooks/tool-call.js";
-import { accessViolation, filterSearchOutput, isControlFile, pathOutOfScope, promptScopeViolation, toolCallScopeViolation } from "../src/scope.js";
+import { accessViolation, filterSearchOutput, isControlFile, pathOutOfScope, promptScopeViolations, toolCallScopeViolation } from "../src/scope.js";
 
 let root: string;
 let home: string;
@@ -216,12 +216,12 @@ describe("filterSearchOutput", () => {
   });
 });
 
-describe("promptScopeViolation", () => {
-  it("blocks @mentions of out-of-scope files, ignores emails and in-scope files", () => {
-    expect(promptScopeViolation([std()], "look at @docs/guide.md please", root)).toMatch(/@docs\/guide\.md/);
-    expect(promptScopeViolation([std()], "look at @src/app/main.ts", root)).toBeUndefined();
-    expect(promptScopeViolation([std()], "mail me@docs.guide", root)).toBeUndefined();
-    expect(promptScopeViolation([std()], "see @/etc/hosts", root)).toBeDefined();
+describe("promptScopeViolations", () => {
+  it("finds @mentions of out-of-scope files, ignores emails and in-scope files", () => {
+    expect(promptScopeViolations([std()], "look at @docs/guide.md please", root)[0]?.reason).toMatch(/@docs\/guide\.md/);
+    expect(promptScopeViolations([std()], "look at @src/app/main.ts", root)).toEqual([]);
+    expect(promptScopeViolations([std()], "mail me@docs.guide", root)).toEqual([]);
+    expect(promptScopeViolations([std()], "see @/etc/hosts", root)).toHaveLength(1);
   });
 });
 

@@ -44,6 +44,8 @@ beforeEach(() => {
   saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   dir = mkdtempSync(join(tmpdir(), "secretgate-sweep-"));
   process.env.SECRETGATE_HOME = join(dir, "state");
+  // As `init` leaves it: a background pass never makes secretgate's home.
+  mkdirSync(join(dir, "state"), { mode: 0o700 });
   process.env.CLAUDE_CONFIG_DIR = join(dir, "claude");
   process.env.CODEX_HOME = join(dir, "codex");
   process.env.XDG_STATE_HOME = join(dir, "xdg-state");

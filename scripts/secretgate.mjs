@@ -802,11 +802,11 @@ function parseTree(text, errors = [], options = ParseOptions.DEFAULT) {
       onValue({ type: getNodeType(value), offset, length, parent: currentParent, value });
       ensurePropertyComplete(offset + length);
     },
-    onSeparator: (sep6, offset, length) => {
+    onSeparator: (sep7, offset, length) => {
       if (currentParent.type === "property") {
-        if (sep6 === ":") {
+        if (sep7 === ":") {
           currentParent.colonOffset = offset;
-        } else if (sep6 === ",") {
+        } else if (sep7 === ",") {
           ensurePropertyComplete(offset);
         }
       }
@@ -3328,9 +3328,9 @@ function call(f) {
     if (e instanceof PqboxError)
       throw e;
     const msg = e instanceof Error ? e.message : String(e);
-    const sep6 = msg.indexOf(": ");
-    const code = sep6 > 0 ? msg.slice(0, sep6) : "Internal";
-    throw new PqboxError(code, sep6 > 0 ? msg.slice(sep6 + 2) : msg);
+    const sep7 = msg.indexOf(": ");
+    const code = sep7 > 0 ? msg.slice(0, sep7) : "Internal";
+    throw new PqboxError(code, sep7 > 0 ? msg.slice(sep7 + 2) : msg);
   }
 }
 function encrypt2(key, plaintext, options = {}) {
@@ -3378,7 +3378,7 @@ var init_placeholder = __esm({
 
 // src/vault/vault.ts
 import { randomBytes as randomBytes2, webcrypto } from "crypto";
-import { chmodSync, closeSync as closeSync2, mkdirSync, openSync as openSync2, readFileSync, renameSync as renameSync2, statSync as statSync2, unlinkSync } from "fs";
+import { chmodSync, closeSync as closeSync2, existsSync, lstatSync, mkdirSync, openSync as openSync2, readFileSync, renameSync as renameSync2, statSync as statSync2, unlinkSync } from "fs";
 import { homedir as homedir2 } from "os";
 import { join as join2 } from "path";
 function defaultVaultHome() {
@@ -3410,7 +3410,7 @@ function withLock(lockPath2, fn) {
     }
   }
 }
-var VAULT_AAD, LOCK_WAIT_MS, LOCK_STALE_MS, sleeper, Vault;
+var VAULT_AAD, LOCK_WAIT_MS, LOCK_STALE_MS, TOMBSTONE_MAX_MS, sleeper, Vault;
 var init_vault = __esm({
   "src/vault/vault.ts"() {
     "use strict";
@@ -3421,6 +3421,7 @@ var init_vault = __esm({
     VAULT_AAD = new TextEncoder().encode("secretgate/v2/vault");
     LOCK_WAIT_MS = 3e3;
     LOCK_STALE_MS = 1e4;
+    TOMBSTONE_MAX_MS = 60 * 6e4;
     sleeper = new Int32Array(new SharedArrayBuffer(4));
     Vault = class {
       home;
@@ -3430,7 +3431,14 @@ var init_vault = __esm({
         this.home = home;
         this.vaultPath = join2(home, "vault.json");
       }
+      // While `uninstall --purge` removes the home (its tombstone, `<home>.uninstalling`,
+      // is there), a vault never makes it again: a plugin already loaded in a running
+      // OpenCode, or a hook already started, would otherwise bring the home back.
       ensureHome() {
+        if (!existsSync(this.home)) {
+          const tombstone = lstatSync(`${this.home.replace(/[\\/]+$/, "")}.uninstalling`, { throwIfNoEntry: false });
+          if (tombstone && Date.now() - tombstone.mtimeMs < TOMBSTONE_MAX_MS) throw new Error("secretgate is being uninstalled");
+        }
         mkdirSync(this.home, { recursive: true, mode: 448 });
       }
       salt() {
@@ -3584,7 +3592,7 @@ var init_vault = __esm({
 });
 
 // src/paths.ts
-import { lstatSync, readdirSync as readdirSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, statSync as statSync3 } from "fs";
+import { lstatSync as lstatSync2, readdirSync as readdirSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, statSync as statSync3 } from "fs";
 import { homedir as homedir3 } from "os";
 import { basename as basename2, dirname as dirname2, isAbsolute as isAbsolute2, join as join3, relative, resolve as resolve2, sep } from "path";
 function expandHome(p) {
@@ -3594,7 +3602,7 @@ function expandHome(p) {
 }
 function exists(p) {
   try {
-    lstatSync(p);
+    lstatSync2(p);
     return true;
   } catch {
     return false;
@@ -3662,8 +3670,8 @@ function sensitivePathMatch(path, allowlist, cwd = process.cwd(), opts = {}) {
   const vaultHome = defaultVaultHome();
   if (covers(join3(vaultHome, "vault.json"), real) || covers(join3(vaultHome, "salt"), real) || covers(join3(vaultHome, "vault.key"), real))
     return "secretgate vault";
-  const inside2 = relative(canonical(cwd), real).replaceAll("\\", "/");
-  if ((opts.asIfPresent || exists(real)) && !inside2.startsWith("../") && inside2 !== ".." && !isAbsolute2(inside2) && inside2.split("/").slice(0, -1).some((seg) => FIXTURE_DIRS.has(seg.toLowerCase())))
+  const inside3 = relative(canonical(cwd), real).replaceAll("\\", "/");
+  if ((opts.asIfPresent || exists(real)) && !inside3.startsWith("../") && inside3 !== ".." && !isAbsolute2(inside3) && inside3.split("/").slice(0, -1).some((seg) => FIXTURE_DIRS.has(seg.toLowerCase())))
     return void 0;
   for (const p of spellings) {
     if (EXEMPT_GLOBS.some((g) => pathMatchesGlob(p, g, true))) continue;
@@ -3953,7 +3961,7 @@ var init_config = __esm({
 
 // src/config.ts
 import { createHash as createHash2 } from "crypto";
-import { existsSync, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync4 } from "fs";
+import { existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync4 } from "fs";
 import { homedir as homedir4 } from "os";
 import { dirname as dirname3, join as join4, resolve as resolve3 } from "path";
 function readJsonFile(path) {
@@ -4020,8 +4028,8 @@ function projectConfigFiles(cwd) {
   for (; ; ) {
     if (dir === home) break;
     const file = join4(dir, ".secretgate.json");
-    if (existsSync(file) && ownedByCurrentUser(file)) files.push(file);
-    if (existsSync(join4(dir, ".git"))) break;
+    if (existsSync2(file) && ownedByCurrentUser(file)) files.push(file);
+    if (existsSync2(join4(dir, ".git"))) break;
     const parent = dirname3(dir);
     if (parent === dir) break;
     dir = parent;
@@ -4068,6 +4076,7 @@ function loadConfig(cwd) {
   }
   return {
     restoreBash: base2.restoreBash === true,
+    maskBashOutput: base2.maskBashOutput !== false,
     hybrid: base2.hybrid === "off" ? "off" : "auto",
     // Only the user's own config.json: a repository cannot switch it on or off.
     verifier: readVerifierConfig(base2.verifier),
@@ -4123,7 +4132,7 @@ var init_config2 = __esm({
 });
 
 // src/self.ts
-import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
+import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
 import { homedir as homedir5 } from "os";
 import { basename as basename3, delimiter, dirname as dirname4, isAbsolute as isAbsolute3, join as join5, relative as relative2, resolve as resolve4, sep as sep2 } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -4180,7 +4189,7 @@ function trustedPackageVersion(file, pkg) {
     if (!outside(realpathSync3(dirname4(file))) || !outside(real) || !statSync5(real).isFile()) return void 0;
     for (let dir = dirname4(real); ; dir = dirname4(dir)) {
       const manifest = join5(dir, "package.json");
-      if (existsSync2(manifest)) {
+      if (existsSync3(manifest)) {
         if (!outside(manifest)) return void 0;
         const meta = JSON.parse(readFileSync4(manifest, "utf8"));
         return meta?.name === pkg && typeof meta.version === "string" ? meta.version : void 0;
@@ -4225,7 +4234,7 @@ function commandLine(inv) {
 function selfInvocation(ctx = currentContext()) {
   const form = selfForm(ctx.modulePath);
   const pinned = form === "binary" ? pinnedBinaryPath(ctx.home) : form === "bundle" ? pinnedBundlePath(ctx.home) : void 0;
-  if (pinned && existsSync2(pinned)) return form === "binary" ? { file: pinned, args: [] } : { file: ctx.execPath, args: [pinned] };
+  if (pinned && existsSync3(pinned)) return form === "binary" ? { file: pinned, args: [] } : { file: ctx.execPath, args: [pinned] };
   const invocation = runningInvocation(ctx);
   if (form === "dev") {
     const runtime = trustedRuntime(invocation.file);
@@ -4244,7 +4253,7 @@ function childInvocation(ctx = currentContext()) {
   if (selfForm(ctx.modulePath) !== "dev") return runningInvocation(ctx);
   const src = dirname4(ctx.modulePath);
   const bundle = join5(src, "..", "scripts", "secretgate.mjs");
-  if (existsSync2(bundle)) return { file: process.execPath, args: [bundle] };
+  if (existsSync3(bundle)) return { file: process.execPath, args: [bundle] };
   return {
     file: process.execPath,
     args: [
@@ -4326,6 +4335,5533 @@ function shannonEntropy(s) {
 var init_entropy = __esm({
   "src/engine/entropy.ts"() {
     "use strict";
+  }
+});
+
+// src/engine/luhn.ts
+function luhnValid(input, options = {}) {
+  const s = options.stripSeparators ? input.replace(/[ -]/g, "") : input;
+  if (s.length === 0 || !/^\d+$/.test(s)) return false;
+  let sum = 0;
+  let double = false;
+  for (let i = s.length - 1; i >= 0; i--) {
+    let digit = s.charCodeAt(i) - 48;
+    if (double) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    double = !double;
+  }
+  return sum % 10 === 0;
+}
+var init_luhn = __esm({
+  "src/engine/luhn.ts"() {
+    "use strict";
+  }
+});
+
+// src/engine/pragma.ts
+function pragmaAllowedLines(text) {
+  const allowed = /* @__PURE__ */ new Set();
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (NEXT_LINE.test(line)) {
+      allowed.add(i + 1);
+    } else if (SAME_LINE.test(line)) {
+      allowed.add(i);
+    }
+  }
+  return allowed;
+}
+var SAME_LINE, NEXT_LINE;
+var init_pragma = __esm({
+  "src/engine/pragma.ts"() {
+    "use strict";
+    SAME_LINE = /pragma:\s*allowlist\s+secret|gitleaks:allow/;
+    NEXT_LINE = /pragma:\s*allowlist\s+nextline\s+secret/;
+  }
+});
+
+// src/engine/rules.gen.ts
+var RULES, PATH_RULES, GLOBAL_ALLOWLIST;
+var init_rules_gen = __esm({
+  "src/engine/rules.gen.ts"() {
+    "use strict";
+    RULES = [
+      {
+        "id": "1password-secret-key",
+        "regex": {
+          "source": "\\bA3-[A-Z0-9]{6}-(?:(?:[A-Z0-9]{11})|(?:[A-Z0-9]{6}-[A-Z0-9]{5}))-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "a3-"
+        ],
+        "entropy": 3.8
+      },
+      {
+        "id": "1password-service-account-token",
+        "regex": {
+          "source": "ops_eyJ[a-zA-Z0-9+/]{250,}={0,3}",
+          "flags": ""
+        },
+        "keywords": [
+          "ops_"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "adafruit-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:adafruit)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "adafruit"
+        ]
+      },
+      {
+        "id": "adobe-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:adobe)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "adobe"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "adobe-client-secret",
+        "regex": {
+          "source": `\\b(p8e-[a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "p8e-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "age-secret-key",
+        "regex": {
+          "source": "AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",
+          "flags": ""
+        },
+        "keywords": [
+          "age-secret-key-1"
+        ]
+      },
+      {
+        "id": "airtable-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:airtable)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{17})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "airtable"
+        ]
+      },
+      {
+        "id": "airtable-personnal-access-token",
+        "regex": {
+          "source": "\\b(pat[[:alnum:]]{14}\\.[a-f0-9]{64})\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "airtable"
+        ]
+      },
+      {
+        "id": "algolia-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:algolia)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "algolia"
+        ]
+      },
+      {
+        "id": "alibaba-access-key-id",
+        "regex": {
+          "source": `\\b(LTAI[a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "ltai"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "alibaba-secret-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:alibaba)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{30})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "alibaba"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "anthropic-admin-api-key",
+        "regex": {
+          "source": `\\b(sk-ant-admin01-[a-zA-Z0-9_\\-]{93}AA)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sk-ant-admin01"
+        ]
+      },
+      {
+        "id": "anthropic-api-key",
+        "regex": {
+          "source": `\\b(sk-ant-api03-[a-zA-Z0-9_\\-]{93}AA)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sk-ant-api03"
+        ]
+      },
+      {
+        "id": "artifactory-api-key",
+        "regex": {
+          "source": "\\bAKCp[A-Za-z0-9]{69}\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "akcp"
+        ],
+        "entropy": 4.5
+      },
+      {
+        "id": "artifactory-reference-token",
+        "regex": {
+          "source": "\\bcmVmd[A-Za-z0-9]{59}\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "cmvmd"
+        ],
+        "entropy": 4.5
+      },
+      {
+        "id": "asana-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:asana)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "asana"
+        ]
+      },
+      {
+        "id": "asana-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:asana)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "asana"
+        ]
+      },
+      {
+        "id": "atlassian-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:(?:ATLASSIAN|[Aa]tlassian)|(?:CONFLUENCE|[Cc]onfluence)|(?:JIRA|[Jj]ira))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20}[a-f0-9]{4})(?:[\\x60'"\\s;]|\\\\[nr]|$)|\\b(ATATT3[A-Za-z0-9_\\-=]{186})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "atlassian",
+          "confluence",
+          "jira",
+          "atatt3"
+        ],
+        "entropy": 3.5
+      },
+      {
+        "id": "authress-service-client-access-key",
+        "regex": {
+          "source": `\\b((?:sc|ext|scauth|authress)_[a-z0-9]{5,30}\\.[a-z0-9]{4,6}\\.(?:acc)[_-][a-z0-9-]{10,32}\\.[a-z0-9+/_=-]{30,120})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sc_",
+          "ext_",
+          "scauth_",
+          "authress_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "aws-access-token",
+        "regex": {
+          "source": "\\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "a3t",
+          "akia",
+          "asia",
+          "abia",
+          "acca"
+        ],
+        "entropy": 3,
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": ".+EXAMPLE$",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "aws-amazon-bedrock-api-key-long-lived",
+        "regex": {
+          "source": `\\b(ABSK[A-Za-z0-9+/]{109,269}={0,2})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "absk"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "aws-amazon-bedrock-api-key-short-lived",
+        "regex": {
+          "source": "bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t",
+          "flags": ""
+        },
+        "keywords": [
+          "bedrock-api-key-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "azure-ad-client-secret",
+        "regex": {
+          "source": `(?:^|[\\\\'"\\x60\\s>=:(,)])([a-zA-Z0-9_~.]{3}\\dQ~[a-zA-Z0-9_~.-]{31,34})(?:$|[\\\\'"\\x60\\s<),])`,
+          "flags": ""
+        },
+        "keywords": [
+          "q~"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "beamer-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:beamer)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(b_[a-z0-9=_\\-]{44})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "beamer"
+        ]
+      },
+      {
+        "id": "bitbucket-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:bitbucket)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "bitbucket"
+        ]
+      },
+      {
+        "id": "bitbucket-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:bitbucket)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "bitbucket"
+        ]
+      },
+      {
+        "id": "bittrex-access-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:bittrex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "bittrex"
+        ]
+      },
+      {
+        "id": "bittrex-secret-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:bittrex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "bittrex"
+        ]
+      },
+      {
+        "id": "cisco-meraki-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:(?:[Mm]eraki|MERAKI))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "meraki"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "clickhouse-cloud-api-secret-key",
+        "regex": {
+          "source": "\\b(4b1d[A-Za-z0-9]{38})\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "4b1d"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "clojars-api-token",
+        "regex": {
+          "source": "CLOJARS_[a-z0-9]{60}",
+          "flags": "i"
+        },
+        "keywords": [
+          "clojars_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "cloudflare-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:cloudflare)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "cloudflare"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "cloudflare-global-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:cloudflare)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{37})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "cloudflare"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "cloudflare-origin-ca-key",
+        "regex": {
+          "source": `\\b(v1\\.0-[a-f0-9]{24}-[a-f0-9]{146})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "cloudflare",
+          "v1.0-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "codecov-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:codecov)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "codecov"
+        ]
+      },
+      {
+        "id": "cohere-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:cohere|CO_API_KEY)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-zA-Z0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "cohere",
+          "co_api_key"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "coinbase-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:coinbase)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "coinbase"
+        ]
+      },
+      {
+        "id": "confluent-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:confluent)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "confluent"
+        ]
+      },
+      {
+        "id": "confluent-secret-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:confluent)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "confluent"
+        ]
+      },
+      {
+        "id": "contentful-delivery-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:contentful)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{43})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "contentful"
+        ]
+      },
+      {
+        "id": "curl-auth-header",
+        "regex": {
+          "source": `\\bcurl\\b(?:.*?|.*?(?:[\\r\\n]{1,2}.*?){1,5})[ \\t\\n\\r](?:-H|--header)(?:=|[ \\t]{0,5})(?:"(?:Authorization:[ \\t]{0,5}(?:Basic[ \\t]([a-z0-9+/]{8,}={0,3})|(?:Bearer|(?:Api-)?Token)[ \\t]([\\w=~@.+/-]{8,})|([\\w=~@.+/-]{8,}))|(?:(?:X-(?:[a-z]+-)?)?(?:Api-?)?(?:Key|Token)):[ \\t]{0,5}([\\w=~@.+/-]{8,}))"|'(?:Authorization:[ \\t]{0,5}(?:Basic[ \\t]([a-z0-9+/]{8,}={0,3})|(?:Bearer|(?:Api-)?Token)[ \\t]([\\w=~@.+/-]{8,})|([\\w=~@.+/-]{8,}))|(?:(?:X-(?:[a-z]+-)?)?(?:Api-?)?(?:Key|Token)):[ \\t]{0,5}([\\w=~@.+/-]{8,}))')(?:\\B|\\s|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "curl"
+        ],
+        "entropy": 2.75
+      },
+      {
+        "id": "curl-auth-user",
+        "regex": {
+          "source": `\\bcurl\\b(?:.*|.*(?:[\\r\\n]{1,2}.*){1,5})[ \\t\\n\\r](?:-u|--user)(?:=|[ \\t]{0,5})("(:[^"]{3,}|[^:"]{3,}:|[^:"]{3,}:[^"]{3,})"|'([^:']{3,}:[^']{3,})'|((?:"[^"]{3,}"|'[^']{3,}'|[\\w$@.-]+):(?:"[^"]{3,}"|'[^']{3,}'|[\\w\${}@.-]+)))(?:\\s|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "curl"
+        ],
+        "entropy": 2,
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": "[^:]+:(?:change(?:it|me)|pass(?:word)?|pwd|test|token|\\*+|x+)",
+                "flags": ""
+              },
+              {
+                "source": `['"]?<[^>]+>['"]?:['"]?<[^>]+>|<[^:]+:[^>]+>['"]?`,
+                "flags": ""
+              },
+              {
+                "source": "[^:]+:\\[[^]]+]",
+                "flags": ""
+              },
+              {
+                "source": `['"]?[^:]+['"]?:['"]?\\$(?:\\d|\\w+|\\{(?:\\d|\\w+)})['"]?`,
+                "flags": ""
+              },
+              {
+                "source": "\\$\\([^)]+\\):\\$\\([^)]+\\)",
+                "flags": ""
+              },
+              {
+                "source": `['"]?\\$?{{[^}]+}}['"]?:['"]?\\$?{{[^}]+}}['"]?`,
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "databricks-api-token",
+        "regex": {
+          "source": `\\b(dapi[a-f0-9]{32}(?:-\\d)?)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "dapi"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "datadog-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:datadog)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "datadog"
+        ]
+      },
+      {
+        "id": "defined-networking-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:dnkey)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(dnkey-[a-z0-9=_\\-]{26}-[a-z0-9=_\\-]{52})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "dnkey"
+        ]
+      },
+      {
+        "id": "digitalocean-access-token",
+        "regex": {
+          "source": `\\b(doo_v1_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "doo_v1_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "digitalocean-pat",
+        "regex": {
+          "source": `\\b(dop_v1_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "dop_v1_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "digitalocean-refresh-token",
+        "regex": {
+          "source": `\\b(dor_v1_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "dor_v1_"
+        ]
+      },
+      {
+        "id": "discord-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:discord)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "discord"
+        ]
+      },
+      {
+        "id": "discord-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:discord)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{18})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "discord"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "discord-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:discord)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "discord"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "doppler-api-token",
+        "regex": {
+          "source": "dp\\.pt\\.[a-z0-9]{43}",
+          "flags": "i"
+        },
+        "keywords": [
+          "dp.pt."
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "droneci-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:droneci)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "droneci"
+        ]
+      },
+      {
+        "id": "dropbox-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:dropbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{15})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "dropbox"
+        ]
+      },
+      {
+        "id": "dropbox-long-lived-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:dropbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{11}(AAAAAAAAAA)[a-z0-9\\-_=]{43})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "dropbox"
+        ]
+      },
+      {
+        "id": "dropbox-short-lived-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:dropbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(sl\\.[a-z0-9\\-=_]{135})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "dropbox"
+        ]
+      },
+      {
+        "id": "duffel-api-token",
+        "regex": {
+          "source": "duffel_(?:test|live)_[a-z0-9_\\-=]{43}",
+          "flags": "i"
+        },
+        "keywords": [
+          "duffel_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "dynatrace-api-token",
+        "regex": {
+          "source": "dt0c01\\.[a-z0-9]{24}\\.[a-z0-9]{64}",
+          "flags": "i"
+        },
+        "keywords": [
+          "dt0c01."
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "easypost-api-token",
+        "regex": {
+          "source": "\\bEZAK[a-z0-9]{54}\\b",
+          "flags": "i"
+        },
+        "keywords": [
+          "ezak"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "easypost-test-api-token",
+        "regex": {
+          "source": "\\bEZTK[a-z0-9]{54}\\b",
+          "flags": "i"
+        },
+        "keywords": [
+          "eztk"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "etsy-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:(?:ETSY|[Ee]tsy))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "etsy"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "facebook-access-token",
+        "regex": {
+          "source": `\\b(\\d{15,16}(\\||%)[0-9a-z\\-_]{27,40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "facebook"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "facebook-page-access-token",
+        "regex": {
+          "source": `\\b(EAA[MC][a-z0-9]{100,})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "eaam",
+          "eaac"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "facebook-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:facebook)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "facebook"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "fastly-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:fastly)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "fastly"
+        ]
+      },
+      {
+        "id": "finicity-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:finicity)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "finicity"
+        ]
+      },
+      {
+        "id": "finicity-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:finicity)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "finicity"
+        ]
+      },
+      {
+        "id": "finnhub-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:finnhub)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "finnhub"
+        ]
+      },
+      {
+        "id": "flickr-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:flickr)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "flickr"
+        ]
+      },
+      {
+        "id": "flutterwave-encryption-key",
+        "regex": {
+          "source": "FLWSECK_TEST-[a-h0-9]{12}",
+          "flags": "i"
+        },
+        "keywords": [
+          "flwseck_test"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "flutterwave-public-key",
+        "regex": {
+          "source": "FLWPUBK_TEST-[a-h0-9]{32}-X",
+          "flags": "i"
+        },
+        "keywords": [
+          "flwpubk_test"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "flutterwave-secret-key",
+        "regex": {
+          "source": "FLWSECK_TEST-[a-h0-9]{32}-X",
+          "flags": "i"
+        },
+        "keywords": [
+          "flwseck_test"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "flyio-access-token",
+        "regex": {
+          "source": `\\b((?:fo1_[\\w-]{43}|fm1[ar]_[a-zA-Z0-9+\\/]{100,}={0,3}|fm2_[a-zA-Z0-9+\\/]{100,}={0,3}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "fo1_",
+          "fm1",
+          "fm2_"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "frameio-api-token",
+        "regex": {
+          "source": "fio-u-[a-z0-9\\-_=]{64}",
+          "flags": "i"
+        },
+        "keywords": [
+          "fio-u-"
+        ]
+      },
+      {
+        "id": "freemius-secret-key",
+        "regex": {
+          "source": `["']secret_key["']\\s*=>\\s*["'](sk_[\\S]{29})["']`,
+          "flags": "i"
+        },
+        "keywords": [
+          "secret_key"
+        ],
+        "scopePath": {
+          "source": "\\.php$",
+          "flags": "i"
+        }
+      },
+      {
+        "id": "freshbooks-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:freshbooks)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "freshbooks"
+        ]
+      },
+      {
+        "id": "gcp-api-key",
+        "regex": {
+          "source": `\\b(AIza[\\w-]{35})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "aiza"
+        ],
+        "entropy": 4,
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": "AIzaSyabcdefghijklmnopqrstuvwxyz1234567",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyAnLA7NfeLquW1tJFpx_eQCxoX-oo6YyIs",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyCkEhVjf3pduRDt6d1yKOMitrUEke8agEM",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyDMAScliyLx7F0NPDEJi1QmyCgHIAODrlU",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyD3asb-2pEZVqMkmL6M9N6nHZRR_znhrh0",
+                "flags": ""
+              },
+              {
+                "source": "AIzayDNSXIbFmlXbIE6mCzDLQAqITYefhixbX4A",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyAdOS2zB6NCsk1pCdZ4-P6GBdi_UUPwX7c",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyASWm6HmTMdYWpgMnjRBjxcQ9CKctWmLd4",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyANUvH9H9BsUccjsu2pCmEkOPjjaXeDQgY",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyA5_iVawFQ8ABuTZNUdcwERLJv_a_p4wtM",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyA4UrcGxgwQFTfaI3no3t7Lt1sjmdnP5sQ",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyDSb51JiIcB6OJpwwMicseKRhhrOq1cS7g",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyBF2RrAIm4a0mO64EShQfqfd2AFnzAvvuU",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyBcE-OOIbhjyR83gm4r2MFCu4MJmprNXsw",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyB8qGxt4ec15vitgn44duC5ucxaOi4FmqE",
+                "flags": ""
+              },
+              {
+                "source": "AIzaSyA8vmApnrHNFE0bApF4hoZ11srVL_n0nvY",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "generic-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:access|auth|(?:[Aa]pi|API)|credential|creds|key|passw(?:or)?d|secret|token)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([\\w.=-]{10,150}|[a-z0-9][a-z0-9+/]{11,}={0,3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "access",
+          "api",
+          "auth",
+          "key",
+          "credential",
+          "creds",
+          "passwd",
+          "password",
+          "secret",
+          "token"
+        ],
+        "entropy": 3.5,
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": "^[a-zA-Z_.-]+$",
+                "flags": ""
+              }
+            ]
+          },
+          {
+            "regexTarget": "match",
+            "regexes": [
+              {
+                "source": "(?:access(?:ibility|or)|access[_.-]?id|random[_.-]?access|api[_.-]?(?:id|name|version)|rapid|capital|[a-z0-9-]*?api[a-z0-9-]*?:jar:|author|X-MS-Exchange-Organization-Auth|Authentication-Results|(?:credentials?[_.-]?id|withCredentials)|(?:bucket|foreign|hot|idx|natural|primary|pub(?:lic)?|schema|sequence)[_.-]?key|(?:turkey)|key[_.-]?(?:alias|board|code|frame|id|length|mesh|name|pair|press(?:ed)?|ring|selector|signature|size|stone|storetype|word|up|down|left|right)|key[_.-]?vault[_.-]?(?:id|name)|keyVaultToStoreSecrets|key(?:store|tab)[_.-]?(?:file|path)|issuerkeyhash|(?:[DdMm]onkey|[DM]ONKEY)|keying|(?:secret)[_.-]?(?:length|name|size)|UserSecretsId|(?:csrf)[_.-]?token|(?:io\\.jsonwebtoken[ \\t]?:[ \\t]?[\\w-]+)|(?:api|credentials|token)[_.-]?(?:endpoint|ur[il])|public[_.-]?token|(?:key|token)[_.-]?file|(?:(?:[A-Z_]+=\\n[A-Z_]+=|[a-z_]+=\\n[a-z_]+=)(?:\\n|$))|(?:(?:[A-Z.]+=\\n[A-Z.]+=|[a-z.]+=\\n[a-z.]+=)(?:\\n|$)))",
+                "flags": "i"
+              }
+            ],
+            "stopwords": [
+              "000000",
+              "6fe4476ee5a1832882e326b506d14126",
+              "_ec2_",
+              "aaaaaa",
+              "about",
+              "abstract",
+              "academy",
+              "acces",
+              "account",
+              "act-",
+              "act.",
+              "act_",
+              "action",
+              "active",
+              "actively",
+              "activity",
+              "adapter",
+              "add-",
+              "add-on",
+              "add.",
+              "add_",
+              "addon",
+              "addres",
+              "admin",
+              "adobe",
+              "advanced",
+              "adventure",
+              "agent",
+              "agile",
+              "air-",
+              "air.",
+              "air_",
+              "ajax",
+              "akka",
+              "alert",
+              "alfred",
+              "algorithm",
+              "all-",
+              "all.",
+              "all_",
+              "alloy",
+              "alpha",
+              "amazon",
+              "amqp",
+              "analysi",
+              "analytic",
+              "analyzer",
+              "android",
+              "angular",
+              "angularj",
+              "animate",
+              "animation",
+              "another",
+              "ansible",
+              "answer",
+              "ant-",
+              "ant.",
+              "ant_",
+              "any-",
+              "any.",
+              "any_",
+              "apache",
+              "app-",
+              "app.",
+              "app_",
+              "apple",
+              "arch",
+              "archive",
+              "archived",
+              "arduino",
+              "array",
+              "art-",
+              "art.",
+              "art_",
+              "article",
+              "asp-",
+              "asp.",
+              "asp_",
+              "asset",
+              "async",
+              "atom",
+              "attention",
+              "audio",
+              "audit",
+              "aura",
+              "auth",
+              "author",
+              "authorize",
+              "auto",
+              "automated",
+              "automatic",
+              "awesome",
+              "aws_",
+              "azure",
+              "back",
+              "backbone",
+              "backend",
+              "backup",
+              "bar-",
+              "bar.",
+              "bar_",
+              "base",
+              "based",
+              "bash",
+              "basic",
+              "batch",
+              "been",
+              "beer",
+              "behavior",
+              "being",
+              "benchmark",
+              "best",
+              "beta",
+              "better",
+              "big-",
+              "big.",
+              "big_",
+              "binary",
+              "binding",
+              "bit-",
+              "bit.",
+              "bit_",
+              "bitcoin",
+              "block",
+              "blog",
+              "board",
+              "book",
+              "bookmark",
+              "boost",
+              "boot",
+              "bootstrap",
+              "bosh",
+              "bot-",
+              "bot.",
+              "bot_",
+              "bower",
+              "box-",
+              "box.",
+              "box_",
+              "boxen",
+              "bracket",
+              "branch",
+              "bridge",
+              "browser",
+              "brunch",
+              "buffer",
+              "bug-",
+              "bug.",
+              "bug_",
+              "build",
+              "builder",
+              "building",
+              "buildout",
+              "buildpack",
+              "built",
+              "bundle",
+              "busines",
+              "but-",
+              "but.",
+              "but_",
+              "button",
+              "cache",
+              "caching",
+              "cakephp",
+              "calendar",
+              "call",
+              "camera",
+              "campfire",
+              "can-",
+              "can.",
+              "can_",
+              "canva",
+              "captcha",
+              "capture",
+              "card",
+              "carousel",
+              "case",
+              "cassandra",
+              "cat-",
+              "cat.",
+              "cat_",
+              "category",
+              "center",
+              "cento",
+              "challenge",
+              "change",
+              "changelog",
+              "channel",
+              "chart",
+              "chat",
+              "cheat",
+              "check",
+              "checker",
+              "chef",
+              "ches",
+              "chinese",
+              "chosen",
+              "chrome",
+              "ckeditor",
+              "clas",
+              "classe",
+              "classic",
+              "clean",
+              "cli-",
+              "cli.",
+              "cli_",
+              "client",
+              "clojure",
+              "clone",
+              "closure",
+              "cloud",
+              "club",
+              "cluster",
+              "cms-",
+              "cms_",
+              "coco",
+              "code",
+              "coding",
+              "coffee",
+              "color",
+              "combination",
+              "combo",
+              "command",
+              "commander",
+              "comment",
+              "commit",
+              "common",
+              "community",
+              "compas",
+              "compiler",
+              "complete",
+              "component",
+              "composer",
+              "computer",
+              "computing",
+              "con-",
+              "con.",
+              "con_",
+              "concept",
+              "conf",
+              "config",
+              "connect",
+              "connector",
+              "console",
+              "contact",
+              "container",
+              "contao",
+              "content",
+              "contest",
+              "context",
+              "control",
+              "convert",
+              "converter",
+              "conway'",
+              "cookbook",
+              "cookie",
+              "cool",
+              "copy",
+              "cordova",
+              "core",
+              "couchbase",
+              "couchdb",
+              "countdown",
+              "counter",
+              "course",
+              "craft",
+              "crawler",
+              "create",
+              "creating",
+              "creator",
+              "credential",
+              "crm-",
+              "crm.",
+              "crm_",
+              "cros",
+              "crud",
+              "csv-",
+              "csv.",
+              "csv_",
+              "cube",
+              "cucumber",
+              "cuda",
+              "current",
+              "currently",
+              "custom",
+              "daemon",
+              "dark",
+              "dart",
+              "dash",
+              "dashboard",
+              "data",
+              "database",
+              "date",
+              "day-",
+              "day.",
+              "day_",
+              "dead",
+              "debian",
+              "debug",
+              "debugger",
+              "deck",
+              "define",
+              "del-",
+              "del.",
+              "del_",
+              "delete",
+              "demo",
+              "deploy",
+              "design",
+              "designer",
+              "desktop",
+              "detection",
+              "detector",
+              "dev-",
+              "dev.",
+              "dev_",
+              "develop",
+              "developer",
+              "device",
+              "devise",
+              "diff",
+              "digital",
+              "directive",
+              "directory",
+              "discovery",
+              "display",
+              "django",
+              "dns-",
+              "dns_",
+              "doc-",
+              "doc.",
+              "doc_",
+              "docker",
+              "docpad",
+              "doctrine",
+              "document",
+              "doe-",
+              "doe.",
+              "doe_",
+              "dojo",
+              "dom-",
+              "dom.",
+              "dom_",
+              "domain",
+              "don't",
+              "done",
+              "dot-",
+              "dot.",
+              "dot_",
+              "dotfile",
+              "download",
+              "draft",
+              "drag",
+              "drill",
+              "drive",
+              "driven",
+              "driver",
+              "drop",
+              "dropbox",
+              "drupal",
+              "dsl-",
+              "dsl.",
+              "dsl_",
+              "dynamic",
+              "easy",
+              "ecdsa",
+              "eclipse",
+              "edit",
+              "editing",
+              "edition",
+              "editor",
+              "element",
+              "emac",
+              "email",
+              "embed",
+              "embedded",
+              "ember",
+              "emitter",
+              "emulator",
+              "encoding",
+              "endpoint",
+              "engine",
+              "english",
+              "enhanced",
+              "entity",
+              "entry",
+              "env_",
+              "episode",
+              "erlang",
+              "error",
+              "espresso",
+              "event",
+              "evented",
+              "example",
+              "exchange",
+              "exercise",
+              "experiment",
+              "expire",
+              "exploit",
+              "explorer",
+              "export",
+              "exporter",
+              "expres",
+              "ext-",
+              "ext.",
+              "ext_",
+              "extended",
+              "extension",
+              "external",
+              "extra",
+              "extractor",
+              "fabric",
+              "facebook",
+              "factory",
+              "fake",
+              "fast",
+              "feature",
+              "feed",
+              "fewfwef",
+              "ffmpeg",
+              "field",
+              "file",
+              "filter",
+              "find",
+              "finder",
+              "firefox",
+              "firmware",
+              "first",
+              "fish",
+              "fix-",
+              "fix_",
+              "flash",
+              "flask",
+              "flat",
+              "flex",
+              "flexible",
+              "flickr",
+              "flow",
+              "fluent",
+              "fluentd",
+              "fluid",
+              "folder",
+              "font",
+              "force",
+              "foreman",
+              "fork",
+              "form",
+              "format",
+              "formatter",
+              "forum",
+              "foundry",
+              "framework",
+              "free",
+              "friend",
+              "friendly",
+              "front-end",
+              "frontend",
+              "ftp-",
+              "ftp.",
+              "ftp_",
+              "fuel",
+              "full",
+              "fun-",
+              "fun.",
+              "fun_",
+              "func",
+              "future",
+              "gaia",
+              "gallery",
+              "game",
+              "gateway",
+              "gem-",
+              "gem.",
+              "gem_",
+              "gen-",
+              "gen.",
+              "gen_",
+              "general",
+              "generator",
+              "generic",
+              "genetic",
+              "get-",
+              "get.",
+              "get_",
+              "getenv",
+              "getting",
+              "ghost",
+              "gist",
+              "git-",
+              "git.",
+              "git_",
+              "github",
+              "gitignore",
+              "gitlab",
+              "glas",
+              "gmail",
+              "gnome",
+              "gnu-",
+              "gnu.",
+              "gnu_",
+              "goal",
+              "golang",
+              "gollum",
+              "good",
+              "google",
+              "gpu-",
+              "gpu.",
+              "gpu_",
+              "gradle",
+              "grail",
+              "graph",
+              "graphic",
+              "great",
+              "grid",
+              "groovy",
+              "group",
+              "grunt",
+              "guard",
+              "gui-",
+              "gui.",
+              "gui_",
+              "guide",
+              "guideline",
+              "gulp",
+              "gwt-",
+              "gwt.",
+              "gwt_",
+              "hack",
+              "hackathon",
+              "hacker",
+              "hacking",
+              "hadoop",
+              "haml",
+              "handler",
+              "hardware",
+              "has-",
+              "has_",
+              "hash",
+              "haskell",
+              "have",
+              "haxe",
+              "hello",
+              "help",
+              "helper",
+              "here",
+              "hero",
+              "heroku",
+              "high",
+              "hipchat",
+              "history",
+              "home",
+              "homebrew",
+              "homepage",
+              "hook",
+              "host",
+              "hosting",
+              "hot-",
+              "hot.",
+              "hot_",
+              "house",
+              "how-",
+              "how.",
+              "how_",
+              "html",
+              "http",
+              "hub-",
+              "hub.",
+              "hub_",
+              "hubot",
+              "human",
+              "icon",
+              "ide-",
+              "ide.",
+              "ide_",
+              "idea",
+              "identity",
+              "idiomatic",
+              "image",
+              "impact",
+              "import",
+              "important",
+              "importer",
+              "impres",
+              "index",
+              "infinite",
+              "info",
+              "injection",
+              "inline",
+              "input",
+              "inside",
+              "inspector",
+              "instagram",
+              "install",
+              "installer",
+              "instant",
+              "intellij",
+              "interface",
+              "internet",
+              "interview",
+              "into",
+              "intro",
+              "ionic",
+              "iphone",
+              "ipython",
+              "irc-",
+              "irc_",
+              "iso-",
+              "iso.",
+              "iso_",
+              "issue",
+              "jade",
+              "jasmine",
+              "java",
+              "jbos",
+              "jekyll",
+              "jenkin",
+              "jetbrains",
+              "job-",
+              "job.",
+              "job_",
+              "joomla",
+              "jpa-",
+              "jpa.",
+              "jpa_",
+              "jquery",
+              "json",
+              "just",
+              "kafka",
+              "karma",
+              "kata",
+              "kernel",
+              "keyboard",
+              "kindle",
+              "kit-",
+              "kit.",
+              "kit_",
+              "kitchen",
+              "knife",
+              "koan",
+              "kohana",
+              "lab-",
+              "lab.",
+              "lab_",
+              "lambda",
+              "lamp",
+              "language",
+              "laravel",
+              "last",
+              "latest",
+              "latex",
+              "launcher",
+              "layer",
+              "layout",
+              "lazy",
+              "ldap",
+              "leaflet",
+              "league",
+              "learn",
+              "learning",
+              "led-",
+              "led.",
+              "led_",
+              "leetcode",
+              "les-",
+              "les.",
+              "les_",
+              "level",
+              "leveldb",
+              "lib-",
+              "lib.",
+              "lib_",
+              "librarie",
+              "library",
+              "license",
+              "life",
+              "liferay",
+              "light",
+              "lightbox",
+              "like",
+              "line",
+              "link",
+              "linked",
+              "linkedin",
+              "linux",
+              "lisp",
+              "list",
+              "lite",
+              "little",
+              "load",
+              "loader",
+              "local",
+              "location",
+              "lock",
+              "log-",
+              "log.",
+              "log_",
+              "logger",
+              "logging",
+              "logic",
+              "login",
+              "logstash",
+              "longer",
+              "look",
+              "love",
+              "lua-",
+              "lua.",
+              "lua_",
+              "mac-",
+              "mac.",
+              "mac_",
+              "machine",
+              "made",
+              "magento",
+              "magic",
+              "mail",
+              "make",
+              "maker",
+              "making",
+              "man-",
+              "man.",
+              "man_",
+              "manage",
+              "manager",
+              "manifest",
+              "manual",
+              "map-",
+              "map.",
+              "map_",
+              "mapper",
+              "mapping",
+              "markdown",
+              "markup",
+              "master",
+              "math",
+              "matrix",
+              "maven",
+              "md5",
+              "mean",
+              "media",
+              "mediawiki",
+              "meetup",
+              "memcached",
+              "memory",
+              "menu",
+              "merchant",
+              "message",
+              "messaging",
+              "meta",
+              "metadata",
+              "meteor",
+              "method",
+              "metric",
+              "micro",
+              "middleman",
+              "migration",
+              "minecraft",
+              "miner",
+              "mini",
+              "minimal",
+              "mirror",
+              "mit-",
+              "mit.",
+              "mit_",
+              "mobile",
+              "mocha",
+              "mock",
+              "mod-",
+              "mod.",
+              "mod_",
+              "mode",
+              "model",
+              "modern",
+              "modular",
+              "module",
+              "modx",
+              "money",
+              "mongo",
+              "mongodb",
+              "mongoid",
+              "mongoose",
+              "monitor",
+              "monkey",
+              "more",
+              "motion",
+              "moved",
+              "movie",
+              "mozilla",
+              "mqtt",
+              "mule",
+              "multi",
+              "multiple",
+              "music",
+              "mustache",
+              "mvc-",
+              "mvc.",
+              "mvc_",
+              "mysql",
+              "nagio",
+              "name",
+              "native",
+              "need",
+              "neo-",
+              "neo.",
+              "neo_",
+              "nest",
+              "nested",
+              "net-",
+              "net.",
+              "net_",
+              "nette",
+              "network",
+              "new-",
+              "new.",
+              "new_",
+              "next",
+              "nginx",
+              "ninja",
+              "nlp-",
+              "nlp.",
+              "nlp_",
+              "node",
+              "nodej",
+              "nosql",
+              "not-",
+              "not.",
+              "not_",
+              "note",
+              "notebook",
+              "notepad",
+              "notice",
+              "notifier",
+              "now-",
+              "now.",
+              "now_",
+              "number",
+              "oauth",
+              "object",
+              "objective",
+              "obsolete",
+              "ocaml",
+              "octopres",
+              "official",
+              "old-",
+              "old.",
+              "old_",
+              "onboard",
+              "online",
+              "only",
+              "open",
+              "opencv",
+              "opengl",
+              "openshift",
+              "openwrt",
+              "option",
+              "oracle",
+              "org-",
+              "org.",
+              "org_",
+              "origin",
+              "original",
+              "orm-",
+              "orm.",
+              "orm_",
+              "osx-",
+              "osx_",
+              "our-",
+              "our.",
+              "our_",
+              "out-",
+              "out.",
+              "out_",
+              "output",
+              "over",
+              "overview",
+              "own-",
+              "own.",
+              "own_",
+              "pack",
+              "package",
+              "packet",
+              "page",
+              "panel",
+              "paper",
+              "paperclip",
+              "para",
+              "parallax",
+              "parallel",
+              "parse",
+              "parser",
+              "parsing",
+              "particle",
+              "party",
+              "password",
+              "patch",
+              "path",
+              "pattern",
+              "payment",
+              "paypal",
+              "pdf-",
+              "pdf.",
+              "pdf_",
+              "pebble",
+              "people",
+              "perl",
+              "personal",
+              "phalcon",
+              "phoenix",
+              "phone",
+              "phonegap",
+              "photo",
+              "php-",
+              "php.",
+              "php_",
+              "physic",
+              "picker",
+              "pipeline",
+              "platform",
+              "play",
+              "player",
+              "please",
+              "plu-",
+              "plu.",
+              "plu_",
+              "plug-in",
+              "plugin",
+              "plupload",
+              "png-",
+              "png.",
+              "png_",
+              "poker",
+              "polyfill",
+              "polymer",
+              "pool",
+              "pop-",
+              "pop.",
+              "pop_",
+              "popcorn",
+              "popup",
+              "port",
+              "portable",
+              "portal",
+              "portfolio",
+              "post",
+              "power",
+              "powered",
+              "powerful",
+              "prelude",
+              "pretty",
+              "preview",
+              "principle",
+              "print",
+              "pro-",
+              "pro.",
+              "pro_",
+              "problem",
+              "proc",
+              "product",
+              "profile",
+              "profiler",
+              "program",
+              "progres",
+              "project",
+              "protocol",
+              "prototype",
+              "provider",
+              "proxy",
+              "public",
+              "pull",
+              "puppet",
+              "pure",
+              "purpose",
+              "push",
+              "pusher",
+              "pyramid",
+              "python",
+              "quality",
+              "query",
+              "queue",
+              "quick",
+              "rabbitmq",
+              "rack",
+              "radio",
+              "rail",
+              "railscast",
+              "random",
+              "range",
+              "raspberry",
+              "rdf-",
+              "rdf.",
+              "rdf_",
+              "react",
+              "reactive",
+              "read",
+              "reader",
+              "readme",
+              "ready",
+              "real",
+              "real-time",
+              "reality",
+              "realtime",
+              "recipe",
+              "recorder",
+              "red-",
+              "red.",
+              "red_",
+              "reddit",
+              "redi",
+              "redmine",
+              "reference",
+              "refinery",
+              "refresh",
+              "registry",
+              "related",
+              "release",
+              "remote",
+              "rendering",
+              "repo",
+              "report",
+              "request",
+              "require",
+              "required",
+              "requirej",
+              "research",
+              "resource",
+              "response",
+              "resque",
+              "rest",
+              "restful",
+              "resume",
+              "reveal",
+              "reverse",
+              "review",
+              "riak",
+              "rich",
+              "right",
+              "ring",
+              "robot",
+              "role",
+              "room",
+              "router",
+              "routing",
+              "rpc-",
+              "rpc.",
+              "rpc_",
+              "rpg-",
+              "rpg.",
+              "rpg_",
+              "rspec",
+              "ruby-",
+              "ruby.",
+              "ruby_",
+              "rule",
+              "run-",
+              "run.",
+              "run_",
+              "runner",
+              "running",
+              "runtime",
+              "rust",
+              "rvm-",
+              "rvm.",
+              "rvm_",
+              "salt",
+              "sample",
+              "sandbox",
+              "sas-",
+              "sas.",
+              "sas_",
+              "sbt-",
+              "sbt.",
+              "sbt_",
+              "scala",
+              "scalable",
+              "scanner",
+              "schema",
+              "scheme",
+              "school",
+              "science",
+              "scraper",
+              "scratch",
+              "screen",
+              "script",
+              "scroll",
+              "scs-",
+              "scs.",
+              "scs_",
+              "sdk-",
+              "sdk.",
+              "sdk_",
+              "sdl-",
+              "sdl.",
+              "sdl_",
+              "search",
+              "secure",
+              "security",
+              "see-",
+              "see.",
+              "see_",
+              "seed",
+              "select",
+              "selector",
+              "selenium",
+              "semantic",
+              "sencha",
+              "send",
+              "sentiment",
+              "serie",
+              "server",
+              "service",
+              "session",
+              "set-",
+              "set.",
+              "set_",
+              "setting",
+              "setup",
+              "sha1",
+              "sha2",
+              "sha256",
+              "share",
+              "shared",
+              "sharing",
+              "sheet",
+              "shell",
+              "shield",
+              "shipping",
+              "shop",
+              "shopify",
+              "shortener",
+              "should",
+              "show",
+              "showcase",
+              "side",
+              "silex",
+              "simple",
+              "simulator",
+              "single",
+              "site",
+              "skeleton",
+              "sketch",
+              "skin",
+              "slack",
+              "slide",
+              "slider",
+              "slim",
+              "small",
+              "smart",
+              "smtp",
+              "snake",
+              "snapshot",
+              "snippet",
+              "soap",
+              "social",
+              "socket",
+              "software",
+              "solarized",
+              "solr",
+              "solution",
+              "solver",
+              "some",
+              "soon",
+              "source",
+              "space",
+              "spark",
+              "spatial",
+              "spec",
+              "sphinx",
+              "spine",
+              "spotify",
+              "spree",
+              "spring",
+              "sprite",
+              "sql-",
+              "sql.",
+              "sql_",
+              "sqlite",
+              "ssh-",
+              "ssh.",
+              "ssh_",
+              "stack",
+              "staging",
+              "standard",
+              "stanford",
+              "start",
+              "started",
+              "starter",
+              "startup",
+              "stat",
+              "statamic",
+              "state",
+              "static",
+              "statistic",
+              "statsd",
+              "statu",
+              "steam",
+              "step",
+              "still",
+              "stm-",
+              "stm.",
+              "stm_",
+              "storage",
+              "store",
+              "storm",
+              "story",
+              "strategy",
+              "stream",
+              "streaming",
+              "string",
+              "stripe",
+              "structure",
+              "studio",
+              "study",
+              "stuff",
+              "style",
+              "sublime",
+              "sugar",
+              "suite",
+              "summary",
+              "super",
+              "support",
+              "supported",
+              "svg-",
+              "svg.",
+              "svg_",
+              "svn-",
+              "svn.",
+              "svn_",
+              "swagger",
+              "swift",
+              "switch",
+              "switcher",
+              "symfony",
+              "symphony",
+              "sync",
+              "synopsi",
+              "syntax",
+              "system",
+              "tab-",
+              "tab.",
+              "tab_",
+              "table",
+              "tag-",
+              "tag.",
+              "tag_",
+              "talk",
+              "target",
+              "task",
+              "tcp-",
+              "tcp.",
+              "tcp_",
+              "tdd-",
+              "tdd.",
+              "tdd_",
+              "team",
+              "tech",
+              "template",
+              "term",
+              "terminal",
+              "testing",
+              "tetri",
+              "text",
+              "textmate",
+              "theme",
+              "theory",
+              "three",
+              "thrift",
+              "time",
+              "timeline",
+              "timer",
+              "tiny",
+              "tinymce",
+              "tip-",
+              "tip.",
+              "tip_",
+              "title",
+              "todo",
+              "todomvc",
+              "token",
+              "tool",
+              "toolbox",
+              "toolkit",
+              "top-",
+              "top.",
+              "top_",
+              "tornado",
+              "touch",
+              "tower",
+              "tracker",
+              "tracking",
+              "traffic",
+              "training",
+              "transfer",
+              "translate",
+              "transport",
+              "tree",
+              "trello",
+              "try-",
+              "try.",
+              "try_",
+              "tumblr",
+              "tut-",
+              "tut.",
+              "tut_",
+              "tutorial",
+              "tweet",
+              "twig",
+              "twitter",
+              "type",
+              "typo",
+              "ubuntu",
+              "uiview",
+              "ultimate",
+              "under",
+              "unit",
+              "unity",
+              "universal",
+              "unix",
+              "update",
+              "updated",
+              "upgrade",
+              "upload",
+              "uploader",
+              "uri-",
+              "uri.",
+              "uri_",
+              "url-",
+              "url.",
+              "url_",
+              "usage",
+              "usb-",
+              "usb.",
+              "usb_",
+              "use-",
+              "use.",
+              "use_",
+              "used",
+              "useful",
+              "user",
+              "using",
+              "util",
+              "utilitie",
+              "utility",
+              "vagrant",
+              "validator",
+              "value",
+              "variou",
+              "varnish",
+              "version",
+              "via-",
+              "via.",
+              "via_",
+              "video",
+              "view",
+              "viewer",
+              "vim-",
+              "vim.",
+              "vim_",
+              "vimrc",
+              "virtual",
+              "vision",
+              "visual",
+              "vpn",
+              "want",
+              "warning",
+              "watch",
+              "watcher",
+              "wave",
+              "way-",
+              "way.",
+              "way_",
+              "weather",
+              "web-",
+              "web_",
+              "webapp",
+              "webgl",
+              "webhook",
+              "webkit",
+              "webrtc",
+              "website",
+              "websocket",
+              "welcome",
+              "what",
+              "what'",
+              "when",
+              "where",
+              "which",
+              "why-",
+              "why.",
+              "why_",
+              "widget",
+              "wifi",
+              "wiki",
+              "win-",
+              "win.",
+              "win_",
+              "window",
+              "wip-",
+              "wip.",
+              "wip_",
+              "within",
+              "without",
+              "wizard",
+              "word",
+              "wordpres",
+              "work",
+              "worker",
+              "workflow",
+              "working",
+              "workshop",
+              "world",
+              "wrapper",
+              "write",
+              "writer",
+              "writing",
+              "written",
+              "www-",
+              "www.",
+              "www_",
+              "xamarin",
+              "xcode",
+              "xml-",
+              "xml.",
+              "xml_",
+              "xmpp",
+              "xxxxxx",
+              "yahoo",
+              "yaml",
+              "yandex",
+              "yeoman",
+              "yet-",
+              "yet.",
+              "yet_",
+              "yii-",
+              "yii.",
+              "yii_",
+              "youtube",
+              "yui-",
+              "yui.",
+              "yui_",
+              "zend",
+              "zero",
+              "zip-",
+              "zip.",
+              "zip_",
+              "zsh-",
+              "zsh.",
+              "zsh_"
+            ]
+          },
+          {
+            "regexTarget": "line",
+            "regexes": [
+              {
+                "source": "--mount=type=secret,",
+                "flags": ""
+              },
+              {
+                "source": `import[ \\t]+{[ \\t\\w,]+}[ \\t]+from[ \\t]+['"][^'"]+['"]`,
+                "flags": ""
+              }
+            ]
+          },
+          {
+            "condition": "AND",
+            "regexTarget": "line",
+            "regexes": [
+              {
+                "source": 'LICENSE[^=]*=\\s*"[^"]+',
+                "flags": ""
+              },
+              {
+                "source": 'LIC_FILES_CHKSUM[^=]*=\\s*"[^"]+',
+                "flags": ""
+              },
+              {
+                "source": 'SRC[^=]*=\\s*"[a-zA-Z0-9]+',
+                "flags": ""
+              }
+            ],
+            "paths": [
+              {
+                "source": "\\.bb$",
+                "flags": ""
+              },
+              {
+                "source": "\\.bbappend$",
+                "flags": ""
+              },
+              {
+                "source": "\\.bbclass$",
+                "flags": ""
+              },
+              {
+                "source": "\\.inc$",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "github-app-token",
+        "regex": {
+          "source": "(?:ghu|ghs)_[0-9a-zA-Z]{36}",
+          "flags": ""
+        },
+        "keywords": [
+          "ghu_",
+          "ghs_"
+        ],
+        "entropy": 3,
+        "allowlists": [
+          {
+            "paths": [
+              {
+                "source": "(?:^|/)@octokit/auth-token/README\\.md$",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "github-fine-grained-pat",
+        "regex": {
+          "source": "github_pat_\\w{82}",
+          "flags": ""
+        },
+        "keywords": [
+          "github_pat_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "github-oauth",
+        "regex": {
+          "source": "gho_[0-9a-zA-Z]{36}",
+          "flags": ""
+        },
+        "keywords": [
+          "gho_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "github-pat",
+        "regex": {
+          "source": "ghp_[0-9a-zA-Z]{36}",
+          "flags": ""
+        },
+        "keywords": [
+          "ghp_"
+        ],
+        "entropy": 3,
+        "allowlists": [
+          {
+            "paths": [
+              {
+                "source": "(?:^|/)@octokit/auth-token/README\\.md$",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "github-refresh-token",
+        "regex": {
+          "source": "ghr_[0-9a-zA-Z]{36}",
+          "flags": ""
+        },
+        "keywords": [
+          "ghr_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-cicd-job-token",
+        "regex": {
+          "source": "glcbt-[0-9a-zA-Z]{1,5}_[0-9a-zA-Z_-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "glcbt-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-deploy-token",
+        "regex": {
+          "source": "gldt-[0-9a-zA-Z_\\-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "gldt-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-feature-flag-client-token",
+        "regex": {
+          "source": "glffct-[0-9a-zA-Z_\\-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "glffct-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-feed-token",
+        "regex": {
+          "source": "glft-[0-9a-zA-Z_\\-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "glft-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-incoming-mail-token",
+        "regex": {
+          "source": "glimt-[0-9a-zA-Z_\\-]{25}",
+          "flags": ""
+        },
+        "keywords": [
+          "glimt-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-kubernetes-agent-token",
+        "regex": {
+          "source": "glagent-[0-9a-zA-Z_\\-]{50}",
+          "flags": ""
+        },
+        "keywords": [
+          "glagent-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-oauth-app-secret",
+        "regex": {
+          "source": "gloas-[0-9a-zA-Z_\\-]{64}",
+          "flags": ""
+        },
+        "keywords": [
+          "gloas-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-pat",
+        "regex": {
+          "source": "glpat-[\\w-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "glpat-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-pat-routable",
+        "regex": {
+          "source": "\\bglpat-[0-9a-zA-Z_-]{27,300}\\.[0-9a-z]{2}[0-9a-z]{7}\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "glpat-"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "gitlab-ptt",
+        "regex": {
+          "source": "glptt-[0-9a-f]{40}",
+          "flags": ""
+        },
+        "keywords": [
+          "glptt-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-rrt",
+        "regex": {
+          "source": "GR1348941[\\w-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "gr1348941"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-runner-authentication-token",
+        "regex": {
+          "source": "glrt-[0-9a-zA-Z_\\-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "glrt-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-runner-authentication-token-routable",
+        "regex": {
+          "source": "\\bglrt-t\\d_[0-9a-zA-Z_\\-]{27,300}\\.[0-9a-z]{2}[0-9a-z]{7}\\b",
+          "flags": ""
+        },
+        "keywords": [
+          "glrt-"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "gitlab-scim-token",
+        "regex": {
+          "source": "glsoat-[0-9a-zA-Z_\\-]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "glsoat-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitlab-session-cookie",
+        "regex": {
+          "source": "_gitlab_session=[0-9a-z]{32}",
+          "flags": ""
+        },
+        "keywords": [
+          "_gitlab_session="
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "gitter-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:gitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "gitter"
+        ]
+      },
+      {
+        "id": "gocardless-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:gocardless)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(live_[a-z0-9\\-_=]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "live_",
+          "gocardless"
+        ]
+      },
+      {
+        "id": "grafana-api-key",
+        "regex": {
+          "source": `\\b(eyJrIjoi[A-Za-z0-9]{70,400}={0,3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "eyjrijoi"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "grafana-cloud-api-token",
+        "regex": {
+          "source": `\\b(glc_[A-Za-z0-9+/]{32,400}={0,3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "glc_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "grafana-service-account-token",
+        "regex": {
+          "source": `\\b(glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "glsa_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "harness-api-key",
+        "regex": {
+          "source": "(?:pat|sat)\\.[a-zA-Z0-9_-]{22}\\.[a-zA-Z0-9]{24}\\.[a-zA-Z0-9]{20}",
+          "flags": ""
+        },
+        "keywords": [
+          "pat.",
+          "sat."
+        ]
+      },
+      {
+        "id": "hashicorp-tf-api-token",
+        "regex": {
+          "source": "[a-z0-9]{14}\\.(?:atlasv1)\\.[a-z0-9\\-_=]{60,70}",
+          "flags": "i"
+        },
+        "keywords": [
+          "atlasv1"
+        ],
+        "entropy": 3.5
+      },
+      {
+        "id": "hashicorp-tf-password",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:administrator_login_password|password)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}("[a-z0-9=_\\-]{8,20}")(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "administrator_login_password",
+          "password"
+        ],
+        "entropy": 2,
+        "scopePath": {
+          "source": "\\.(?:tf|hcl)$",
+          "flags": "i"
+        }
+      },
+      {
+        "id": "heroku-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:heroku)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "heroku"
+        ]
+      },
+      {
+        "id": "heroku-api-key-v2",
+        "regex": {
+          "source": `\\b((HRKU-AA[0-9a-zA-Z_-]{58}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "hrku-aa"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "hubspot-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:hubspot)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "hubspot"
+        ]
+      },
+      {
+        "id": "huggingface-access-token",
+        "regex": {
+          "source": `\\b(hf_(?:[a-z]{34}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "hf_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "huggingface-organization-api-token",
+        "regex": {
+          "source": `\\b(api_org_(?:[a-z]{34}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "api_org_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "infracost-api-token",
+        "regex": {
+          "source": `\\b(ico-[a-zA-Z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "ico-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "intercom-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:intercom)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{60})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "intercom"
+        ]
+      },
+      {
+        "id": "intra42-client-secret",
+        "regex": {
+          "source": `\\b(s-s4t2(?:ud|af)-[abcdef0123456789]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "intra",
+          "s-s4t2ud-",
+          "s-s4t2af-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "jfrog-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:jfrog|artifactory|bintray|xray)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{73})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "jfrog",
+          "artifactory",
+          "bintray",
+          "xray"
+        ]
+      },
+      {
+        "id": "jfrog-identity-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:jfrog|artifactory|bintray|xray)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "jfrog",
+          "artifactory",
+          "bintray",
+          "xray"
+        ]
+      },
+      {
+        "id": "jwt",
+        "regex": {
+          "source": `\\b(ey[a-zA-Z0-9]{17,}\\.ey[a-zA-Z0-9\\/\\\\_-]{17,}\\.(?:[a-zA-Z0-9\\/\\\\_-]{10,}={0,2})?)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "ey"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "jwt-base64",
+        "regex": {
+          "source": "\\bZXlK(?:(?<alg>aGJHY2lPaU)|(?<apu>aGNIVWlPaU)|(?<apv>aGNIWWlPaU)|(?<aud>aGRXUWlPaU)|(?<b64>aU5qUWlP)|(?<crit>amNtbDBJanBi)|(?<cty>amRIa2lPaU)|(?<epk>bGNHc2lPbn)|(?<enc>bGJtTWlPaU)|(?<jku>cWEzVWlPaU)|(?<jwk>cWQyc2lPb)|(?<iss>cGMzTWlPaU)|(?<iv>cGRpSTZJ)|(?<kid>cmFXUWlP)|(?<key_ops>clpYbGZiM0J6SWpwY)|(?<kty>cmRIa2lPaUp)|(?<nonce>dWIyNWpaU0k2)|(?<p2c>d01tTWlP)|(?<p2s>d01uTWlPaU)|(?<ppt>d2NIUWlPaU)|(?<sub>emRXSWlPaU)|(?<svt>emRuUWlP)|(?<tag>MFlXY2lPaU)|(?<typ>MGVYQWlPaUp)|(?<url>MWNtd2l)|(?<use>MWMyVWlPaUp)|(?<ver>MlpYSWlPaU)|(?<version>MlpYSnphVzl1SWpv)|(?<x>NElqb2)|(?<x5c>NE5XTWlP)|(?<x5t>NE5YUWlPaU)|(?<x5ts256>NE5YUWpVekkxTmlJNkl)|(?<x5u>NE5YVWlPaU)|(?<zip>NmFYQWlPaU))[a-zA-Z0-9\\/\\\\_+\\-\\r\\n]{40,}={0,2}",
+          "flags": ""
+        },
+        "keywords": [
+          "zxlk"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "kraken-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:kraken)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9\\/=_\\+\\-]{80,90})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "kraken"
+        ]
+      },
+      {
+        "id": "kubernetes-secret-yaml",
+        "regex": {
+          "source": `(?:\\bkind:[ \\t]*["']?\\bsecret\\b["']?(?:[\\s\\S]){0,200}?\\bdata:(?:[\\s\\S]){0,100}?\\s+([\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:["']?[a-z0-9+/]{10,}={0,3}["']?|\\{\\{[ \\t\\w"|$:=,.-]+}}|""|''))|\\bdata:(?:[\\s\\S]){0,100}?\\s+([\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:["']?[a-z0-9+/]{10,}={0,3}["']?|\\{\\{[ \\t\\w"|$:=,.-]+}}|""|''))(?:[\\s\\S]){0,200}?\\bkind:[ \\t]*["']?\\bsecret\\b["']?)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "secret"
+        ],
+        "scopePath": {
+          "source": "\\.ya?ml$",
+          "flags": "i"
+        },
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": `[\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:\\{\\{[ \\t\\w"|$:=,.-]+}}|""|'')`,
+                "flags": ""
+              }
+            ]
+          },
+          {
+            "regexTarget": "match",
+            "regexes": [
+              {
+                "source": "(kind:(?:[\\s\\S])+\\n---\\n(?:[\\s\\S])+\\bdata:|data:(?:[\\s\\S])+\\n---\\n(?:[\\s\\S])+\\bkind:)",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "kucoin-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:kucoin)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "kucoin"
+        ]
+      },
+      {
+        "id": "kucoin-secret-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:kucoin)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "kucoin"
+        ]
+      },
+      {
+        "id": "launchdarkly-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:launchdarkly)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "launchdarkly"
+        ]
+      },
+      {
+        "id": "linear-api-key",
+        "regex": {
+          "source": "lin_api_[a-z0-9]{40}",
+          "flags": "i"
+        },
+        "keywords": [
+          "lin_api_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "linear-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:linear)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "linear"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "linkedin-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:linked[_-]?in)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{14})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "linkedin",
+          "linked_in",
+          "linked-in"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "linkedin-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:linked[_-]?in)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "linkedin",
+          "linked_in",
+          "linked-in"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "lob-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:lob)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}((live|test)_[a-f0-9]{35})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "test_",
+          "live_"
+        ]
+      },
+      {
+        "id": "lob-pub-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:lob)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}((test|live)_pub_[a-f0-9]{31})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "test_pub",
+          "live_pub",
+          "_pub"
+        ]
+      },
+      {
+        "id": "looker-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:looker)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "looker"
+        ]
+      },
+      {
+        "id": "looker-client-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:looker)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "looker"
+        ]
+      },
+      {
+        "id": "mailchimp-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:MailchimpSDK.initialize|mailchimp)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32}-us\\d\\d)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "mailchimp"
+        ]
+      },
+      {
+        "id": "mailgun-private-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:mailgun)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(key-[a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "mailgun"
+        ]
+      },
+      {
+        "id": "mailgun-pub-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:mailgun)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(pubkey-[a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "mailgun"
+        ]
+      },
+      {
+        "id": "mailgun-signing-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:mailgun)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-h0-9]{32}-[a-h0-9]{8}-[a-h0-9]{8})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "mailgun"
+        ]
+      },
+      {
+        "id": "mapbox-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:mapbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(pk\\.[a-z0-9]{60}\\.[a-z0-9]{22})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "mapbox"
+        ]
+      },
+      {
+        "id": "mattermost-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:mattermost)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{26})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "mattermost"
+        ]
+      },
+      {
+        "id": "maxmind-license-key",
+        "regex": {
+          "source": `\\b([A-Za-z0-9]{6}_[A-Za-z0-9]{29}_mmk)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "_mmk"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "messagebird-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:message[_-]?bird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{25})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "messagebird",
+          "message-bird",
+          "message_bird"
+        ]
+      },
+      {
+        "id": "messagebird-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:message[_-]?bird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "messagebird",
+          "message-bird",
+          "message_bird"
+        ]
+      },
+      {
+        "id": "microsoft-teams-webhook",
+        "regex": {
+          "source": "https://[a-z0-9]+\\.webhook\\.office\\.com/webhookb2/[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}",
+          "flags": ""
+        },
+        "keywords": [
+          "webhook.office.com",
+          "webhookb2",
+          "incomingwebhook"
+        ]
+      },
+      {
+        "id": "netlify-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:netlify)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{40,46})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "netlify"
+        ]
+      },
+      {
+        "id": "new-relic-browser-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(NRJS-[a-f0-9]{19})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "nrjs-"
+        ]
+      },
+      {
+        "id": "new-relic-insert-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(NRII-[a-z0-9-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "nrii-"
+        ]
+      },
+      {
+        "id": "new-relic-user-api-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "new-relic",
+          "newrelic",
+          "new_relic"
+        ]
+      },
+      {
+        "id": "new-relic-user-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(NRAK-[a-z0-9]{27})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "nrak"
+        ]
+      },
+      {
+        "id": "notion-api-token",
+        "regex": {
+          "source": `\\b(ntn_[0-9]{11}[A-Za-z0-9]{32}[A-Za-z0-9]{3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "ntn_"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "npm-access-token",
+        "regex": {
+          "source": `\\b(npm_[a-z0-9]{36})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "npm_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "nuget-config-password",
+        "regex": {
+          "source": '<add key=\\"(?:(?:ClearText)?Password)\\"\\s*value=\\"(.{8,})\\"\\s*/>',
+          "flags": "i"
+        },
+        "keywords": [
+          "<add key="
+        ],
+        "entropy": 1,
+        "scopePath": {
+          "source": "nuget\\.config$",
+          "flags": "i"
+        },
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": "33f!!lloppa",
+                "flags": ""
+              },
+              {
+                "source": "hal\\+9ooo_da!sY",
+                "flags": ""
+              },
+              {
+                "source": "^\\%\\S.*\\%$",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "nytimes-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:nytimes|new-york-times,|newyorktimes)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "nytimes",
+          "new-york-times",
+          "newyorktimes"
+        ]
+      },
+      {
+        "id": "octopus-deploy-api-key",
+        "regex": {
+          "source": `\\b(API-[A-Z0-9]{26})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "api-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "okta-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:(?:[Oo]kta|OKTA))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(00[\\w=\\-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "okta"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "openai-api-key",
+        "regex": {
+          "source": `\\b(sk-(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})\\b|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "t3blbkfj"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "openshift-user-token",
+        "regex": {
+          "source": "\\b(sha256~[\\w-]{43})(?:[^\\w-]|$)",
+          "flags": ""
+        },
+        "keywords": [
+          "sha256~"
+        ],
+        "entropy": 3.5
+      },
+      {
+        "id": "perplexity-api-key",
+        "regex": {
+          "source": `\\b(pplx-[a-zA-Z0-9]{48})(?:[\\x60'"\\s;]|\\\\[nr]|$|\\b)`,
+          "flags": ""
+        },
+        "keywords": [
+          "pplx-"
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "plaid-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:plaid)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(access-(?:sandbox|development|production)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "plaid"
+        ]
+      },
+      {
+        "id": "plaid-client-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:plaid)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "plaid"
+        ],
+        "entropy": 3.5
+      },
+      {
+        "id": "plaid-secret-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:plaid)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{30})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "plaid"
+        ],
+        "entropy": 3.5
+      },
+      {
+        "id": "planetscale-api-token",
+        "regex": {
+          "source": `\\b(pscale_tkn_[\\w=\\.-]{32,64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "pscale_tkn_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "planetscale-oauth-token",
+        "regex": {
+          "source": `\\b(pscale_oauth_[\\w=\\.-]{32,64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "pscale_oauth_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "planetscale-password",
+        "regex": {
+          "source": `\\b(pscale_pw_[\\w=\\.-]{32,64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "pscale_pw_"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "postman-api-token",
+        "regex": {
+          "source": `\\b(PMAK-[a-f0-9]{24}\\-[a-f0-9]{34})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "pmak-"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "prefect-api-token",
+        "regex": {
+          "source": `\\b(pnu_[a-zA-Z0-9]{36})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "pnu_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "private-key",
+        "regex": {
+          "source": "-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\\s\\S-]{64,}?KEY(?: BLOCK)?-----",
+          "flags": "i"
+        },
+        "keywords": [
+          "-----begin"
+        ]
+      },
+      {
+        "id": "privateai-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:private[_-]?ai)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "privateai",
+          "private_ai",
+          "private-ai"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "pulumi-api-token",
+        "regex": {
+          "source": `\\b(pul-[a-f0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "pul-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "pypi-upload-token",
+        "regex": {
+          "source": "pypi-AgEIcHlwaS5vcmc[\\w-]{50,1000}",
+          "flags": ""
+        },
+        "keywords": [
+          "pypi-ageichlwas5vcmc"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "rapidapi-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:rapidapi)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{50})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "rapidapi"
+        ]
+      },
+      {
+        "id": "readme-api-token",
+        "regex": {
+          "source": `\\b(rdme_[a-z0-9]{70})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "rdme_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "rubygems-api-token",
+        "regex": {
+          "source": `\\b(rubygems_[a-f0-9]{48})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "rubygems_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "scalingo-api-token",
+        "regex": {
+          "source": `\\b(tk-us-[\\w-]{48})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "tk-us-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "sendbird-access-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:sendbird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sendbird"
+        ]
+      },
+      {
+        "id": "sendbird-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:sendbird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sendbird"
+        ]
+      },
+      {
+        "id": "sendgrid-api-token",
+        "regex": {
+          "source": `\\b(SG\\.[a-z0-9=_\\-\\.]{66})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sg."
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "sendinblue-api-token",
+        "regex": {
+          "source": `\\b(xkeysib-[a-f0-9]{64}\\-[a-z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "xkeysib-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "sentry-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:sentry)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sentry"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "sentry-org-token",
+        "regex": {
+          "source": "\\bsntrys_eyJpYXQiO[a-zA-Z0-9+/]{10,200}(?:LCJyZWdpb25fdXJs|InJlZ2lvbl91cmwi|cmVnaW9uX3VybCI6)[a-zA-Z0-9+/]{10,200}={0,2}_[a-zA-Z0-9+/]{43}(?:[^a-zA-Z0-9+/]|$)",
+          "flags": ""
+        },
+        "keywords": [
+          "sntrys_eyjpyxqio"
+        ],
+        "entropy": 4.5
+      },
+      {
+        "id": "sentry-user-token",
+        "regex": {
+          "source": `\\b(sntryu_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sntryu_"
+        ],
+        "entropy": 3.5
+      },
+      {
+        "id": "settlemint-application-access-token",
+        "regex": {
+          "source": `\\b(sm_aat_[a-zA-Z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sm_aat"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "settlemint-personal-access-token",
+        "regex": {
+          "source": `\\b(sm_pat_[a-zA-Z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sm_pat"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "settlemint-service-access-token",
+        "regex": {
+          "source": `\\b(sm_sat_[a-zA-Z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sm_sat"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "shippo-api-token",
+        "regex": {
+          "source": `\\b(shippo_(?:live|test)_[a-fA-F0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "shippo_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "shopify-access-token",
+        "regex": {
+          "source": "shpat_[a-fA-F0-9]{32}",
+          "flags": ""
+        },
+        "keywords": [
+          "shpat_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "shopify-custom-access-token",
+        "regex": {
+          "source": "shpca_[a-fA-F0-9]{32}",
+          "flags": ""
+        },
+        "keywords": [
+          "shpca_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "shopify-private-app-access-token",
+        "regex": {
+          "source": "shppa_[a-fA-F0-9]{32}",
+          "flags": ""
+        },
+        "keywords": [
+          "shppa_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "shopify-shared-secret",
+        "regex": {
+          "source": "shpss_[a-fA-F0-9]{32}",
+          "flags": ""
+        },
+        "keywords": [
+          "shpss_"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "sidekiq-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:BUNDLE_ENTERPRISE__CONTRIBSYS__COM|BUNDLE_GEMS__CONTRIBSYS__COM)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{8}:[a-f0-9]{8})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "bundle_enterprise__contribsys__com",
+          "bundle_gems__contribsys__com"
+        ]
+      },
+      {
+        "id": "sidekiq-sensitive-url",
+        "regex": {
+          "source": "\\bhttps?://([a-f0-9]{8}:[a-f0-9]{8})@(?:gems.contribsys.com|enterprise.contribsys.com)(?:[\\/|\\#|\\?|:]|$)",
+          "flags": "i"
+        },
+        "keywords": [
+          "gems.contribsys.com",
+          "enterprise.contribsys.com"
+        ]
+      },
+      {
+        "id": "slack-app-token",
+        "regex": {
+          "source": "xapp-\\d-[A-Z0-9]+-\\d+-[a-z0-9]+",
+          "flags": "i"
+        },
+        "keywords": [
+          "xapp"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-bot-token",
+        "regex": {
+          "source": "xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*",
+          "flags": ""
+        },
+        "keywords": [
+          "xoxb"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "slack-config-access-token",
+        "regex": {
+          "source": "xoxe.xox[bp]-\\d-[A-Z0-9]{163,166}",
+          "flags": "i"
+        },
+        "keywords": [
+          "xoxe.xoxb-",
+          "xoxe.xoxp-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-config-refresh-token",
+        "regex": {
+          "source": "xoxe-\\d-[A-Z0-9]{146}",
+          "flags": "i"
+        },
+        "keywords": [
+          "xoxe-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-legacy-bot-token",
+        "regex": {
+          "source": "xoxb-[0-9]{8,14}-[a-zA-Z0-9]{18,26}",
+          "flags": ""
+        },
+        "keywords": [
+          "xoxb"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-legacy-token",
+        "regex": {
+          "source": "xox[os]-\\d+-\\d+-\\d+-[a-fA-F\\d]+",
+          "flags": ""
+        },
+        "keywords": [
+          "xoxo",
+          "xoxs"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-legacy-workspace-token",
+        "regex": {
+          "source": "xox[ar]-(?:\\d-)?[0-9a-zA-Z]{8,48}",
+          "flags": ""
+        },
+        "keywords": [
+          "xoxa",
+          "xoxr"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-user-token",
+        "regex": {
+          "source": "xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}",
+          "flags": ""
+        },
+        "keywords": [
+          "xoxp-",
+          "xoxe-"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "slack-webhook-url",
+        "regex": {
+          "source": "(?:https?://)?hooks.slack.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}",
+          "flags": ""
+        },
+        "keywords": [
+          "hooks.slack.com"
+        ]
+      },
+      {
+        "id": "snyk-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:snyk[_.-]?(?:(?:api|oauth)[_.-]?)?(?:key|token))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "snyk"
+        ]
+      },
+      {
+        "id": "sonar-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:sonar[_.-]?(login|token))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}((?:squ_|sqp_|sqa_)?[a-z0-9=_\\-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sonar"
+        ],
+        "secretGroup": 2
+      },
+      {
+        "id": "sourcegraph-access-token",
+        "regex": {
+          "source": `\\b(\\b(sgp_(?:[a-fA-F0-9]{16}|local)_[a-fA-F0-9]{40}|sgp_[a-fA-F0-9]{40}|[a-fA-F0-9]{40})\\b)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sgp_",
+          "sourcegraph"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "square-access-token",
+        "regex": {
+          "source": `\\b((?:EAAA|sq0atp-)[\\w-]{22,60})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sq0atp-",
+          "eaaa"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "squarespace-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:squarespace)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "squarespace"
+        ]
+      },
+      {
+        "id": "stripe-access-token",
+        "regex": {
+          "source": `\\b((?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "sk_test",
+          "sk_live",
+          "sk_prod",
+          "rk_test",
+          "rk_live",
+          "rk_prod"
+        ],
+        "entropy": 2
+      },
+      {
+        "id": "sumologic-access-id",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:(?:[Ss]umo|SUMO))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(su[a-zA-Z0-9]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sumo"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "sumologic-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:(?:[Ss]umo|SUMO))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "sumo"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "telegram-bot-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:telegr)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{5,16}:(?:A)[a-z0-9_\\-]{34})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "telegr"
+        ]
+      },
+      {
+        "id": "travisci-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:travis)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{22})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "travis"
+        ]
+      },
+      {
+        "id": "twilio-api-key",
+        "regex": {
+          "source": "SK[0-9a-fA-F]{32}",
+          "flags": ""
+        },
+        "keywords": [
+          "sk"
+        ],
+        "entropy": 3
+      },
+      {
+        "id": "twitch-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:twitch)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{30})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "twitch"
+        ]
+      },
+      {
+        "id": "twitter-access-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{45})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "twitter"
+        ]
+      },
+      {
+        "id": "twitter-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{15,25}-[a-zA-Z0-9]{20,40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "twitter"
+        ]
+      },
+      {
+        "id": "twitter-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{25})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "twitter"
+        ]
+      },
+      {
+        "id": "twitter-api-secret",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{50})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "twitter"
+        ]
+      },
+      {
+        "id": "twitter-bearer-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(A{22}[a-zA-Z0-9%]{80,100})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "twitter"
+        ]
+      },
+      {
+        "id": "typeform-api-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:typeform)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(tfp_[a-z0-9\\-_\\.=]{59})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "tfp_"
+        ]
+      },
+      {
+        "id": "vault-batch-token",
+        "regex": {
+          "source": `\\b(hvb\\.[\\w-]{138,300})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": ""
+        },
+        "keywords": [
+          "hvb."
+        ],
+        "entropy": 4
+      },
+      {
+        "id": "vault-service-token",
+        "regex": {
+          "source": `\\b((?:hvs\\.[\\w-]{90,120}|s\\.(?:[a-z0-9]{24})))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "hvs.",
+          "s."
+        ],
+        "entropy": 3.5,
+        "allowlists": [
+          {
+            "regexes": [
+              {
+                "source": "s\\.[A-Za-z]{24}",
+                "flags": ""
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "yandex-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:yandex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(t1\\.[A-Z0-9a-z_-]+[=]{0,2}\\.[A-Z0-9a-z_-]{86}[=]{0,2})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "yandex"
+        ]
+      },
+      {
+        "id": "yandex-api-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:yandex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(AQVN[A-Za-z0-9_\\-]{35,38})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "yandex"
+        ]
+      },
+      {
+        "id": "yandex-aws-access-token",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:yandex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(YC[a-zA-Z0-9_\\-]{38})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "yandex"
+        ]
+      },
+      {
+        "id": "zendesk-secret-key",
+        "regex": {
+          "source": `[\\w.-]{0,50}?(?:zendesk)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
+          "flags": "i"
+        },
+        "keywords": [
+          "zendesk"
+        ]
+      }
+    ];
+    PATH_RULES = [
+      {
+        "id": "pkcs12-file",
+        "path": {
+          "source": "(?:^|\\/)[^\\/]+\\.p(?:12|fx)$",
+          "flags": "i"
+        }
+      }
+    ];
+    GLOBAL_ALLOWLIST = {
+      "paths": [
+        "gitleaks\\.toml",
+        "\\.(?:bmp|gif|jpe?g|png|svg|tiff?)$",
+        "\\.(?:eot|[ot]tf|woff2?)$",
+        "\\.(?:docx?|xlsx?|pdf|bin|socket|vsidx|v2|suo|wsuo|.dll|pdb|exe|gltf)$",
+        "go\\.(?:mod|sum|work(?:\\.sum)?)$",
+        "(?:^|/)vendor/modules\\.txt$",
+        "(?:^|/)vendor/(?:github\\.com|golang\\.org/x|google\\.golang\\.org|gopkg\\.in|istio\\.io|k8s\\.io|sigs\\.k8s\\.io)(?:/.*)?$",
+        "(?:^|/)gradlew(?:\\.bat)?$",
+        "(?:^|/)gradle\\.lockfile$",
+        "(?:^|/)mvnw(?:\\.cmd)?$",
+        "(?:^|/)\\.mvn/wrapper/MavenWrapperDownloader\\.java$",
+        "(?:^|/)node_modules(?:/.*)?$",
+        "(?:^|/)(?:deno\\.lock|npm-shrinkwrap\\.json|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$",
+        "(?:^|/)bower_components(?:/.*)?$",
+        "(?:^|/)(?:angular|bootstrap|jquery(?:-?ui)?|plotly|swagger-?ui)[a-zA-Z0-9.-]*(?:\\.min)?\\.js(?:\\.map)?$",
+        "(?:^|/)javascript\\.json$",
+        "(?:^|/)(?:Pipfile|poetry)\\.lock$",
+        "(?:^|/)(?:v?env|virtualenv)/lib(?:64)?(?:/.*)?$",
+        "(?:^|/)(?:lib(?:64)?/python[23](?:\\.\\d{1,2})+|python/[23](?:\\.\\d{1,2})+/lib(?:64)?)(?:/.*)?$",
+        "(?:^|/)[a-z0-9_.]+-[0-9.]+\\.dist-info(?:/.+)?$",
+        "(?:^|/)vendor/(?:bundle|ruby)(?:/.*?)?$",
+        "\\.gem$",
+        "verification-metadata\\.xml",
+        "Database.refactorlog",
+        "(?:^|/)\\.git$"
+      ],
+      "regexes": [
+        {
+          "source": "^true|false|null$",
+          "flags": "i"
+        },
+        {
+          "source": "^(?:a+|b+|c+|d+|e+|f+|g+|h+|i+|j+|k+|l+|m+|n+|o+|p+|q+|r+|s+|t+|u+|v+|w+|x+|y+|z+|\\*+|\\.+)$",
+          "flags": "i"
+        },
+        {
+          "source": "^\\$(?:\\d+|{\\d+})$",
+          "flags": ""
+        },
+        {
+          "source": "^\\$(?:[A-Z_]+|[a-z_]+)$",
+          "flags": ""
+        },
+        {
+          "source": "^\\${(?:[A-Z_]+|[a-z_]+)}$",
+          "flags": ""
+        },
+        {
+          "source": "^\\{\\{[ \\t]*[\\w ().|]+[ \\t]*}}$",
+          "flags": ""
+        },
+        {
+          "source": `^\\$\\{\\{[ \\t]*(?:(?:env|github|secrets|vars)(?:\\.[A-Za-z]\\w+)+[\\w "'&./=|]*)[ \\t]*}}$`,
+          "flags": ""
+        },
+        {
+          "source": "^%(?:[A-Z_]+|[a-z_]+)%$",
+          "flags": ""
+        },
+        {
+          "source": "^%[+\\-# 0]?[bcdeEfFgGoOpqstTUvxX]$",
+          "flags": ""
+        },
+        {
+          "source": "^\\{\\d{0,2}}$",
+          "flags": ""
+        },
+        {
+          "source": "^@(?:[A-Z_]+|[a-z_]+)@$",
+          "flags": ""
+        },
+        {
+          "source": "^/Users/[a-z0-9]+/[\\w .-/]+$",
+          "flags": "i"
+        },
+        {
+          "source": "^/(?:bin|etc|home|opt|tmp|usr|var)/[\\w ./-]+$",
+          "flags": ""
+        }
+      ],
+      "stopwords": [
+        "014df517-39d1-4453-b7b3-9930c563627c",
+        "abcdefghijklmnopqrstuvwxyz"
+      ]
+    };
+  }
+});
+
+// src/engine/scanner.ts
+function alreadyRedacted(secret) {
+  if (!secret.includes("SECRETGATE_")) return false;
+  const rest = secret.replace(PLACEHOLDER, "");
+  return rest.length < secret.length && !hasMaterial(rest);
+}
+function compileAllowlist(a) {
+  return {
+    condition: a.condition === "AND" ? "AND" : "OR",
+    regexTarget: a.regexTarget ?? "secret",
+    regexes: (a.regexes ?? []).map((r) => new RegExp(r.source, r.flags)),
+    stopwords: a.stopwords ?? [],
+    paths: (a.paths ?? []).map((r) => new RegExp(r.source, r.flags))
+  };
+}
+function unquote(v) {
+  const first = v[0];
+  if ((first === '"' || first === "'" || first === "`") && v.length >= 2 && v[v.length - 1] === first) {
+    return v.slice(1, -1);
+  }
+  return v;
+}
+function looksLikeInterpolation(v) {
+  return /^\$\{[^{}]*\}$/.test(v) || // ${VAR}, ${this.key}, ${env:DB_PASSWORD}
+  /^\$\([^()]*\)$/.test(v) || // $(cat /run/secrets/db)
+  /^#\{.*\}$/.test(v) || // Ruby / CoffeeScript #{...}
+  /^\{\{.*\}\}$/.test(v) || // Jinja / Go / Handlebars {{ ... }}
+  /^\{[A-Za-z_][\w.]*\}$/.test(v) || // Python str.format {settings.api_key}
+  /^%\([A-Za-z_]\w*\)[a-z]$/.test(v) || // printf mapping %(db_password)s
+  /^<%=?[\s\S]*%>$/.test(v);
+}
+function looksLikePlaceholder(raw) {
+  const v = unquote(raw);
+  const low = v.toLowerCase();
+  if (PLACEHOLDER_WORDS.has(low)) return true;
+  if (/^[*x•.\-_]+$/.test(v)) return true;
+  if (/^\$\{?[a-z_][\w]*\}?$/i.test(v)) return true;
+  if (looksLikeInterpolation(v.trim())) return true;
+  if (/^%[a-z_]+%$/i.test(v)) return true;
+  if (/^<[^>]+>$/.test(v)) return true;
+  if (/^[a-z]+$/.test(low) && new Set(low).size <= 3) return true;
+  return false;
+}
+function looksLikeFilesystemPath(raw) {
+  const v = unquote(raw);
+  if (!/^(?:\/|\.\.?\/|~\/|[A-Za-z]:[\\/])/.test(v)) return false;
+  const separators = (v.match(/[\\/]/g) ?? []).length;
+  if (separators < 2) return false;
+  return /^[A-Za-z0-9._\-\\/: ]+$/.test(v);
+}
+function assignedName(text, lineStart2, valueStart) {
+  const before = text.slice(Math.max(lineStart2, valueStart - 160), valueStart);
+  const head = before.replace(/[\s"'`=:>,|?]+$/, "");
+  const phrase = /[\w.\- \t]*$/.exec(head)[0];
+  return phrase.split(/[ \t]+/).filter((w) => w !== "");
+}
+function nameTrustingKeywords() {
+  nameKeywords ??= [...new Set(COMPILED.filter((r) => NAME_TRUSTING_RULES.has(r.id)).flatMap((r) => r.keywords))];
+  return nameKeywords;
+}
+function namedPublic(name) {
+  const label = name.slice(-3).join(" ");
+  const m = PUBLIC_NAME.exec(label);
+  return m !== null && !namesACredential(`${label.slice(0, m.index)} ${label.slice(m.index + m[0].length)}`);
+}
+function publishableByName(value, name) {
+  if (!/^pk_(?:test|live)_[A-Za-z0-9]+$/.test(value)) return false;
+  const label = name.slice(-3).join(" ");
+  const says = /publi(?:c|shable)/i.exec(label);
+  if (says === null) return false;
+  const rest = `${label.slice(0, says.index)} ${label.slice(says.index + says[0].length)}`.replace(/key/i, "");
+  return !namesACredential(rest);
+}
+function notASecretInContext(secret, name) {
+  const value = unquote(secret);
+  const last = name[name.length - 1];
+  if (last !== void 0 && alnum(last).length >= 6 && alnum(last) === alnum(value)) return true;
+  return publishableByName(value, name) || namedPublic(name);
+}
+function isRuleSourceText(secret) {
+  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\0");
+  return !secret.includes("\0") && RULE_SOURCE_BLOB.includes(secret);
+}
+function isNonSecret(secret) {
+  return alreadyRedacted(secret) || isRuleSourceText(secret) || looksLikePlaceholder(secret);
+}
+function isNonSecretInContext(text, start, secret, ruleId) {
+  if (GITHUB_TOKEN_RULES.has(ruleId) && EIGHT_IN_A_ROW.test(secret)) return true;
+  if (!NAME_TRUSTING_RULES.has(ruleId)) return false;
+  return notASecretInContext(secret, assignedName(blanked(text), text.lastIndexOf("\n", start - 1) + 1, start));
+}
+function sensitiveFileNameRule(path) {
+  return PATH_RULES_COMPILED.find((r) => r.re.test(path))?.id;
+}
+function lineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n") starts.push(i + 1);
+  }
+  return starts;
+}
+function lineAt(starts, offset) {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = lo + hi + 1 >> 1;
+    if (starts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+function lineText(text, starts, line) {
+  const start = starts[line];
+  const end = line + 1 < starts.length ? starts[line + 1] - 1 : text.length;
+  return text.slice(start, end);
+}
+function allowlistMatches(a, secret, target, sourcePath) {
+  const checks = [];
+  if (a.regexes.length > 0) checks.push(a.regexes.some((re) => re.test(target)));
+  if (a.stopwords.length > 0) {
+    const lowerSecret = secret.toLowerCase();
+    checks.push(a.stopwords.some((s) => lowerSecret.includes(s)));
+  }
+  if (a.paths.length > 0) checks.push(sourcePath !== void 0 && a.paths.some((re) => re.test(sourcePath)));
+  if (checks.length === 0) return false;
+  return a.condition === "AND" ? checks.every(Boolean) : checks.some(Boolean);
+}
+function pickSecret(match, secretGroup) {
+  const indices = match.indices;
+  if (secretGroup && secretGroup > 0 && match[secretGroup] !== void 0) {
+    const [s2, e2] = indices[secretGroup];
+    return { secret: match[secretGroup], start: s2, end: e2 };
+  }
+  for (let g = 1; g < match.length; g++) {
+    if (match[g] !== void 0 && match[g].length > 0) {
+      const [s2, e2] = indices[g];
+      return { secret: match[g], start: s2, end: e2 };
+    }
+  }
+  const [s, e] = indices[0];
+  return { secret: match[0], start: s, end: e };
+}
+function trigramsOf(keyword) {
+  let out = keywordTrigrams.get(keyword);
+  if (!out) {
+    out = new Uint32Array(Math.max(0, keyword.length - 2));
+    for (let i = 2; i < keyword.length; i++) out[i - 2] = trigram(keyword.charCodeAt(i - 2), keyword.charCodeAt(i - 1), keyword.charCodeAt(i));
+    keywordTrigrams.set(keyword, out);
+  }
+  return out;
+}
+function keywordGate(lower) {
+  if (lower.length < GATE_MIN_TEXT) return (k) => lower.includes(k);
+  if (++gateGeneration === 4294967295) {
+    gateSeen.fill(0);
+    gateGeneration = 1;
+  }
+  const generation = gateGeneration;
+  let a = lower.charCodeAt(0);
+  let b = lower.charCodeAt(1);
+  for (let i = 2; i < lower.length; i++) {
+    const c = lower.charCodeAt(i);
+    gateSeen[trigram(a, b, c)] = generation;
+    a = b;
+    b = c;
+  }
+  return (k) => {
+    if (generation === gateGeneration)
+      for (const h of trigramsOf(k)) {
+        if (gateSeen[h] !== generation) return false;
+      }
+    return lower.includes(k);
+  };
+}
+function scanRaw(text, cfg, deadline, merge = true) {
+  if (text.length === 0) return [];
+  const subject = blanked(text);
+  const lower = subject.toLowerCase();
+  const starts = lineStarts(text);
+  const pragmaLines = cfg.pragmas === false ? /* @__PURE__ */ new Set() : pragmaAllowedLines(text);
+  const findings = [];
+  const holds = keywordGate(lower);
+  for (const rule of COMPILED) {
+    if (isDisabledRule(rule.id, cfg.allowlist)) continue;
+    if (rule.scope && cfg.sourcePath && !rule.scope.test(cfg.sourcePath)) continue;
+    if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
+    if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
+    rule.re.lastIndex = 0;
+    for (const match of subject.matchAll(rule.re)) {
+      const { start, end } = pickSecret(match, rule.secretGroup);
+      const secret = text.slice(start, end);
+      const fullMatch = text.slice(match.index, match.index + match[0].length);
+      const matchContext = subject === text ? fullMatch : subject.slice(match.index, start) + secret + subject.slice(end, match.index + match[0].length);
+      if (secret.length === 0) continue;
+      if (alreadyRedacted(secret)) continue;
+      if (rule.post && !rule.post(secret)) continue;
+      if (rule.postMatch && !rule.postMatch(secret, matchContext)) continue;
+      if (isRuleSourceText(secret)) continue;
+      if (looksLikePlaceholder(secret)) continue;
+      if (GITHUB_TOKEN_RULES.has(rule.id) && EIGHT_IN_A_ROW.test(secret)) continue;
+      const entropy = shannonEntropy(secret);
+      if (rule.entropy !== void 0 && entropy <= rule.entropy) continue;
+      const line = lineAt(starts, start);
+      if (pragmaLines.has(line)) continue;
+      if (NAME_TRUSTING_RULES.has(rule.id) && notASecretInContext(secret, assignedName(subject, starts[line], start))) continue;
+      let allowed = false;
+      for (const a of rule.allowlists) {
+        const target = a.regexTarget === "match" ? matchContext : a.regexTarget === "line" ? lineText(subject, starts, line) : secret;
+        if (allowlistMatches(a, secret, target, cfg.sourcePath)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (allowed) continue;
+      if (GLOBAL_REGEXES.length > 0 && GLOBAL_REGEXES.some((re) => re.test(secret))) continue;
+      if (GLOBAL_STOPWORDS.length > 0 && GLOBAL_STOPWORDS.some((s) => secret.toLowerCase().includes(s))) continue;
+      if (isAllowedValue(secret, cfg.allowlist)) continue;
+      findings.push({ ruleId: rule.id, match: fullMatch, secret, start, end, entropy, line });
+    }
+  }
+  const kept = merge ? dedupe(findings, text) : findings;
+  if (isDisabledRule(AWS_SECRET_RULE, cfg.allowlist)) return kept;
+  return withAwsSecretKeys(kept, text, starts, pragmaLines, cfg);
+}
+function withAwsSecretKeys(findings, text, starts, pragmaLines, cfg) {
+  const paired = [];
+  for (const id of findings) {
+    if (id.ruleId !== AWS_KEY_ID_RULE) continue;
+    AWS_SECRET_AFTER_ID.lastIndex = id.end;
+    const m = AWS_SECRET_AFTER_ID.exec(text);
+    if (!m) continue;
+    const secret = m[1];
+    const start = m.index + m[0].length - secret.length;
+    const end = start + secret.length;
+    if (findings.some((f) => f.start < end && start < f.end)) continue;
+    if (/^[0-9A-Fa-f]+$/.test(secret)) continue;
+    const entropy = shannonEntropy(secret);
+    if (entropy <= AWS_SECRET_ENTROPY) continue;
+    const line = lineAt(starts, start);
+    if (pragmaLines.has(line) || isAllowedValue(secret, cfg.allowlist)) continue;
+    paired.push({ ruleId: AWS_SECRET_RULE, match: text.slice(id.start, end), secret, start, end, entropy, line });
+  }
+  return paired.length === 0 ? findings : [...findings, ...paired].sort((a, b) => a.start - b.start);
+}
+function dedupe(findings, text) {
+  const sorted = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
+  const kept = [];
+  for (const f of sorted) {
+    const other = kept[kept.length - 1];
+    if (other === void 0 || f.start >= other.end) {
+      kept.push(f);
+      continue;
+    }
+    const preferF = specificity(f.ruleId) > specificity(other.ruleId);
+    if (f.end <= other.end) {
+      const around = text.slice(other.start, f.start) + text.slice(f.end, other.end);
+      if (preferF && !hasMaterial(around)) kept[kept.length - 1] = f;
+      continue;
+    }
+    const named = preferF ? f : other;
+    const secret = text.slice(other.start, f.end);
+    const merged = { ...named, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy(secret), line: other.line };
+    delete merged.encoding;
+    kept[kept.length - 1] = merged;
+  }
+  return kept;
+}
+function utf8Step(b, owed) {
+  if (owed > 0) return b >= 128 && b <= 191 ? owed - 1 : -1;
+  if (b < 128) return isControl(b) ? -1 : 0;
+  return b >= 194 && b <= 223 ? 1 : b >= 224 && b <= 239 ? 2 : b >= 240 && b <= 244 ? 3 : -1;
+}
+function hexIsText(text, start, end) {
+  let owed = 0;
+  for (let i = start; i < end; i += 2) {
+    owed = utf8Step(NIBBLE[text.charCodeAt(i)] << 4 | NIBBLE[text.charCodeAt(i + 1)], owed);
+    if (owed < 0) return false;
+  }
+  return owed === 0;
+}
+function base64IsText(text, start, end) {
+  let owed = 0;
+  let acc = 0;
+  let bits = 0;
+  for (let i = start; i < end; i++) {
+    acc = (acc << 6 | SEXTET[text.charCodeAt(i)]) & 16383;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      owed = utf8Step(acc >> bits & 255, owed);
+      if (owed < 0) return false;
+    }
+  }
+  return owed === 0;
+}
+function decodeRun(text, start, end, pad, seen) {
+  const length = end - start;
+  let value;
+  let encoding;
+  if (seen & HAS_ESCAPE) {
+    const raw = text.slice(start, end);
+    try {
+      value = decodeURIComponent(raw);
+    } catch {
+      return void 0;
+    }
+    if (value === raw) return void 0;
+    encoding = "percent";
+  } else {
+    if (!(seen & NOT_HEX) && pad === 0 && length >= 16 && length % 2 === 0) {
+      if (!hexIsText(text, start, end)) return void 0;
+      encoding = "hex";
+    } else {
+      if (length < 12 || pad > 0 && length % 4 !== 0) return void 0;
+      if (seen & BASE64_ONLY && seen & BASE64URL_ONLY) return void 0;
+      const body = end - pad;
+      const rem = (body - start) % 4;
+      if (rem === 1 || rem > 1 && (SEXTET[text.charCodeAt(body - 1)] & (rem === 2 ? 15 : 3)) !== 0) return void 0;
+      if (!base64IsText(text, start, body)) return void 0;
+      encoding = seen & BASE64URL_ONLY ? "base64url" : "base64";
+    }
+    try {
+      value = UTF8.decode(Buffer.from(text.slice(start, end - pad), encoding));
+    } catch {
+      return void 0;
+    }
+  }
+  if (value.length < 8) return void 0;
+  for (let i = 0; i < value.length; i++) if (isControl(value.charCodeAt(i))) return void 0;
+  return { value, encoding };
+}
+function scan(text, cfg = {}) {
+  if (text.length === 0) return [];
+  if (cfg.sourcePath && (GLOBAL_PATHS.some((re) => re.test(cfg.sourcePath)) || isAllowedPath(cfg.sourcePath, cfg.allowlist))) return [];
+  const deadline = cfg.deadlineMs !== void 0 ? performance.now() + cfg.deadlineMs : Number.POSITIVE_INFINITY;
+  const plain2 = scanRaw(text, cfg, deadline);
+  const runs = [];
+  const pieces = [];
+  let length = 0;
+  const push = (piece) => {
+    pieces.push(piece);
+    length += piece.length;
+  };
+  const lineEndFrom = (from) => {
+    const nl = text.indexOf("\n", from);
+    return nl === -1 ? text.length : nl;
+  };
+  let line = 0;
+  let lineStart2 = 0;
+  let lineEnd = lineEndFrom(0);
+  let open2 = false;
+  let copied = 0;
+  const marked = text.includes("SECRETGATE_");
+  const isEscape = (i) => text.charCodeAt(i) === 37 && NIBBLE[text.charCodeAt(i + 1)] >= 0 && NIBBLE[text.charCodeAt(i + 2)] >= 0;
+  let runsSeen = 0;
+  for (let i = 0; i < text.length; ) {
+    const start = i;
+    let units = 0;
+    let seen = 0;
+    for (; ; ) {
+      const c = text.charCodeAt(i);
+      const cls = c < 128 ? RUN_CLASS[c] : 0;
+      if (cls !== 0) {
+        if (NIBBLE[c] < 0) seen |= NOT_HEX;
+        if (cls === 2) seen |= BASE64_ONLY;
+        else if (cls === 3) seen |= BASE64URL_ONLY;
+        i++;
+      } else if (c === 37 && isEscape(i)) {
+        seen |= HAS_ESCAPE;
+        i += 3;
+      } else break;
+      units++;
+    }
+    if (units === 0) {
+      i++;
+      continue;
+    }
+    let pad = 0;
+    while (pad < 2 && text.charCodeAt(i) === 61) {
+      pad++;
+      i++;
+    }
+    if (units < 8) continue;
+    if ((++runsSeen & 255) === 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
+    if (marked && alreadyRedacted(text.slice(start, i))) continue;
+    const decoded = decodeRun(text, start, i, pad, seen);
+    if (decoded === void 0 || isAllowedValue(text.slice(start, i), cfg.allowlist)) continue;
+    const end = i;
+    if (start > lineEnd) {
+      if (open2) push(text.slice(copied, lineEnd));
+      open2 = false;
+      do {
+        lineStart2 = lineEnd + 1;
+        lineEnd = lineEndFrom(lineStart2);
+        line++;
+      } while (start > lineEnd);
+    }
+    if (!open2) {
+      if (length > 0) push("\n");
+      open2 = true;
+      copied = lineStart2;
+    }
+    push(text.slice(copied, start));
+    runs.push({ from: length, to: length + decoded.value.length, start, end, line, encoding: decoded.encoding });
+    push(decoded.value);
+    copied = end;
+  }
+  if (runs.length === 0) return plain2;
+  if (open2) push(text.slice(copied, lineEnd));
+  const decodedFindings = scanRaw(pieces.join(""), { ...cfg, pragmas: false }, deadline, false);
+  const best = new Array(runs.length);
+  for (const f of decodedFindings) {
+    let lo = 0;
+    let hi = runs.length - 1;
+    while (lo < hi) {
+      const mid = lo + hi + 1 >> 1;
+      if (runs[mid].from <= f.start) lo = mid;
+      else hi = mid - 1;
+    }
+    const r = runs[lo];
+    if (f.start < r.from || f.end > r.to) continue;
+    const prev = best[lo];
+    const rank = prev === void 0 ? 1 : specificity(f.ruleId) - specificity(prev.ruleId) || f.end - f.start - (prev.end - prev.start);
+    if (rank > 0) best[lo] = f;
+  }
+  let pragmaLines;
+  const mapped = [];
+  let p = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const f = best[i];
+    if (f === void 0) continue;
+    const r = runs[i];
+    if (cfg.pragmas !== false && (pragmaLines ??= pragmaAllowedLines(text)).has(r.line)) continue;
+    while (p < plain2.length && plain2[p].end <= r.start) p++;
+    if (p < plain2.length && plain2[p].start <= r.start && r.end <= plain2[p].end) continue;
+    const original = text.slice(r.start, r.end);
+    mapped.push({ ruleId: f.ruleId, match: original, secret: original, start: r.start, end: r.end, entropy: f.entropy, line: r.line, encoding: r.encoding });
+  }
+  return mapped.length === 0 ? plain2 : dedupe([...plain2, ...mapped], text);
+}
+var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
+var init_scanner2 = __esm({
+  "src/engine/scanner.ts"() {
+    "use strict";
+    init_allowlist();
+    init_entropy();
+    init_luhn();
+    init_pragma();
+    init_rules_gen();
+    ScanBudgetError = class extends Error {
+      constructor(ms) {
+        super(`scan exceeded its ${ms}ms budget`);
+        this.name = "ScanBudgetError";
+      }
+    };
+    PLACEHOLDER = /SECRETGATE_[0-9a-f]{12}(?![0-9a-f])/g;
+    SEPARATORS_ONLY = /^[\s"'`.,;:=_\-()[\]{}<>|/\\]{0,3}$/;
+    hasMaterial = (text) => !SEPARATORS_ONLY.test(text);
+    blanked = (text) => text.includes("SECRETGATE_") ? text.replace(PLACEHOLDER, (p) => "_".repeat(p.length)) : text;
+    IIN = /^(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|3[47]\d{13}|6(?:011|5\d{2})\d{12})$/;
+    PLACEHOLDER_WORDS = /* @__PURE__ */ new Set([
+      "password",
+      "passwd",
+      "pass",
+      "secret",
+      "changeme",
+      "change-me",
+      "example",
+      "examplepassword",
+      "test",
+      "testpassword",
+      "token",
+      "your_password",
+      "yourpassword",
+      "admin",
+      "root",
+      "user",
+      "username",
+      "guest",
+      "none",
+      "null",
+      "redacted",
+      "hunter2",
+      "placeholder"
+    ]);
+    NAME_TRUSTING_RULES = /* @__PURE__ */ new Set(["generic-api-key", "password-assignment"]);
+    alnum = (v) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
+    namesACredential = (text) => {
+      const low = text.toLowerCase();
+      return nameTrustingKeywords().some((k) => low.includes(k));
+    };
+    PUBLIC_NAME = /pub(?:lic)?[ _.-]?key(s?)(?![a-z])/i;
+    GITHUB_TOKEN_RULES = /* @__PURE__ */ new Set(["github-pat", "github-fine-grained-pat", "github-oauth", "github-app-token", "github-refresh-token"]);
+    EIGHT_IN_A_ROW = /(.)\1{7}/;
+    BUILTIN_RULES = [
+      {
+        id: "credit-card-number",
+        // The lookarounds exclude a DECIMAL context, not just an adjacent digit. On
+        // a 42k-file corpus, 231 of 250 card findings were SVG path/ellipse
+        // coordinates and the rest geo fixtures: a long fraction satisfies Luhn
+        // roughly one time in ten, and vector art emits thousands of them. A PAN is
+        // never written immediately after a decimal point, nor immediately before
+        // one followed by digits.
+        re: /(?<![\d.-])(\d(?:[ -]?\d){12,18})(?![\d-])(?!\.\d)/dg,
+        keywords: [],
+        allowlists: [],
+        post: (secret) => {
+          const digits = secret.replace(/[ -]/g, "");
+          return IIN.test(digits) && luhnValid(digits);
+        }
+      },
+      // Credentials embedded in a URL / connection string: scheme://[user]:PASSWORD@host
+      // (postgres, mysql, mongodb+srv, redis, amqp, https basic-auth, …). gitleaks
+      // ships no generic rule for this and it is an extremely common leak. The
+      // captured group is the PASSWORD; a placeholder-ish value is skipped.
+      {
+        id: "url-credentials",
+        // The scheme is bounded and anchored on a non-scheme character: `\b` fired
+        // after every `.`/`-`, making `x://a.a.a.…` quadratic (6 s on 160 KB), and
+        // the scan deadline is only checked between rules.
+        re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:([^\s:/@]{3,256})@[^\s]+/dgi,
+        keywords: ["://"],
+        allowlists: [],
+        post: (secret) => !looksLikePlaceholder(secret),
+        // The username and the scheme are only knowable from the whole match, so
+        // this gate can't live in `post`. 44 of 196 URL-credential findings on the
+        // corpus repeated one or the other — the canonical docker-compose and
+        // tutorial string, where the password IS `postgres`, `root` or `mongodb`.
+        // EQUALITY, never containment: a password that merely BEGINS with the
+        // username still fires. (Spelling that counter-example out as a real URL
+        // here would trip the repo's own self-scan, which reads this comment.)
+        postMatch: (secret, match) => {
+          const m = /^([a-z][a-z0-9+.-]*):\/\/([^\s:/@]*):/i.exec(match);
+          if (!m) return true;
+          const low = secret.toLowerCase();
+          const scheme = m[1].toLowerCase().split("+")[0];
+          return low !== m[2].toLowerCase() && low !== scheme;
+        }
+      },
+      // QUOTED password / secret assignment with a BROADER value charset than
+      // gitleaks' generic-api-key (which stops at `[\w.=-]`, missing `$!@#…`).
+      // Quoted-only on purpose: an unquoted value can't be told apart from ordinary
+      // code (`secret === undefined`, `apiKey = getKey()`), which floods false
+      // positives — quoted values after a secret keyword are almost always literals.
+      // Entropy-gated and placeholder-filtered.
+      {
+        id: "password-assignment",
+        re: /(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)["']?\s*(?:[:=]|:=|=>)\s*(?:"([^"\n]{6,200})"|'([^'\n]{6,200})'|`([^`\n]{6,200})`)/dgi,
+        keywords: ["password", "passwd", "pwd", "secret", "key", "token"],
+        entropy: 3,
+        allowlists: [],
+        // Whitespace disqualifies the value. gitleaks' generic-api-key stops at
+        // `[\w.=-]`, so upstream never matches a spaced value at all; this rule
+        // widened the charset to catch punctuation-heavy passwords, and that
+        // widening is exactly what let prose in. 155 of 649 findings on the corpus
+        // held a space, and every sampled one was a UI label or a sentence
+        // (`"password": "Client Secret"` in Airflow's connection-form metadata).
+        // The cost is a spaced passphrase, which this rule now leaves to a real
+        // password manager — the same trade-off the README already states.
+        post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret) && !alreadyRedacted(secret)
+      },
+      // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
+      // for (fed one by one to both engines, gitleaks 8.30 missed all four). The
+      // vendor prefix carries the confidence, so no keyword context is required;
+      // the length ranges absorb a format revision, the entropy gate a dummy.
+      {
+        id: "groq-api-key",
+        re: /(?<![A-Za-z0-9_])(gsk_[A-Za-z0-9]{48,60})(?![A-Za-z0-9])/dg,
+        keywords: ["gsk_"],
+        entropy: 3,
+        allowlists: []
+      },
+      {
+        id: "replicate-api-token",
+        re: /(?<![A-Za-z0-9_])(r8_[A-Za-z0-9]{35,40})(?![A-Za-z0-9])/dg,
+        keywords: ["r8_"],
+        entropy: 3,
+        allowlists: []
+      },
+      {
+        id: "xai-api-key",
+        re: /(?<![A-Za-z0-9_-])(xai-[A-Za-z0-9]{70,100})(?![A-Za-z0-9])/dg,
+        keywords: ["xai-"],
+        entropy: 3,
+        allowlists: []
+      },
+      // Anyone holding the URL can post as the webhook; the token is its last part.
+      {
+        id: "discord-webhook-url",
+        re: /https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d{1,2}\/)?webhooks\/\d{17,20}\/([\w-]{60,80})(?![\w-])/dgi,
+        keywords: ["discord"],
+        entropy: 3,
+        allowlists: []
+      }
+    ];
+    COMPILED = [
+      ...RULES.map((r) => ({
+        id: r.id,
+        re: new RegExp(r.regex.source, r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+        entropy: r.entropy,
+        secretGroup: r.secretGroup,
+        keywords: r.keywords,
+        allowlists: (r.allowlists ?? []).map(compileAllowlist),
+        scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : void 0
+      })),
+      ...BUILTIN_RULES
+    ];
+    PATH_RULES_COMPILED = PATH_RULES.map((r) => ({ id: r.id, re: new RegExp(r.path.source, r.path.flags.replaceAll(/[gy]/g, "")) }));
+    GLOBAL_PATHS = GLOBAL_ALLOWLIST.paths.map((p) => new RegExp(p));
+    GLOBAL_REGEXES = GLOBAL_ALLOWLIST.regexes.map((r) => new RegExp(r.source, r.flags));
+    GLOBAL_STOPWORDS = GLOBAL_ALLOWLIST.stopwords;
+    GATE_MIN_TEXT = 256;
+    GATE_BITS = 16;
+    gateSeen = new Uint32Array(1 << GATE_BITS);
+    gateGeneration = 0;
+    trigram = (a, b, c) => (Math.imul(a, 2654435761) ^ Math.imul(b, 2246822507) ^ Math.imul(c, 3266489909)) >>> 32 - GATE_BITS;
+    keywordTrigrams = /* @__PURE__ */ new Map();
+    AWS_SECRET_RULE = "aws-secret-access-key";
+    AWS_KEY_ID_RULE = "aws-access-token";
+    AWS_SECRET_AFTER_ID = /["'`]?[ \t]{0,3}[:,][ \t]{0,3}["'`]?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])/y;
+    AWS_SECRET_ENTROPY = 3.5;
+    specificity = (ruleId) => ruleId === "generic-api-key" ? 0 : ruleId === "password-assignment" ? 1 : 2;
+    RUN_CLASS = new Uint8Array(128);
+    SEXTET = new Int8Array(128).fill(-1);
+    NIBBLE = new Int8Array(128).fill(-1);
+    {
+      const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+      for (let i = 0; i < 62; i++) {
+        RUN_CLASS[b64.charCodeAt(i)] = 1;
+        SEXTET[b64.charCodeAt(i)] = i;
+      }
+      for (const [c, cls, v] of [
+        ["+", 2, 62],
+        ["/", 2, 63],
+        ["-", 3, 62],
+        ["_", 3, 63]
+      ]) {
+        RUN_CLASS[c.charCodeAt(0)] = cls;
+        SEXTET[c.charCodeAt(0)] = v;
+      }
+      for (let i = 0; i < 16; i++) {
+        NIBBLE["0123456789abcdef".charCodeAt(i)] = i;
+        NIBBLE["0123456789ABCDEF".charCodeAt(i)] = i;
+      }
+    }
+    UTF8 = new TextDecoder("utf-8", { fatal: true });
+    isControl = (c) => c < 32 ? c !== 9 && c !== 10 && c !== 13 : c >= 127 && c <= 159;
+    HAS_ESCAPE = 1;
+    NOT_HEX = 2;
+    BASE64_ONLY = 4;
+    BASE64URL_ONLY = 8;
+  }
+});
+
+// src/redact.ts
+function expandCopies(text, detected, seeds = detected, budget = () => {
+}) {
+  const unique2 = /* @__PURE__ */ new Map();
+  for (const f of seeds) {
+    for (const secret of [f.secret, f.secret.replace(/[.,;:!?]+$/, "")]) {
+      if (secret.length >= 6 && !unique2.has(secret)) unique2.set(secret, { ...f, secret });
+    }
+  }
+  if (!unique2.size) return [...detected];
+  const ordered = [...detected].sort((a, b) => a.start - b.start);
+  const excluded = [...ordered, ...Array.from(text.matchAll(PLACEHOLDER_RE), (m) => ({ start: m.index, end: m.index + m[0].length }))].sort(
+    (a, b) => a.start - b.start
+  );
+  const prefixes = /* @__PURE__ */ new Map();
+  for (const secret of unique2.keys()) {
+    budget();
+    const prefix2 = secret.slice(0, 6);
+    const lengths = prefixes.get(prefix2);
+    if (!lengths) prefixes.set(prefix2, [secret.length]);
+    else if (!lengths.includes(secret.length)) lengths.push(secret.length);
+  }
+  for (const lengths of prefixes.values()) lengths.sort((a, b) => b - a);
+  const word = (pos) => /[A-Za-z0-9_]/.test(text[pos] ?? "");
+  const added = [];
+  let at = 0;
+  let line = 0;
+  let newline = text.indexOf("\n");
+  for (const span of [...excluded, { start: text.length, end: text.length }]) {
+    for (; at + 6 <= span.start; at++) {
+      if (word(at - 1)) continue;
+      budget();
+      const lengths = prefixes.get(text.slice(at, at + 6));
+      if (!lengths) continue;
+      for (const length of lengths) {
+        budget();
+        const end = at + length;
+        if (end > span.start || word(end)) continue;
+        const f = unique2.get(text.slice(at, end));
+        if (!f) continue;
+        while (newline >= 0 && newline < at) {
+          line++;
+          newline = text.indexOf("\n", newline + 1);
+        }
+        added.push({ ...f, start: at, end, line, match: f.secret });
+        at = end - 1;
+        break;
+      }
+    }
+    at = Math.max(at, span.end);
+  }
+  budget();
+  return [...ordered, ...added].sort((a, b) => a.start - b.start);
+}
+function redactTextSafely(text, vault, source, cfg = {}) {
+  return redactText(text, vault, source, cfg, void 0, true);
+}
+function redactText(text, vault, source, cfg = {}, extra, protectCopies = false) {
+  let deadline = cfg.deadlineMs !== void 0 ? performance.now() + cfg.deadlineMs : void 0;
+  const scanNow = (t) => scan(t, { ...cfg, pragmas: cfg.pragmas ?? false, ...deadline !== void 0 ? { deadlineMs: deadline - performance.now() } : {} });
+  const ruleFindings = scanNow(text);
+  let findings = ruleFindings;
+  if (extra) {
+    const t0 = performance.now();
+    let proposed = [];
+    try {
+      proposed = extra(text, ruleFindings);
+    } catch {
+    }
+    const added = proposed.filter((x) => x.end > x.start && !ruleFindings.some((f) => f.start < x.end && x.start < f.end));
+    if (deadline !== void 0) deadline += performance.now() - t0;
+    const disjoint = [];
+    for (const x of [...added].sort((a, b) => a.start - b.start)) if (disjoint.every((d) => x.start >= d.end || x.end <= d.start)) disjoint.push(x);
+    if (disjoint.length > 0) findings = [...ruleFindings, ...disjoint].sort((a, b) => a.start - b.start);
+  }
+  const expand = (t, detected) => expandCopies(t, detected, detected, () => {
+    if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
+  });
+  findings = expand(text, findings);
+  if (findings.length === 0) return { text, findings, replaced: [] };
+  const replaced = [];
+  const known = /* @__PURE__ */ new Map();
+  let current = text;
+  let found = findings;
+  for (let round = 0; found.length > 0 && round < MAX_ROUNDS; round++) {
+    const ordered = [...found].sort((a, b) => a.start - b.start);
+    const placeholders = vault.recordSecrets(ordered.map((f) => ({ secret: f.secret, ruleId: f.ruleId, source })));
+    const pieces = [];
+    let at = 0;
+    ordered.forEach((f, i) => {
+      pieces.push(current.slice(at, f.start), placeholders[i]);
+      at = f.end;
+      replaced.push({ placeholder: placeholders[i], ruleId: f.ruleId });
+      if (protectCopies && f.secret.length >= 6) known.set(f.secret, placeholders[i]);
+    });
+    pieces.push(current.slice(at));
+    current = pieces.join("");
+    found = expand(current, scanNow(current));
+  }
+  if (found.length > 0) throw new RedactionUnsettledError();
+  if (protectCopies) {
+    const checkBudget = () => {
+      if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
+    };
+    for (const [secret, placeholder] of [...known].sort(([a], [b]) => b.length - a.length)) {
+      checkBudget();
+      if (!current.includes(secret)) continue;
+      const parts = [];
+      let at = 0;
+      for (const m of current.matchAll(PLACEHOLDER_RE)) {
+        parts.push(
+          current.slice(at, m.index).replaceAll(secret, () => placeholder),
+          m[0]
+        );
+        at = m.index + m[0].length;
+      }
+      parts.push(current.slice(at).replaceAll(secret, () => placeholder));
+      current = parts.join("");
+    }
+    const protectedSpans = [...current.matchAll(PLACEHOLDER_RE)];
+    for (const secret of known.keys()) {
+      checkBudget();
+      let at = current.indexOf(secret);
+      let i = 0;
+      while (at !== -1) {
+        checkBudget();
+        while (protectedSpans[i] && protectedSpans[i].index + protectedSpans[i][0].length <= at) i++;
+        const span = protectedSpans[i];
+        if (!span || span.index > at || span.index + span[0].length < at + secret.length) throw new RedactionUnsettledError();
+        at = current.indexOf(secret, at + 1);
+      }
+    }
+    if (scanNow(current).length) throw new RedactionUnsettledError();
+  }
+  return { text: current, findings, replaced };
+}
+function restorePlaceholders(text, vault) {
+  if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
+  const lookup = vault.lookup();
+  let restored = 0;
+  let out = text;
+  for (let depth = 0; depth < MAX_NESTING; depth++) {
+    const before = restored;
+    out = out.replace(PLACEHOLDER_RE, (match) => {
+      const hex = match.slice(PLACEHOLDER_PREFIX.length);
+      for (const len of PLACEHOLDER_LENGTHS) {
+        if (hex.length < len) continue;
+        const secret = lookup(PLACEHOLDER_PREFIX + hex.slice(0, len));
+        if (secret === void 0) continue;
+        restored++;
+        return secret + hex.slice(len);
+      }
+      return match;
+    });
+    if (restored === before || !out.includes(PLACEHOLDER_PREFIX)) break;
+  }
+  return { text: out, restored };
+}
+function windowEnd(text, nominal) {
+  if (nominal >= text.length) return text.length;
+  const nl = text.lastIndexOf("\n", nominal - 1);
+  let end = nl >= nominal - WINDOW_OVERLAP / 2 && nl > 0 ? nl + 1 : nominal;
+  const c = text.charCodeAt(end - 1);
+  if (c >= 55296 && c <= 56319) end--;
+  return end;
+}
+function windowStart(text, previousEnd, previousStart) {
+  const nominal = Math.max(previousStart + 1, previousEnd - WINDOW_OVERLAP);
+  const nl = text.lastIndexOf("\n", nominal - 1);
+  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : nominal;
+}
+function openPemStart(text, from, to) {
+  const begin = text.lastIndexOf("-----BEGIN ", to - 11);
+  if (begin < from) return void 0;
+  const end = text.indexOf("-----END ", begin);
+  if (end !== -1 && end + 9 <= to) return void 0;
+  const nl = text.lastIndexOf("\n", begin - 1);
+  return Math.max(from, nl + 1);
+}
+function detectWindows(text, cfg, deadline) {
+  const findings = [];
+  let scannedTo = 0;
+  let from = 0;
+  let open2;
+  while (scannedTo < text.length) {
+    const left = deadline - performance.now();
+    if (left <= 0) break;
+    const to = windowEnd(text, from + WINDOW_CHARS);
+    let found;
+    try {
+      found = scan(text.slice(from, to), { ...cfg, pragmas: cfg.pragmas ?? false, deadlineMs: left });
+    } catch (err) {
+      if (err instanceof ScanBudgetError) break;
+      throw err;
+    }
+    for (const f of found) findings.push({ ...f, start: f.start + from, end: f.end + from });
+    scannedTo = to;
+    if (to >= text.length) break;
+    const next = windowStart(text, to, from);
+    open2 = openPemStart(text, from, to);
+    from = open2 !== void 0 && open2 > from && open2 < next ? open2 : next;
+  }
+  let safeEnd = scannedTo >= text.length ? text.length : Math.max(0, Math.min(scannedTo - WINDOW_OVERLAP, open2 ?? scannedTo));
+  for (const f of [...findings].sort((a, b) => b.start - a.start)) if (f.start < safeEnd && f.end > safeEnd) safeEnd = f.start;
+  return { findings: findings.filter((f) => f.end <= safeEnd), safeEnd };
+}
+function mergeSpans(text, findings) {
+  const out = [];
+  for (const f of [...findings].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const last = out[out.length - 1];
+    if (last && f.start < last.end) {
+      if (f.end > last.end) out[out.length - 1] = { ...last, end: f.end, secret: text.slice(last.start, f.end), match: text.slice(last.start, f.end) };
+      continue;
+    }
+    out.push(f);
+  }
+  return out;
+}
+function redactTextWindowed(text, vault, source, cfg, deadline) {
+  const first = detectWindows(text, cfg, deadline);
+  const withheld = first.safeEnd < text.length;
+  let current = text.slice(0, first.safeEnd);
+  let found = expandCopies(current, mergeSpans(current, first.findings));
+  const findings = found;
+  const replaced = [];
+  for (let round = 0; found.length > 0; round++) {
+    if (round === MAX_ROUNDS) throw new RedactionUnsettledError();
+    const placeholders = vault.recordSecrets(found.map((f) => ({ secret: f.secret, ruleId: f.ruleId, source })));
+    const pieces = [];
+    let at = 0;
+    found.forEach((f, i) => {
+      pieces.push(current.slice(at, f.start), placeholders[i]);
+      at = f.end;
+      replaced.push({ placeholder: placeholders[i], ruleId: f.ruleId });
+    });
+    pieces.push(current.slice(at));
+    current = pieces.join("");
+    if (performance.now() >= deadline) break;
+    const again = detectWindows(current, cfg, deadline);
+    if (again.safeEnd < current.length && again.findings.length === 0) break;
+    found = expandCopies(current, mergeSpans(current, again.findings));
+  }
+  return { text: current, findings, replaced, withheld };
+}
+function isBinaryText(text) {
+  if (text.includes("\0")) return true;
+  let odd = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 32 && c !== 9 && c !== 10 && c !== 13 || c === 65533) odd++;
+  }
+  return odd > 0 && odd * 10 > text.length;
+}
+function assignmentValue(value, start) {
+  let s = start;
+  let e = start + value.length;
+  let v = value;
+  if (/[,;]$/.test(v)) {
+    v = v.slice(0, -1);
+    e--;
+  }
+  const q = v[0];
+  if ((q === '"' || q === "'" || q === "`") && v.length >= 2 && v[v.length - 1] === q && v[v.length - 2] !== "\\") {
+    s++;
+    e--;
+    v = v.slice(1, -1);
+  } else if (q === '"' || q === "'" || q === "`") {
+    return v.length > 1 ? { span: { start: s + 1, end: start + value.length }, open: q } : { open: q };
+  }
+  if (BLOCK_OPENER.test(v)) return { block: true };
+  if (!v || /^[[{]$/.test(v)) return {};
+  return { span: { start: s, end: e } };
+}
+function jsonValues(line) {
+  const spans = [];
+  let keys = false;
+  let values = false;
+  for (const m of line.matchAll(JSON_STRING)) {
+    const end = m.index + m[0].length;
+    const after = /^[ \t]*:[ \t]*/.exec(line.slice(end));
+    if (!after) {
+      values = true;
+      if (m[0].length > 2) spans.push({ start: m.index + 1, end: end - 1 });
+      continue;
+    }
+    keys = true;
+    const at = end + after[0].length;
+    const scalar = /^[^\s"{}[\],]+/.exec(line.slice(at));
+    if (scalar) {
+      values = true;
+      spans.push({ start: at, end: at + scalar[0].length });
+    }
+  }
+  return { spans, keys, values };
+}
+function understood(line, state) {
+  if (!line.trim() || STRUCTURE.test(line.replace(PLACEHOLDER_RE, ""))) return [];
+  const comment = COMMENT.exec(line);
+  if (comment) {
+    const rest = line.slice(comment[0].length);
+    const a2 = ASSIGNMENT2.exec(rest);
+    const v = a2?.[1] ? assignmentValue(a2[1], comment[0].length + a2.indices[1][0]) : void 0;
+    return v?.span ? [v.span] : [];
+  }
+  const spans = [];
+  let known = false;
+  const a = ASSIGNMENT2.exec(line);
+  if (a) {
+    known = true;
+    const v = a[1] ? assignmentValue(a[1], a.indices[1][0]) : {};
+    if (v.span) spans.push(v.span);
+    if (v.open) state.quote = v.open;
+    if (v.block) state.blockIndent = indentOf(line);
+  }
+  if (line.includes('"')) {
+    const j = jsonValues(line);
+    if (j.keys || j.values) known = true;
+    spans.push(...j.spans);
+  }
+  for (const m of line.matchAll(NETRC)) {
+    known = true;
+    const [s, e] = m.indices[1];
+    spans.push({ start: s, end: e });
+  }
+  if (!a) {
+    const p = PGPASS.exec(line);
+    if (p) {
+      known = true;
+      const [s, e] = p.indices[1];
+      spans.push({ start: s, end: e });
+    }
+  }
+  if (!known) return void 0;
+  const values = spans.length;
+  for (const m of line.matchAll(TOKEN)) {
+    const t = m[0];
+    const start = m.index;
+    const end = start + t.length;
+    if (t.includes(PLACEHOLDER_PREFIX) || spans.slice(0, values).some((s) => s.start < end && start < s.end)) continue;
+    if (/\d/.test(t) && /[A-Za-z]/.test(t) && shannonEntropy(t) >= 3.2) spans.push({ start, end });
+  }
+  return spans;
+}
+function lineSpans(line, state) {
+  const body = (from) => {
+    const end = line.replace(/[ \t]+$/, "").length;
+    return end > from && !nothingLeft(line.slice(from, end)) ? [{ start: from, end }] : [];
+  };
+  if (state.quote !== void 0) {
+    const q = state.quote;
+    let close = -1;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === "\\") i++;
+      else if (line[i] === q) {
+        close = i;
+        break;
+      }
+    }
+    if (close === -1) return body(indentOf(line));
+    state.quote = void 0;
+    return close > indentOf(line) && !nothingLeft(line.slice(indentOf(line), close)) ? [{ start: indentOf(line), end: close }] : [];
+  }
+  if (state.blockIndent !== void 0) {
+    if (!line.trim()) return [];
+    if (indentOf(line) > state.blockIndent) return body(indentOf(line));
+    state.blockIndent = void 0;
+  }
+  const direct = understood(line, state);
+  if (direct) return direct;
+  for (const prefix2 of PREFIXES) {
+    const m = prefix2.exec(line);
+    if (!m || m[0].length >= line.length) continue;
+    const rest = understood(line.slice(m[0].length), state);
+    if (rest) return rest.map((s) => ({ start: s.start + m[0].length, end: s.end + m[0].length }));
+  }
+  return body(VISIBLE_PREFIX.exec(line)[0].length);
+}
+function pemBlocks(text) {
+  const blocks = [];
+  for (let at = text.indexOf("-----BEGIN "); at !== -1; ) {
+    const endMarker = text.indexOf("-----END ", at);
+    const close = endMarker === -1 ? -1 : text.indexOf("-----", endMarker + 9);
+    const end = close === -1 ? text.length : close + 5;
+    blocks.push({ start: at, end });
+    at = text.indexOf("-----BEGIN ", end);
+  }
+  return blocks;
+}
+function sensitiveSpans(text, deadline = Number.POSITIVE_INFINITY) {
+  const pem = pemBlocks(text);
+  const out = [];
+  const state = {};
+  let p = 0;
+  let n = 0;
+  for (let at = 0; at < text.length; n++) {
+    if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at };
+    const nl = text.indexOf("\n", at);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const next = nl === -1 ? text.length : nl + 1;
+    while (p < pem.length && pem[p].end <= at) p++;
+    if (p < pem.length && pem[p].start < lineEnd) {
+      const block = pem[p];
+      out.push(block);
+      const after = text.indexOf("\n", block.end);
+      at = after === -1 ? text.length : after + 1;
+      p++;
+      continue;
+    }
+    const line = text.slice(at, text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd);
+    const spans = lineSpans(line, state).sort((x, y) => x.start - y.start || y.end - x.end);
+    let last = -1;
+    for (const s of spans) {
+      if (s.end <= s.start || s.start < last) continue;
+      if (nothingLeft(line.slice(s.start, s.end))) continue;
+      out.push({ start: at + s.start, end: at + s.end });
+      last = s.end;
+    }
+    at = next;
+  }
+  return { spans: out, stop: text.length };
+}
+function maskSensitiveValues(text, vault, source, deadline = Number.POSITIVE_INFINITY) {
+  if (isBinaryText(text)) return void 0;
+  const { spans, stop } = sensitiveSpans(text, deadline);
+  const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
+  if (spans.length === 0) return text.slice(0, stop) + tail;
+  const placeholders = vault.recordSecrets(spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source })));
+  const pieces = [];
+  let at = 0;
+  spans.forEach((s, i) => {
+    pieces.push(text.slice(at, s.start), placeholders[i]);
+    at = s.end;
+  });
+  pieces.push(text.slice(at, stop), tail);
+  return pieces.join("");
+}
+function maskSensitiveText(text, vault, source, cfg, deadline) {
+  if (isBinaryText(text)) return void 0;
+  const now = performance.now();
+  const r = redactTextWindowed(text, vault, source, { allowlist: cfg.allowlist }, now + Math.max(0, deadline - now) * 0.6);
+  const masked = maskSensitiveValues(r.text, vault, source, deadline) ?? "";
+  if (!r.withheld || masked.endsWith(SENSITIVE_LATE_NOTICE)) return masked;
+  return `${masked}${masked && !masked.endsWith("\n") ? "\n" : ""}${SENSITIVE_LATE_NOTICE}`;
+}
+var MAX_ROUNDS, RedactionUnsettledError, MAX_NESTING, WINDOW_CHARS, WINDOW_OVERLAP, SENSITIVE_RULE, SENSITIVE_LATE_NOTICE, MAX_SENSITIVE_VALUES, DEADLINE_EVERY, ASSIGNMENT2, JSON_STRING, NETRC, PGPASS, TOKEN, COMMENT, STRUCTURE, BLOCK_OPENER, PREFIXES, VISIBLE_PREFIX, nothingLeft, indentOf;
+var init_redact = __esm({
+  "src/redact.ts"() {
+    "use strict";
+    init_entropy();
+    init_scanner2();
+    init_placeholder();
+    MAX_ROUNDS = 3;
+    RedactionUnsettledError = class extends Error {
+      constructor() {
+        super(`redaction did not settle in ${MAX_ROUNDS} rounds`);
+        this.name = "RedactionUnsettledError";
+      }
+    };
+    MAX_NESTING = 4;
+    WINDOW_CHARS = 64 * 1024;
+    WINDOW_OVERLAP = 4 * 1024;
+    SENSITIVE_RULE = "sensitive-file";
+    SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
+    MAX_SENSITIVE_VALUES = 2e4;
+    DEADLINE_EVERY = 256;
+    ASSIGNMENT2 = /^[ \t]*(?:-[ \t]+)?(?:(?:export|readonly|local|set|declare[ \t]+-[A-Za-z]+|typeset[ \t]+-[A-Za-z]+)[ \t]+)?["']?[A-Za-z_][\w.-]*["']?[ \t]*(?:=|:(?=[ \t]|$))[ \t]*(.*?)[ \t]*$/d;
+    JSON_STRING = /"(?:[^"\\\n]|\\.)*"/g;
+    NETRC = /(?:^|[ \t])(?:login|password|passwd|account)[ \t]+(\S+)/dg;
+    PGPASS = /^(?:(?:[^:\\\s]|\\.)*:){4}((?:[^\\\n]|\\.)+)$/d;
+    TOKEN = /[A-Za-z0-9+=_-]{20,}/g;
+    COMMENT = /^[ \t]*(?:#|\/\/|;|<!--)[ \t]*/;
+    STRUCTURE = /^[\s{}[\](),;:]*$|^[ \t]*\[[^\]\n]*\][ \t]*$|^[ \t]*(?:---|\.\.\.)[ \t]*$/;
+    BLOCK_OPENER = /^[|>][-+0-9]*$/;
+    PREFIXES = [/^[^:\n]*?:[ \t]*\d+[:\t→-]/, /^[ \t]*\d+(?:[:\t→-]|[ \t]+(?=\S))/, /^[^:\n]*:/];
+    VISIBLE_PREFIX = /^[ \t]*(?:(?:[^:\n]*\/[^:\n]*|\.[^:\n]*):)?(?:[ \t]*\d+(?:[:\t→-]|[ \t]+(?=\S)))?/;
+    nothingLeft = (s) => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, ""));
+    indentOf = (line) => /^[ \t]*/.exec(line)[0].length;
+  }
+});
+
+// src/hooks/scan-budget.ts
+function scanDeadlineMs() {
+  return deadlineOverride ?? SCAN_DEADLINE_MS;
+}
+function isBinaryField(key, value, parent) {
+  const media = ["image", "audio"].includes(parent.type ?? "");
+  if ((key === "data" || key === "base64") && media) return isAttachmentPayload(value, parent.mimeType ?? parent.mime);
+  if ((key === "url" || key === "uri") && typeof value === "string") {
+    const m = /^data:((?:image|audio)\/[^;,]*)(?:;[^;,]*)*;base64,/.exec(value);
+    return m !== null && isAttachmentPayload(value.slice(m[0].length), m[1]);
+  }
+  if (key === "content" && parent.encoding === "base64" && typeof parent.mime === "string" && /^(image|audio)\//.test(parent.mime))
+    return isAttachmentPayload(value, parent.mime);
+  return false;
+}
+function hasSignature(head, declared) {
+  const at = (offset, bytes) => bytes.every((b, i2) => head[offset + i2] === b);
+  if (SIGNATURES.some((parts) => parts.every(([offset, bytes]) => at(offset, bytes)))) return true;
+  for (const [type, bytes, mask] of SIGNATURES_BY_TYPE) {
+    if (!type.test(declared)) continue;
+    if (mask === void 0 ? at(0, bytes) : head[0] === bytes[0] && ((head[1] ?? 0) & mask) === bytes[1]) return true;
+  }
+  let i = at(0, [239, 187, 191]) ? 3 : 0;
+  while (i < 1024 && [0, 9, 10, 12, 13, 32].includes(head[i] ?? -1)) i++;
+  return at(i, ascii("%PDF-"));
+}
+function isAttachmentPayload(value, declared) {
+  if (typeof value !== "string" || value.length < 8 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return false;
+  return hasSignature(Buffer.from(value.slice(0, 1400), "base64"), typeof declared === "string" ? declared.toLowerCase() : "");
+}
+function eventRedactor(vault, source, allowlist, seen, notice = UNSCANNED_OUTPUT_NOTICE) {
+  const deadline = performance.now() + scanDeadlineMs();
+  let grace = GRACE_MS;
+  return (text) => {
+    const t0 = performance.now();
+    let left = deadline - t0;
+    const late = left <= 0;
+    if (late && text.length <= SHORT_CHARS && grace > 0) left = Math.min(grace, SHORT_MS);
+    try {
+      if (text.length > WINDOW_CHARS) {
+        const r2 = redactTextWindowed(text, vault, source, { allowlist }, t0 + Math.max(0, left));
+        if (r2.withheld) return `${r2.text}${r2.text ? "\n" : ""}${notice}`;
+        seen?.(text, r2, performance.now() - t0);
+        return r2.text;
+      }
+      if (left <= 0) return notice;
+      const r = redactText(text, vault, source, { allowlist, deadlineMs: left });
+      if (!late) seen?.(text, r, performance.now() - t0);
+      return r.text;
+    } catch (err) {
+      if (err instanceof ScanBudgetError) return notice;
+      if (err instanceof RedactionUnsettledError) return notice.replace(/ in time\]$/, " safely]");
+      throw err;
+    } finally {
+      if (deadline - t0 <= 0) grace -= performance.now() - t0;
+    }
+  };
+}
+function resultScanner(allowlist, deadline, unscanned = () => {
+}) {
+  return (text) => {
+    const d = detectWindows(text, { allowlist }, deadline);
+    if (d.safeEnd < text.length) unscanned();
+    return d.findings;
+  };
+}
+var SCAN_CAP, SCAN_DEADLINE_MS, deadlineOverride, ascii, SIGNATURES, SIGNATURES_BY_TYPE, UNSCANNED_OUTPUT_NOTICE, UNSCANNED_PROMPT_NOTICE, SHORT_CHARS, GRACE_MS, SHORT_MS;
+var init_scan_budget = __esm({
+  "src/hooks/scan-budget.ts"() {
+    "use strict";
+    init_scanner2();
+    init_redact();
+    SCAN_CAP = 2 * 1024 * 1024;
+    SCAN_DEADLINE_MS = 5e3;
+    ascii = (text) => [...text].map((c) => c.charCodeAt(0));
+    SIGNATURES = [
+      [[0, [137, ...ascii("PNG\r\n"), 26, 10]]],
+      [[0, [255, 216, 255]]],
+      // JPEG
+      [[0, ascii("GIF87a")]],
+      [[0, ascii("GIF89a")]],
+      [
+        [0, ascii("RIFF")],
+        [8, ascii("WEBP")]
+      ],
+      [
+        [0, ascii("RIFF")],
+        [8, ascii("WAVE")]
+      ],
+      [
+        [0, ascii("FORM")],
+        [8, ascii("AIF")]
+      ],
+      [[0, [73, 73, 42, 0]]],
+      // TIFF
+      [[0, [77, 77, 0, 42]]],
+      [[4, ascii("ftyp")]],
+      // HEIC, AVIF, MP4, M4A
+      [[0, [0, 0, 1, 0]]],
+      // ICO
+      [[0, ascii("8BPS")]],
+      [[0, ascii("OggS")]],
+      [[0, ascii("fLaC")]],
+      [[0, ascii("ID3")]],
+      [[0, ascii("MThd")]],
+      [[0, [26, 69, 223, 163]]]
+      // WebM, Matroska
+    ];
+    SIGNATURES_BY_TYPE = [
+      [/^image\/(?:x-)?(?:ms-)?bmp$/, ascii("BM")],
+      [/^image\/jxl$/, [255, 10]],
+      [/^audio\/(?:mpeg|mp3|aac|aacp)$/, [255, 224], 224]
+      // frame sync: 11 set bits
+    ];
+    UNSCANNED_OUTPUT_NOTICE = "[secretgate withheld this part of the tool output: it could not be scanned in time]";
+    UNSCANNED_PROMPT_NOTICE = "[secretgate withheld this part of the prompt: it could not be scanned in time]";
+    SHORT_CHARS = 1024;
+    GRACE_MS = 500;
+    SHORT_MS = 50;
   }
 });
 
@@ -4427,7 +9963,7 @@ __export(hook_exports, {
   verifyStrings: () => verifyStrings
 });
 import { createHash as createHash8 } from "crypto";
-import { appendFileSync as appendFileSync2, lstatSync as lstatSync5, mkdirSync as mkdirSync11, opendirSync, readFileSync as readFileSync11, renameSync as renameSync6, rmSync as rmSync6, unlinkSync as unlinkSync5 } from "fs";
+import { appendFileSync as appendFileSync2, lstatSync as lstatSync6, mkdirSync as mkdirSync11, opendirSync, readFileSync as readFileSync12, renameSync as renameSync7, rmSync as rmSync7, unlinkSync as unlinkSync6 } from "fs";
 import { basename as basename8, dirname as dirname9, join as join16 } from "path";
 function setVerifierClock(c) {
   clock = c ?? realClock;
@@ -4490,7 +10026,7 @@ function verifyStrings(seen, o) {
 function pruneHandled(now = Date.now()) {
   const dir = handledDir();
   try {
-    const st = lstatSync5(dir);
+    const st = lstatSync6(dir);
     if (!st.isDirectory()) return;
   } catch {
     return;
@@ -4505,9 +10041,9 @@ function pruneHandled(now = Date.now()) {
       const file = join16(dir, entry.name);
       if (dirname9(file) !== dir) continue;
       try {
-        const st = lstatSync5(file);
+        const st = lstatSync6(file);
         if (!(st.isFile() || st.isSymbolicLink())) continue;
-        if (now - st.mtimeMs > HANDLED_MAX_AGE_MS) unlinkSync5(file);
+        if (now - st.mtimeMs > HANDLED_MAX_AGE_MS) unlinkSync6(file);
       } catch {
       }
     }
@@ -4536,11 +10072,11 @@ function takeHandled(session) {
   if (file !== void 0) {
     try {
       const taken = `${file}.${process.pid}.taken`;
-      renameSync6(file, taken);
+      renameSync7(file, taken);
       hashes = new Set(
-        readFileSync11(taken, "utf8").split("\n").filter((l) => /^[0-9a-f]{64}$/.test(l))
+        readFileSync12(taken, "utf8").split("\n").filter((l) => /^[0-9a-f]{64}$/.test(l))
       );
-      rmSync6(taken, { force: true });
+      rmSync7(taken, { force: true });
     } catch {
     }
     pruneHandled();
@@ -4586,21 +10122,21 @@ var init_hook = __esm({
 
 // src/verifier/assets.ts
 import { createHash as createHash10 } from "crypto";
-import { mkdirSync as mkdirSync15, readFileSync as readFileSync18, statSync as statSync8 } from "fs";
-import { join as join21 } from "path";
+import { mkdirSync as mkdirSync15, readFileSync as readFileSync21, statSync as statSync10 } from "fs";
+import { join as join23 } from "path";
 function assetDir() {
-  return join21(defaultVaultHome(), "verifier", `${MODEL_NAME}-${MODEL_COMMIT.slice(0, 12)}`);
+  return join23(defaultVaultHome(), "verifier", `${MODEL_NAME}-${MODEL_COMMIT.slice(0, 12)}`);
 }
 function matchesPin(file, bytes) {
   const pin = pinOf(file);
   return bytes.length === pin.bytes && sha2563(bytes) === pin.sha256;
 }
 function readAsset(file, dir = assetDir()) {
-  const path = join21(dir, file);
-  const st = statSync8(path, { throwIfNoEntry: false });
+  const path = join23(dir, file);
+  const st = statSync10(path, { throwIfNoEntry: false });
   if (st === void 0 || !st.isFile()) return { state: "missing" };
   if (st.size !== pinOf(file).bytes) return { state: "mismatch" };
-  const bytes = readFileSync18(path);
+  const bytes = readFileSync21(path);
   return matchesPin(file, bytes) ? { bytes } : { state: "mismatch" };
 }
 function assetStates(dir = assetDir()) {
@@ -4626,7 +10162,7 @@ async function fetchAssets(log, fetcher = globalThis.fetch, dir = assetDir()) {
       if (bytes.length !== pin.bytes) throw new Error(`${bytes.length} bytes, expected ${pin.bytes}`);
       const got = sha2563(bytes);
       if (got !== pin.sha256) throw new Error(`sha256 ${got}, expected ${pin.sha256}`);
-      writeFileAtomic(join21(dir, pin.file), bytes, 420);
+      writeFileAtomic(join23(dir, pin.file), bytes, 420);
       log(`${pin.file}: downloaded, ${pin.bytes} bytes, sha256 verified`);
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err);
@@ -4862,7 +10398,7 @@ function luhnValid2(input, options = {}) {
   }
   return sum % 10 === 0;
 }
-var init_luhn = __esm({
+var init_luhn2 = __esm({
   "src/verifier/sg-cand-1/luhn.ts"() {
     "use strict";
   }
@@ -4883,7 +10419,7 @@ function pragmaAllowedLines2(text) {
   return allowed;
 }
 var SAME_LINE2, NEXT_LINE2;
-var init_pragma = __esm({
+var init_pragma2 = __esm({
   "src/verifier/sg-cand-1/pragma.ts"() {
     "use strict";
     SAME_LINE2 = /pragma:\s*allowlist\s+secret|gitleaks:allow/;
@@ -4893,7 +10429,7 @@ var init_pragma = __esm({
 
 // src/verifier/sg-cand-1/rules.gen.ts
 var RULES2, PATH_RULES2, GLOBAL_ALLOWLIST2;
-var init_rules_gen = __esm({
+var init_rules_gen2 = __esm({
   "src/verifier/sg-cand-1/rules.gen.ts"() {
     "use strict";
     RULES2 = [
@@ -9388,14 +14924,14 @@ function dedupe2(findings, text) {
   return kept;
 }
 var ScanBudgetError2, PLACEHOLDER3, MIN_REMAINDER, IIN2, PLACEHOLDER_WORDS2, DESCRIBING_WORDS, NAME_TRUSTING_RULES2, alnum2, PUBLIC_NAME2, CREDENTIAL_WORD, GITHUB_TOKEN_RULES2, EIGHT_IN_A_ROW2, BUILTIN_RULES2, COMPILED2, RULE_SOURCE_BLOB2, PATH_RULES_COMPILED2, GLOBAL_PATHS2, GLOBAL_REGEXES2, GLOBAL_STOPWORDS2, POST_BESIDES_PLACEHOLDER, specificity2;
-var init_scanner2 = __esm({
+var init_scanner3 = __esm({
   "src/verifier/sg-cand-1/scanner.ts"() {
     "use strict";
     init_allowlist2();
     init_entropy2();
-    init_luhn();
-    init_pragma();
-    init_rules_gen();
+    init_luhn2();
+    init_pragma2();
+    init_rules_gen2();
     ScanBudgetError2 = class extends Error {
       constructor(ms) {
         super(`scan exceeded its ${ms}ms budget`);
@@ -9703,8 +15239,8 @@ function genericKeywordCost(text) {
     while (at < n && (lower[at] === '"' || lower[at] === "'" || lower[at] === "`" || lower[at] === "\\" || lower[at] === "]" || lower[at] === ")")) at++;
     let steps = blanks[at];
     at += blanks[at];
-    const sep6 = /^(?::=|=>|==|!=|:|=)/.exec(lower.slice(at, at + 2));
-    if (sep6) steps += blanks[at + sep6[0].length] * PER_BLANK_AFTER_SEPARATOR;
+    const sep7 = /^(?::=|=>|==|!=|:|=)/.exec(lower.slice(at, at + 2));
+    if (sep7) steps += blanks[at + sep7[0].length] * PER_BLANK_AFTER_SEPARATOR;
     return steps;
   };
   const afterRun = /* @__PURE__ */ new Map();
@@ -9723,7 +15259,7 @@ var GENERATOR, REVISION, KEYWORDS2, NAME_CHAR, QUOTES, SEPARATOR, SCHEME_WORDS, 
 var init_generator = __esm({
   "src/verifier/generator.ts"() {
     "use strict";
-    init_scanner2();
+    init_scanner3();
     GENERATOR = "sg-cand-1";
     REVISION = 1;
     KEYWORDS2 = ["password", "passwd", "pwd", "pass", "secret", "token", "key", "api", "auth", "credential", "cred", "nonce", "salt"];
@@ -10124,8 +15660,8 @@ __export(cli_exports, {
   statusLine: () => statusLine,
   writeVerifierConfig: () => writeVerifierConfig
 });
-import { mkdirSync as mkdirSync16, readFileSync as readFileSync19 } from "fs";
-import { join as join22 } from "path";
+import { mkdirSync as mkdirSync16, readFileSync as readFileSync22 } from "fs";
+import { join as join24 } from "path";
 function statusLine(cfg) {
   if (cfg.invalid) return `verifier  !! the "verifier" entry of config.json is invalid (${cfg.invalid}) \u2014 the verifier is OFF
 `;
@@ -10152,14 +15688,14 @@ function tryLoad(preset) {
   }
 }
 function configPath() {
-  return join22(defaultVaultHome(), "config.json");
+  return join24(defaultVaultHome(), "config.json");
 }
 function writeVerifierConfig(value) {
   const path = configPath();
   mkdirSync16(defaultVaultHome(), { recursive: true, mode: 448 });
   let text;
   try {
-    text = readFileSync19(path, "utf8");
+    text = readFileSync22(path, "utf8");
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
     text = "";
@@ -10293,6 +15829,289 @@ validated detector. Read docs/verifier.md and ${RESULT_URL}
   }
 });
 
+// src/mask-stream.ts
+var mask_stream_exports = {};
+__export(mask_stream_exports, {
+  IDLE_MS: () => IDLE_MS,
+  LINE_IDLE_MS: () => LINE_IDLE_MS,
+  MASK_FAILED_NOTICE: () => MASK_FAILED_NOTICE,
+  MarkerFallbackVault: () => MarkerFallbackVault,
+  StreamMasker: () => StreamMasker,
+  UNRESTORABLE_MARKER: () => UNRESTORABLE_MARKER,
+  WITHHELD_STREAM_NOTICE: () => WITHHELD_STREAM_NOTICE,
+  cmdMaskStream: () => cmdMaskStream
+});
+import { closeSync as closeSync9, constants as constants3, createReadStream, lstatSync as lstatSync8, openSync as openSync9, rmdirSync, unlinkSync as unlinkSync8, writeSync as writeSync6 } from "fs";
+import { Socket } from "net";
+import { basename as basename12, join as join25 } from "path";
+function fdWriter(fd) {
+  let broken = false;
+  return (text) => {
+    if (broken || text.length === 0) return;
+    const buf = Buffer.from(text, "utf8");
+    let at = 0;
+    while (at < buf.length) {
+      try {
+        at += writeSync6(fd, buf, at, buf.length - at);
+      } catch (err) {
+        if (err.code === "EAGAIN") {
+          sleepMs(2);
+          continue;
+        }
+        broken = true;
+        return;
+      }
+    }
+  };
+}
+function pump(stream, masker, onEnd) {
+  const state = { masker, ended: false, lastData: performance.now() };
+  let idle;
+  let lineIdle;
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk) => {
+    state.lastData = performance.now();
+    masker.push(chunk);
+    clearTimeout(idle);
+    clearTimeout(lineIdle);
+    idle = setTimeout(() => masker.flush(true), IDLE_MS);
+    lineIdle = setTimeout(() => masker.flush(), LINE_IDLE_MS);
+  });
+  const end = () => {
+    if (state.ended) return;
+    state.ended = true;
+    clearTimeout(idle);
+    clearTimeout(lineIdle);
+    masker.flush(false, true);
+    onEnd();
+  };
+  stream.on("end", end);
+  stream.on("close", end);
+  stream.on("error", end);
+  return state;
+}
+function maskerFor(mode, fd, source) {
+  let allowlist;
+  try {
+    allowlist = loadConfig(process.cwd()).allowlist;
+  } catch {
+  }
+  return new StreamMasker({ vault: new MarkerFallbackVault(), allowlist, source, mode, write: fdWriter(fd) });
+}
+function parseArgs2(args) {
+  let mode = "rules";
+  let wrap;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--sensitive") mode = "sensitive";
+    else if (a === "--withhold") mode = "withhold";
+    else if (a === "--wrap" && args[i + 1]) wrap = args[++i];
+    else return void 0;
+  }
+  return { mode, wrap };
+}
+async function cmdMaskStream(args, io) {
+  const parsed = parseArgs2(args);
+  if (!parsed) {
+    io.stderr("usage: secretgate mask-stream [--sensitive | --withhold] [--wrap DIR]\n");
+    return 2;
+  }
+  if (parsed.wrap === void 0) {
+    const masker = maskerFor(parsed.mode, 1, "mask-stream");
+    await new Promise((resolve14) => pump(process.stdin, masker, resolve14));
+    return 0;
+  }
+  return wrapSide(parsed.wrap, parsed.mode);
+}
+function removeWrapDir(dir) {
+  if (!/^secretgate-mask\.[A-Za-z0-9]+$/.test(basename12(dir))) return;
+  try {
+    for (const name of ["o", "e", "c", "a"]) {
+      const path = join25(dir, name);
+      if (lstatSync8(path, { throwIfNoEntry: false })?.isFIFO()) unlinkSync8(path);
+    }
+    rmdirSync(dir);
+  } catch {
+  }
+}
+async function wrapSide(dir, mode) {
+  let ack;
+  const say = (word) => {
+    if (ack === void 0) return;
+    try {
+      writeSync6(ack, `${word}
+`);
+    } catch {
+    }
+  };
+  let streams = [];
+  let finished = () => {
+  };
+  const done = new Promise((resolve14) => {
+    finished = resolve14;
+  });
+  const reader = (name) => createReadStream("", { fd: openSync9(join25(dir, name), constants3.O_RDONLY) });
+  let control;
+  try {
+    ack = openSync9(join25(dir, "a"), constants3.O_WRONLY | constants3.O_NONBLOCK);
+    const onEnd = () => {
+      if (streams.length === 2 && streams.every((s) => s.ended)) finished();
+    };
+    streams = [pump(reader("o"), maskerFor(mode, 1, "claude-code:bash"), onEnd), pump(reader("e"), maskerFor(mode, 2, "claude-code:bash"), onEnd)];
+    control = new Socket({ fd: openSync9(join25(dir, "c"), constants3.O_RDONLY | constants3.O_NONBLOCK), readable: true, writable: false });
+  } catch {
+    say("fail");
+    return 1;
+  }
+  say("ready");
+  let answered = false;
+  const answer = () => {
+    if (answered) return;
+    answered = true;
+    for (const s of streams) s.masker.flush(false, true);
+    say("done");
+  };
+  control.setEncoding("utf8");
+  let heard = "";
+  let heardAt;
+  control.on("data", (chunk) => {
+    heard += chunk;
+    if (!heard.includes("done") || heardAt !== void 0) return;
+    heardAt = performance.now();
+    const settle = () => {
+      const quiet = performance.now() - Math.max(heardAt ?? 0, ...streams.map((s) => s.lastData));
+      if (streams.every((s) => s.ended) || quiet >= 50) answer();
+      else setTimeout(settle, 20);
+    };
+    settle();
+  });
+  control.on("error", () => {
+  });
+  await done;
+  answer();
+  if (ack !== void 0) closeSync9(ack);
+  control.destroy();
+  removeWrapDir(dir);
+  return 0;
+}
+var CHUNK, LOOKBACK, IDLE_MS, LINE_IDLE_MS, ROUND_DEADLINE_MS, KNOWN_MAX, MASK_FAILED_NOTICE, WITHHELD_STREAM_NOTICE, UNMASKABLE_NOTICE, UNRESTORABLE_MARKER, MarkerFallbackVault, StreamMasker, sleepMs;
+var init_mask_stream = __esm({
+  "src/mask-stream.ts"() {
+    "use strict";
+    init_config2();
+    init_scanner2();
+    init_scan_budget();
+    init_redact();
+    init_vault();
+    CHUNK = WINDOW_CHARS;
+    LOOKBACK = WINDOW_OVERLAP;
+    IDLE_MS = 100;
+    LINE_IDLE_MS = 1e3;
+    ROUND_DEADLINE_MS = 2e3;
+    KNOWN_MAX = 512;
+    MASK_FAILED_NOTICE = "\n[secretgate withheld the rest of this output: it could not be masked]\n";
+    WITHHELD_STREAM_NOTICE = "[secretgate withheld this output from the model]\n";
+    UNMASKABLE_NOTICE = "[secretgate withheld this part of the output: it comes from a sensitive file and is not text that can be masked]\n";
+    UNRESTORABLE_MARKER = "[secretgate:masked]";
+    MarkerFallbackVault = class extends Vault {
+      recordSecrets(items) {
+        try {
+          return super.recordSecrets(items);
+        } catch {
+          return items.map(() => UNRESTORABLE_MARKER);
+        }
+      }
+    };
+    StreamMasker = class {
+      pending = "";
+      failed = false;
+      noticed = false;
+      known = /* @__PURE__ */ new Map();
+      opts;
+      constructor(opts) {
+        this.opts = opts;
+      }
+      /** Raw output in. Writes what is safe to write now. */
+      push(text) {
+        if (this.failed || text.length === 0) return;
+        this.pending += text;
+        while (this.pending.length >= CHUNK + LOOKBACK && !this.failed) {
+          const cut = this.windowCut();
+          this.emit(this.pending.slice(0, cut));
+          this.pending = this.pending.slice(cut);
+        }
+      }
+      /**
+       * The output went quiet (`lines`: complete lines only), or ended (`final`:
+       * everything). A PEM block printed slowly is held back while it is open:
+       * half of one is not a secret any rule can tell.
+       */
+      flush(lines = false, final = false) {
+        if (this.failed || this.pending.length === 0) return;
+        let cut = lines ? this.pending.lastIndexOf("\n") + 1 : this.pending.length;
+        if (!final) cut = Math.min(cut, openPemStart(this.pending, 0, this.pending.length) ?? cut);
+        if (cut === 0) return;
+        const text = this.pending.slice(0, cut);
+        this.pending = this.pending.slice(cut);
+        this.emit(text);
+      }
+      // Where a full window is cut: LOOKBACK before its end, moved back to a line
+      // start when one is close, and never inside a value found around it.
+      windowCut() {
+        let cut = this.pending.length - LOOKBACK;
+        const nl = this.pending.lastIndexOf("\n", cut - 1);
+        if (nl >= cut - LOOKBACK && nl > 0) cut = nl + 1;
+        const from = Math.max(0, cut - LOOKBACK);
+        try {
+          const around = scan(this.pending.slice(from, cut + LOOKBACK), { allowlist: this.opts.allowlist, pragmas: false, deadlineMs: ROUND_DEADLINE_MS });
+          for (const f of around) if (f.start + from < cut && f.end + from > cut) cut = Math.min(cut, f.start + from);
+        } catch {
+        }
+        const open2 = openPemStart(this.pending, 0, cut);
+        if (open2 !== void 0 && open2 > 0) cut = open2;
+        return Math.max(1, cut);
+      }
+      emit(raw) {
+        const { mode = "rules", write } = this.opts;
+        if (mode === "withhold") {
+          if (!this.noticed) write(WITHHELD_STREAM_NOTICE);
+          this.noticed = true;
+          return;
+        }
+        let out;
+        try {
+          out = this.mask(raw);
+        } catch {
+          this.failed = true;
+          this.pending = "";
+          write(MASK_FAILED_NOTICE);
+          return;
+        }
+        write(out);
+      }
+      mask(raw) {
+        const { vault, allowlist, source, mode } = this.opts;
+        let text = raw;
+        for (const [secret, placeholder] of this.known) if (text.includes(secret)) text = text.split(secret).join(placeholder);
+        const r = redactTextWindowed(text, vault, source, { allowlist }, performance.now() + ROUND_DEADLINE_MS);
+        r.findings.forEach((f, i) => {
+          const placeholder = r.replaced[i]?.placeholder;
+          if (placeholder && f.secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(f.secret, placeholder);
+        });
+        let out = r.text;
+        if (mode === "sensitive") out = maskSensitiveValues(out, vault, source, performance.now() + ROUND_DEADLINE_MS) ?? UNMASKABLE_NOTICE;
+        if (r.withheld) out += `
+${UNSCANNED_OUTPUT_NOTICE}
+`;
+        return out;
+      }
+    };
+    sleepMs = (ms) => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    };
+  }
+});
+
 // src/verifier/job.ts
 var job_exports = {};
 __export(job_exports, {
@@ -10339,10 +16158,10 @@ var init_job = __esm({
 
 // src/cli.ts
 init_config2();
-import { execFileSync as execFileSync2 } from "child_process";
-import { copyFileSync as copyFileSync5, existsSync as existsSync13, mkdirSync as mkdirSync17, mkdtempSync as mkdtempSync2, readFileSync as readFileSync20, readdirSync as readdirSync5, realpathSync as realpathSync7, rmSync as rmSync10, statSync as statSync9, writeFileSync as writeFileSync2 } from "fs";
-import { homedir as homedir12, tmpdir as tmpdir3 } from "os";
-import { delimiter as delimiter3, dirname as dirname16, isAbsolute as isAbsolute7, join as join23, relative as relative7, resolve as resolve12 } from "path";
+import { execFileSync as execFileSync3, spawnSync as spawnSync3 } from "child_process";
+import { copyFileSync as copyFileSync5, existsSync as existsSync15, mkdirSync as mkdirSync17, mkdtempSync as mkdtempSync2, readFileSync as readFileSync23, readdirSync as readdirSync7, realpathSync as realpathSync8, rmSync as rmSync13, statSync as statSync11, writeFileSync } from "fs";
+import { homedir as homedir13, tmpdir as tmpdir4 } from "os";
+import { delimiter as delimiter3, dirname as dirname17, isAbsolute as isAbsolute8, join as join26, relative as relative8, resolve as resolve13 } from "path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL as pathToFileURL2 } from "url";
 
 // src/install/shell.ts
@@ -10350,7 +16169,7 @@ init_fs_atomic();
 init_self();
 init_vault();
 import { spawnSync } from "child_process";
-import { closeSync as closeSync3, existsSync as existsSync3, fstatSync, lstatSync as lstatSync2, mkdirSync as mkdirSync4, openSync as openSync3, readFileSync as readFileSync5 } from "fs";
+import { closeSync as closeSync3, existsSync as existsSync4, fstatSync, lstatSync as lstatSync3, mkdirSync as mkdirSync4, openSync as openSync3, readFileSync as readFileSync5 } from "fs";
 import { homedir as homedir6 } from "os";
 import { basename as basename4, join as join6, resolve as resolve5 } from "path";
 function loginShell() {
@@ -10370,7 +16189,7 @@ function invocations(fallback) {
   const binary = pinnedBinaryPath(defaultVaultHome());
   const bundle = pinnedBundlePath(defaultVaultHome());
   const bun = findBun();
-  return [...existsSync3(binary) ? [{ file: binary, args: [] }] : [], ...bun && existsSync3(bundle) ? [{ file: bun, args: [bundle] }] : [], fallback];
+  return [...existsSync4(binary) ? [{ file: binary, args: [] }] : [], ...bun && existsSync4(bundle) ? [{ file: bun, args: [bundle] }] : [], fallback];
 }
 function shellInvocation(fallback) {
   return invocations(fallback)[0];
@@ -10468,7 +16287,7 @@ function snapshotRc(path) {
     }
   } catch (err) {
     if (err.code === "ENOENT") {
-      if (lstatSync2(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("dangling rc symlink; repair the target before installing");
+      if (lstatSync3(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("dangling rc symlink; repair the target before installing");
       return { text: "" };
     }
     throw err;
@@ -10691,7 +16510,7 @@ var STATE_ENTRIES = [
   "vault.key",
   "salt",
   "bin",
-  "stopped-sessions",
+  "decisions",
   "shell-rc.json",
   "pending",
   "run",
@@ -11017,15 +16836,19 @@ function promptMentions(prompt, cwd) {
   }
   return out;
 }
-function promptScopeViolation(scopes, prompt, cwd) {
-  if (scopes.length === 0) return void 0;
+function promptScopeViolations(scopes, prompt, cwd) {
+  if (scopes.length === 0) return [];
+  const out = [];
   for (const { raw, abs } of promptMentions(prompt, cwd)) {
     for (const scope of scopes) {
       const v = accessViolation(scope, abs, cwd, isDirectory(abs) ? "list" : "read");
-      if (v) return `secretgate scope (${scope.file}): @${raw} \u2014 ${v}. Mention an in-scope file instead.`;
+      if (v) {
+        out.push({ raw, abs, reason: `secretgate scope (${scope.file}): @${raw} \u2014 ${v}. Mention an in-scope file instead.` });
+        break;
+      }
     }
   }
-  return void 0;
+  return out;
 }
 function describeScope(scope) {
   return [
@@ -11185,8 +17008,8 @@ function sessionForCwd(cwd) {
 function currentSession(cwd) {
   return process.env.CLAUDE_CODE_SESSION_ID?.trim() || sessionForCwd(cwd);
 }
-function envSessions(env = process.env) {
-  return [...new Set([env.CLAUDE_CODE_SESSION_ID, env.CODEX_THREAD_ID].map((s) => s?.trim()).filter((s) => !!s))];
+function envSessions(env2 = process.env) {
+  return [...new Set([env2.CLAUDE_CODE_SESSION_ID, env2.CODEX_THREAD_ID].map((s) => s?.trim()).filter((s) => !!s))];
 }
 function describeDisable(state) {
   if (!state.disabled) return "";
@@ -11202,7 +17025,7 @@ init_entropy();
 
 // src/engine/gitleaks-bin.ts
 import { spawn } from "child_process";
-import { existsSync as existsSync4, mkdtempSync, readFileSync as readFileSync7, rmSync as rmSync3 } from "fs";
+import { existsSync as existsSync5, mkdtempSync, readFileSync as readFileSync7, rmSync as rmSync3 } from "fs";
 import { tmpdir as tmpdir2 } from "os";
 import { delimiter as delimiter2, join as join9 } from "path";
 var cachedPath;
@@ -11210,7 +17033,7 @@ function gitleaksPath() {
   if (cachedPath !== void 0) return cachedPath;
   const exe = process.platform === "win32" ? "gitleaks.exe" : "gitleaks";
   for (const dir of (process.env.PATH ?? "").split(delimiter2)) {
-    if (dir && existsSync4(join9(dir, exe))) {
+    if (dir && existsSync5(join9(dir, exe))) {
       cachedPath = join9(dir, exe);
       return cachedPath;
     }
@@ -11224,7 +17047,7 @@ function scanWithGitleaks(text, opts = {}) {
   if (!bin) return Promise.resolve([]);
   const dir = mkdtempSync(join9(tmpdir2(), "secretgate-gl-"));
   const report = join9(dir, "report.json");
-  return new Promise((resolve13, reject) => {
+  return new Promise((resolve14, reject) => {
     const child = spawn(bin, ["stdin", "--no-banner", "--exit-code", String(LEAK_EXIT), "--report-format", "json", "--report-path", report], {
       stdio: ["pipe", "ignore", "pipe"],
       timeout: opts.timeoutMs ?? 1e4
@@ -11240,7 +17063,7 @@ function scanWithGitleaks(text, opts = {}) {
     child.on("close", (code) => {
       try {
         if (code === 0) {
-          resolve13([]);
+          resolve14([]);
           return;
         }
         if (code !== LEAK_EXIT) {
@@ -11248,7 +17071,7 @@ function scanWithGitleaks(text, opts = {}) {
           return;
         }
         const raw = JSON.parse(readFileSync7(report, "utf8"));
-        resolve13(
+        resolve14(
           raw.map((f) => ({
             ruleId: f.RuleID,
             secret: f.Secret,
@@ -11267,4908 +17090,8 @@ function scanWithGitleaks(text, opts = {}) {
   });
 }
 
-// src/engine/scanner.ts
-init_allowlist();
-init_entropy();
-
-// src/engine/luhn.ts
-function luhnValid(input, options = {}) {
-  const s = options.stripSeparators ? input.replace(/[ -]/g, "") : input;
-  if (s.length === 0 || !/^\d+$/.test(s)) return false;
-  let sum = 0;
-  let double = false;
-  for (let i = s.length - 1; i >= 0; i--) {
-    let digit = s.charCodeAt(i) - 48;
-    if (double) {
-      digit *= 2;
-      if (digit > 9) digit -= 9;
-    }
-    sum += digit;
-    double = !double;
-  }
-  return sum % 10 === 0;
-}
-
-// src/engine/pragma.ts
-var SAME_LINE = /pragma:\s*allowlist\s+secret|gitleaks:allow/;
-var NEXT_LINE = /pragma:\s*allowlist\s+nextline\s+secret/;
-function pragmaAllowedLines(text) {
-  const allowed = /* @__PURE__ */ new Set();
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (NEXT_LINE.test(line)) {
-      allowed.add(i + 1);
-    } else if (SAME_LINE.test(line)) {
-      allowed.add(i);
-    }
-  }
-  return allowed;
-}
-
-// src/engine/rules.gen.ts
-var RULES = [
-  {
-    "id": "1password-secret-key",
-    "regex": {
-      "source": "\\bA3-[A-Z0-9]{6}-(?:(?:[A-Z0-9]{11})|(?:[A-Z0-9]{6}-[A-Z0-9]{5}))-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "a3-"
-    ],
-    "entropy": 3.8
-  },
-  {
-    "id": "1password-service-account-token",
-    "regex": {
-      "source": "ops_eyJ[a-zA-Z0-9+/]{250,}={0,3}",
-      "flags": ""
-    },
-    "keywords": [
-      "ops_"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "adafruit-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:adafruit)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "adafruit"
-    ]
-  },
-  {
-    "id": "adobe-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:adobe)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "adobe"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "adobe-client-secret",
-    "regex": {
-      "source": `\\b(p8e-[a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "p8e-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "age-secret-key",
-    "regex": {
-      "source": "AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",
-      "flags": ""
-    },
-    "keywords": [
-      "age-secret-key-1"
-    ]
-  },
-  {
-    "id": "airtable-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:airtable)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{17})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "airtable"
-    ]
-  },
-  {
-    "id": "airtable-personnal-access-token",
-    "regex": {
-      "source": "\\b(pat[[:alnum:]]{14}\\.[a-f0-9]{64})\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "airtable"
-    ]
-  },
-  {
-    "id": "algolia-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:algolia)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "algolia"
-    ]
-  },
-  {
-    "id": "alibaba-access-key-id",
-    "regex": {
-      "source": `\\b(LTAI[a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "ltai"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "alibaba-secret-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:alibaba)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{30})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "alibaba"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "anthropic-admin-api-key",
-    "regex": {
-      "source": `\\b(sk-ant-admin01-[a-zA-Z0-9_\\-]{93}AA)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sk-ant-admin01"
-    ]
-  },
-  {
-    "id": "anthropic-api-key",
-    "regex": {
-      "source": `\\b(sk-ant-api03-[a-zA-Z0-9_\\-]{93}AA)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sk-ant-api03"
-    ]
-  },
-  {
-    "id": "artifactory-api-key",
-    "regex": {
-      "source": "\\bAKCp[A-Za-z0-9]{69}\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "akcp"
-    ],
-    "entropy": 4.5
-  },
-  {
-    "id": "artifactory-reference-token",
-    "regex": {
-      "source": "\\bcmVmd[A-Za-z0-9]{59}\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "cmvmd"
-    ],
-    "entropy": 4.5
-  },
-  {
-    "id": "asana-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:asana)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "asana"
-    ]
-  },
-  {
-    "id": "asana-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:asana)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "asana"
-    ]
-  },
-  {
-    "id": "atlassian-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:(?:ATLASSIAN|[Aa]tlassian)|(?:CONFLUENCE|[Cc]onfluence)|(?:JIRA|[Jj]ira))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20}[a-f0-9]{4})(?:[\\x60'"\\s;]|\\\\[nr]|$)|\\b(ATATT3[A-Za-z0-9_\\-=]{186})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "atlassian",
-      "confluence",
-      "jira",
-      "atatt3"
-    ],
-    "entropy": 3.5
-  },
-  {
-    "id": "authress-service-client-access-key",
-    "regex": {
-      "source": `\\b((?:sc|ext|scauth|authress)_[a-z0-9]{5,30}\\.[a-z0-9]{4,6}\\.(?:acc)[_-][a-z0-9-]{10,32}\\.[a-z0-9+/_=-]{30,120})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sc_",
-      "ext_",
-      "scauth_",
-      "authress_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "aws-access-token",
-    "regex": {
-      "source": "\\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "a3t",
-      "akia",
-      "asia",
-      "abia",
-      "acca"
-    ],
-    "entropy": 3,
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": ".+EXAMPLE$",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "aws-amazon-bedrock-api-key-long-lived",
-    "regex": {
-      "source": `\\b(ABSK[A-Za-z0-9+/]{109,269}={0,2})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "absk"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "aws-amazon-bedrock-api-key-short-lived",
-    "regex": {
-      "source": "bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29t",
-      "flags": ""
-    },
-    "keywords": [
-      "bedrock-api-key-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "azure-ad-client-secret",
-    "regex": {
-      "source": `(?:^|[\\\\'"\\x60\\s>=:(,)])([a-zA-Z0-9_~.]{3}\\dQ~[a-zA-Z0-9_~.-]{31,34})(?:$|[\\\\'"\\x60\\s<),])`,
-      "flags": ""
-    },
-    "keywords": [
-      "q~"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "beamer-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:beamer)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(b_[a-z0-9=_\\-]{44})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "beamer"
-    ]
-  },
-  {
-    "id": "bitbucket-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:bitbucket)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "bitbucket"
-    ]
-  },
-  {
-    "id": "bitbucket-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:bitbucket)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "bitbucket"
-    ]
-  },
-  {
-    "id": "bittrex-access-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:bittrex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "bittrex"
-    ]
-  },
-  {
-    "id": "bittrex-secret-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:bittrex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "bittrex"
-    ]
-  },
-  {
-    "id": "cisco-meraki-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:(?:[Mm]eraki|MERAKI))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "meraki"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "clickhouse-cloud-api-secret-key",
-    "regex": {
-      "source": "\\b(4b1d[A-Za-z0-9]{38})\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "4b1d"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "clojars-api-token",
-    "regex": {
-      "source": "CLOJARS_[a-z0-9]{60}",
-      "flags": "i"
-    },
-    "keywords": [
-      "clojars_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "cloudflare-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:cloudflare)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "cloudflare"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "cloudflare-global-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:cloudflare)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{37})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "cloudflare"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "cloudflare-origin-ca-key",
-    "regex": {
-      "source": `\\b(v1\\.0-[a-f0-9]{24}-[a-f0-9]{146})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "cloudflare",
-      "v1.0-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "codecov-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:codecov)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "codecov"
-    ]
-  },
-  {
-    "id": "cohere-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:cohere|CO_API_KEY)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-zA-Z0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "cohere",
-      "co_api_key"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "coinbase-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:coinbase)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "coinbase"
-    ]
-  },
-  {
-    "id": "confluent-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:confluent)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "confluent"
-    ]
-  },
-  {
-    "id": "confluent-secret-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:confluent)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "confluent"
-    ]
-  },
-  {
-    "id": "contentful-delivery-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:contentful)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{43})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "contentful"
-    ]
-  },
-  {
-    "id": "curl-auth-header",
-    "regex": {
-      "source": `\\bcurl\\b(?:.*?|.*?(?:[\\r\\n]{1,2}.*?){1,5})[ \\t\\n\\r](?:-H|--header)(?:=|[ \\t]{0,5})(?:"(?:Authorization:[ \\t]{0,5}(?:Basic[ \\t]([a-z0-9+/]{8,}={0,3})|(?:Bearer|(?:Api-)?Token)[ \\t]([\\w=~@.+/-]{8,})|([\\w=~@.+/-]{8,}))|(?:(?:X-(?:[a-z]+-)?)?(?:Api-?)?(?:Key|Token)):[ \\t]{0,5}([\\w=~@.+/-]{8,}))"|'(?:Authorization:[ \\t]{0,5}(?:Basic[ \\t]([a-z0-9+/]{8,}={0,3})|(?:Bearer|(?:Api-)?Token)[ \\t]([\\w=~@.+/-]{8,})|([\\w=~@.+/-]{8,}))|(?:(?:X-(?:[a-z]+-)?)?(?:Api-?)?(?:Key|Token)):[ \\t]{0,5}([\\w=~@.+/-]{8,}))')(?:\\B|\\s|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "curl"
-    ],
-    "entropy": 2.75
-  },
-  {
-    "id": "curl-auth-user",
-    "regex": {
-      "source": `\\bcurl\\b(?:.*|.*(?:[\\r\\n]{1,2}.*){1,5})[ \\t\\n\\r](?:-u|--user)(?:=|[ \\t]{0,5})("(:[^"]{3,}|[^:"]{3,}:|[^:"]{3,}:[^"]{3,})"|'([^:']{3,}:[^']{3,})'|((?:"[^"]{3,}"|'[^']{3,}'|[\\w$@.-]+):(?:"[^"]{3,}"|'[^']{3,}'|[\\w\${}@.-]+)))(?:\\s|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "curl"
-    ],
-    "entropy": 2,
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": "[^:]+:(?:change(?:it|me)|pass(?:word)?|pwd|test|token|\\*+|x+)",
-            "flags": ""
-          },
-          {
-            "source": `['"]?<[^>]+>['"]?:['"]?<[^>]+>|<[^:]+:[^>]+>['"]?`,
-            "flags": ""
-          },
-          {
-            "source": "[^:]+:\\[[^]]+]",
-            "flags": ""
-          },
-          {
-            "source": `['"]?[^:]+['"]?:['"]?\\$(?:\\d|\\w+|\\{(?:\\d|\\w+)})['"]?`,
-            "flags": ""
-          },
-          {
-            "source": "\\$\\([^)]+\\):\\$\\([^)]+\\)",
-            "flags": ""
-          },
-          {
-            "source": `['"]?\\$?{{[^}]+}}['"]?:['"]?\\$?{{[^}]+}}['"]?`,
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "databricks-api-token",
-    "regex": {
-      "source": `\\b(dapi[a-f0-9]{32}(?:-\\d)?)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "dapi"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "datadog-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:datadog)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "datadog"
-    ]
-  },
-  {
-    "id": "defined-networking-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:dnkey)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(dnkey-[a-z0-9=_\\-]{26}-[a-z0-9=_\\-]{52})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "dnkey"
-    ]
-  },
-  {
-    "id": "digitalocean-access-token",
-    "regex": {
-      "source": `\\b(doo_v1_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "doo_v1_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "digitalocean-pat",
-    "regex": {
-      "source": `\\b(dop_v1_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "dop_v1_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "digitalocean-refresh-token",
-    "regex": {
-      "source": `\\b(dor_v1_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "dor_v1_"
-    ]
-  },
-  {
-    "id": "discord-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:discord)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "discord"
-    ]
-  },
-  {
-    "id": "discord-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:discord)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{18})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "discord"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "discord-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:discord)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "discord"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "doppler-api-token",
-    "regex": {
-      "source": "dp\\.pt\\.[a-z0-9]{43}",
-      "flags": "i"
-    },
-    "keywords": [
-      "dp.pt."
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "droneci-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:droneci)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "droneci"
-    ]
-  },
-  {
-    "id": "dropbox-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:dropbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{15})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "dropbox"
-    ]
-  },
-  {
-    "id": "dropbox-long-lived-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:dropbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{11}(AAAAAAAAAA)[a-z0-9\\-_=]{43})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "dropbox"
-    ]
-  },
-  {
-    "id": "dropbox-short-lived-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:dropbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(sl\\.[a-z0-9\\-=_]{135})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "dropbox"
-    ]
-  },
-  {
-    "id": "duffel-api-token",
-    "regex": {
-      "source": "duffel_(?:test|live)_[a-z0-9_\\-=]{43}",
-      "flags": "i"
-    },
-    "keywords": [
-      "duffel_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "dynatrace-api-token",
-    "regex": {
-      "source": "dt0c01\\.[a-z0-9]{24}\\.[a-z0-9]{64}",
-      "flags": "i"
-    },
-    "keywords": [
-      "dt0c01."
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "easypost-api-token",
-    "regex": {
-      "source": "\\bEZAK[a-z0-9]{54}\\b",
-      "flags": "i"
-    },
-    "keywords": [
-      "ezak"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "easypost-test-api-token",
-    "regex": {
-      "source": "\\bEZTK[a-z0-9]{54}\\b",
-      "flags": "i"
-    },
-    "keywords": [
-      "eztk"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "etsy-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:(?:ETSY|[Ee]tsy))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "etsy"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "facebook-access-token",
-    "regex": {
-      "source": `\\b(\\d{15,16}(\\||%)[0-9a-z\\-_]{27,40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "facebook"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "facebook-page-access-token",
-    "regex": {
-      "source": `\\b(EAA[MC][a-z0-9]{100,})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "eaam",
-      "eaac"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "facebook-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:facebook)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "facebook"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "fastly-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:fastly)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "fastly"
-    ]
-  },
-  {
-    "id": "finicity-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:finicity)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "finicity"
-    ]
-  },
-  {
-    "id": "finicity-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:finicity)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "finicity"
-    ]
-  },
-  {
-    "id": "finnhub-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:finnhub)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "finnhub"
-    ]
-  },
-  {
-    "id": "flickr-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:flickr)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "flickr"
-    ]
-  },
-  {
-    "id": "flutterwave-encryption-key",
-    "regex": {
-      "source": "FLWSECK_TEST-[a-h0-9]{12}",
-      "flags": "i"
-    },
-    "keywords": [
-      "flwseck_test"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "flutterwave-public-key",
-    "regex": {
-      "source": "FLWPUBK_TEST-[a-h0-9]{32}-X",
-      "flags": "i"
-    },
-    "keywords": [
-      "flwpubk_test"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "flutterwave-secret-key",
-    "regex": {
-      "source": "FLWSECK_TEST-[a-h0-9]{32}-X",
-      "flags": "i"
-    },
-    "keywords": [
-      "flwseck_test"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "flyio-access-token",
-    "regex": {
-      "source": `\\b((?:fo1_[\\w-]{43}|fm1[ar]_[a-zA-Z0-9+\\/]{100,}={0,3}|fm2_[a-zA-Z0-9+\\/]{100,}={0,3}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "fo1_",
-      "fm1",
-      "fm2_"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "frameio-api-token",
-    "regex": {
-      "source": "fio-u-[a-z0-9\\-_=]{64}",
-      "flags": "i"
-    },
-    "keywords": [
-      "fio-u-"
-    ]
-  },
-  {
-    "id": "freemius-secret-key",
-    "regex": {
-      "source": `["']secret_key["']\\s*=>\\s*["'](sk_[\\S]{29})["']`,
-      "flags": "i"
-    },
-    "keywords": [
-      "secret_key"
-    ],
-    "scopePath": {
-      "source": "\\.php$",
-      "flags": "i"
-    }
-  },
-  {
-    "id": "freshbooks-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:freshbooks)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "freshbooks"
-    ]
-  },
-  {
-    "id": "gcp-api-key",
-    "regex": {
-      "source": `\\b(AIza[\\w-]{35})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "aiza"
-    ],
-    "entropy": 4,
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": "AIzaSyabcdefghijklmnopqrstuvwxyz1234567",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyAnLA7NfeLquW1tJFpx_eQCxoX-oo6YyIs",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyCkEhVjf3pduRDt6d1yKOMitrUEke8agEM",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyDMAScliyLx7F0NPDEJi1QmyCgHIAODrlU",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyD3asb-2pEZVqMkmL6M9N6nHZRR_znhrh0",
-            "flags": ""
-          },
-          {
-            "source": "AIzayDNSXIbFmlXbIE6mCzDLQAqITYefhixbX4A",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyAdOS2zB6NCsk1pCdZ4-P6GBdi_UUPwX7c",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyASWm6HmTMdYWpgMnjRBjxcQ9CKctWmLd4",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyANUvH9H9BsUccjsu2pCmEkOPjjaXeDQgY",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyA5_iVawFQ8ABuTZNUdcwERLJv_a_p4wtM",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyA4UrcGxgwQFTfaI3no3t7Lt1sjmdnP5sQ",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyDSb51JiIcB6OJpwwMicseKRhhrOq1cS7g",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyBF2RrAIm4a0mO64EShQfqfd2AFnzAvvuU",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyBcE-OOIbhjyR83gm4r2MFCu4MJmprNXsw",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyB8qGxt4ec15vitgn44duC5ucxaOi4FmqE",
-            "flags": ""
-          },
-          {
-            "source": "AIzaSyA8vmApnrHNFE0bApF4hoZ11srVL_n0nvY",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "generic-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:access|auth|(?:[Aa]pi|API)|credential|creds|key|passw(?:or)?d|secret|token)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([\\w.=-]{10,150}|[a-z0-9][a-z0-9+/]{11,}={0,3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "access",
-      "api",
-      "auth",
-      "key",
-      "credential",
-      "creds",
-      "passwd",
-      "password",
-      "secret",
-      "token"
-    ],
-    "entropy": 3.5,
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": "^[a-zA-Z_.-]+$",
-            "flags": ""
-          }
-        ]
-      },
-      {
-        "regexTarget": "match",
-        "regexes": [
-          {
-            "source": "(?:access(?:ibility|or)|access[_.-]?id|random[_.-]?access|api[_.-]?(?:id|name|version)|rapid|capital|[a-z0-9-]*?api[a-z0-9-]*?:jar:|author|X-MS-Exchange-Organization-Auth|Authentication-Results|(?:credentials?[_.-]?id|withCredentials)|(?:bucket|foreign|hot|idx|natural|primary|pub(?:lic)?|schema|sequence)[_.-]?key|(?:turkey)|key[_.-]?(?:alias|board|code|frame|id|length|mesh|name|pair|press(?:ed)?|ring|selector|signature|size|stone|storetype|word|up|down|left|right)|key[_.-]?vault[_.-]?(?:id|name)|keyVaultToStoreSecrets|key(?:store|tab)[_.-]?(?:file|path)|issuerkeyhash|(?:[DdMm]onkey|[DM]ONKEY)|keying|(?:secret)[_.-]?(?:length|name|size)|UserSecretsId|(?:csrf)[_.-]?token|(?:io\\.jsonwebtoken[ \\t]?:[ \\t]?[\\w-]+)|(?:api|credentials|token)[_.-]?(?:endpoint|ur[il])|public[_.-]?token|(?:key|token)[_.-]?file|(?:(?:[A-Z_]+=\\n[A-Z_]+=|[a-z_]+=\\n[a-z_]+=)(?:\\n|$))|(?:(?:[A-Z.]+=\\n[A-Z.]+=|[a-z.]+=\\n[a-z.]+=)(?:\\n|$)))",
-            "flags": "i"
-          }
-        ],
-        "stopwords": [
-          "000000",
-          "6fe4476ee5a1832882e326b506d14126",
-          "_ec2_",
-          "aaaaaa",
-          "about",
-          "abstract",
-          "academy",
-          "acces",
-          "account",
-          "act-",
-          "act.",
-          "act_",
-          "action",
-          "active",
-          "actively",
-          "activity",
-          "adapter",
-          "add-",
-          "add-on",
-          "add.",
-          "add_",
-          "addon",
-          "addres",
-          "admin",
-          "adobe",
-          "advanced",
-          "adventure",
-          "agent",
-          "agile",
-          "air-",
-          "air.",
-          "air_",
-          "ajax",
-          "akka",
-          "alert",
-          "alfred",
-          "algorithm",
-          "all-",
-          "all.",
-          "all_",
-          "alloy",
-          "alpha",
-          "amazon",
-          "amqp",
-          "analysi",
-          "analytic",
-          "analyzer",
-          "android",
-          "angular",
-          "angularj",
-          "animate",
-          "animation",
-          "another",
-          "ansible",
-          "answer",
-          "ant-",
-          "ant.",
-          "ant_",
-          "any-",
-          "any.",
-          "any_",
-          "apache",
-          "app-",
-          "app.",
-          "app_",
-          "apple",
-          "arch",
-          "archive",
-          "archived",
-          "arduino",
-          "array",
-          "art-",
-          "art.",
-          "art_",
-          "article",
-          "asp-",
-          "asp.",
-          "asp_",
-          "asset",
-          "async",
-          "atom",
-          "attention",
-          "audio",
-          "audit",
-          "aura",
-          "auth",
-          "author",
-          "authorize",
-          "auto",
-          "automated",
-          "automatic",
-          "awesome",
-          "aws_",
-          "azure",
-          "back",
-          "backbone",
-          "backend",
-          "backup",
-          "bar-",
-          "bar.",
-          "bar_",
-          "base",
-          "based",
-          "bash",
-          "basic",
-          "batch",
-          "been",
-          "beer",
-          "behavior",
-          "being",
-          "benchmark",
-          "best",
-          "beta",
-          "better",
-          "big-",
-          "big.",
-          "big_",
-          "binary",
-          "binding",
-          "bit-",
-          "bit.",
-          "bit_",
-          "bitcoin",
-          "block",
-          "blog",
-          "board",
-          "book",
-          "bookmark",
-          "boost",
-          "boot",
-          "bootstrap",
-          "bosh",
-          "bot-",
-          "bot.",
-          "bot_",
-          "bower",
-          "box-",
-          "box.",
-          "box_",
-          "boxen",
-          "bracket",
-          "branch",
-          "bridge",
-          "browser",
-          "brunch",
-          "buffer",
-          "bug-",
-          "bug.",
-          "bug_",
-          "build",
-          "builder",
-          "building",
-          "buildout",
-          "buildpack",
-          "built",
-          "bundle",
-          "busines",
-          "but-",
-          "but.",
-          "but_",
-          "button",
-          "cache",
-          "caching",
-          "cakephp",
-          "calendar",
-          "call",
-          "camera",
-          "campfire",
-          "can-",
-          "can.",
-          "can_",
-          "canva",
-          "captcha",
-          "capture",
-          "card",
-          "carousel",
-          "case",
-          "cassandra",
-          "cat-",
-          "cat.",
-          "cat_",
-          "category",
-          "center",
-          "cento",
-          "challenge",
-          "change",
-          "changelog",
-          "channel",
-          "chart",
-          "chat",
-          "cheat",
-          "check",
-          "checker",
-          "chef",
-          "ches",
-          "chinese",
-          "chosen",
-          "chrome",
-          "ckeditor",
-          "clas",
-          "classe",
-          "classic",
-          "clean",
-          "cli-",
-          "cli.",
-          "cli_",
-          "client",
-          "clojure",
-          "clone",
-          "closure",
-          "cloud",
-          "club",
-          "cluster",
-          "cms-",
-          "cms_",
-          "coco",
-          "code",
-          "coding",
-          "coffee",
-          "color",
-          "combination",
-          "combo",
-          "command",
-          "commander",
-          "comment",
-          "commit",
-          "common",
-          "community",
-          "compas",
-          "compiler",
-          "complete",
-          "component",
-          "composer",
-          "computer",
-          "computing",
-          "con-",
-          "con.",
-          "con_",
-          "concept",
-          "conf",
-          "config",
-          "connect",
-          "connector",
-          "console",
-          "contact",
-          "container",
-          "contao",
-          "content",
-          "contest",
-          "context",
-          "control",
-          "convert",
-          "converter",
-          "conway'",
-          "cookbook",
-          "cookie",
-          "cool",
-          "copy",
-          "cordova",
-          "core",
-          "couchbase",
-          "couchdb",
-          "countdown",
-          "counter",
-          "course",
-          "craft",
-          "crawler",
-          "create",
-          "creating",
-          "creator",
-          "credential",
-          "crm-",
-          "crm.",
-          "crm_",
-          "cros",
-          "crud",
-          "csv-",
-          "csv.",
-          "csv_",
-          "cube",
-          "cucumber",
-          "cuda",
-          "current",
-          "currently",
-          "custom",
-          "daemon",
-          "dark",
-          "dart",
-          "dash",
-          "dashboard",
-          "data",
-          "database",
-          "date",
-          "day-",
-          "day.",
-          "day_",
-          "dead",
-          "debian",
-          "debug",
-          "debugger",
-          "deck",
-          "define",
-          "del-",
-          "del.",
-          "del_",
-          "delete",
-          "demo",
-          "deploy",
-          "design",
-          "designer",
-          "desktop",
-          "detection",
-          "detector",
-          "dev-",
-          "dev.",
-          "dev_",
-          "develop",
-          "developer",
-          "device",
-          "devise",
-          "diff",
-          "digital",
-          "directive",
-          "directory",
-          "discovery",
-          "display",
-          "django",
-          "dns-",
-          "dns_",
-          "doc-",
-          "doc.",
-          "doc_",
-          "docker",
-          "docpad",
-          "doctrine",
-          "document",
-          "doe-",
-          "doe.",
-          "doe_",
-          "dojo",
-          "dom-",
-          "dom.",
-          "dom_",
-          "domain",
-          "don't",
-          "done",
-          "dot-",
-          "dot.",
-          "dot_",
-          "dotfile",
-          "download",
-          "draft",
-          "drag",
-          "drill",
-          "drive",
-          "driven",
-          "driver",
-          "drop",
-          "dropbox",
-          "drupal",
-          "dsl-",
-          "dsl.",
-          "dsl_",
-          "dynamic",
-          "easy",
-          "ecdsa",
-          "eclipse",
-          "edit",
-          "editing",
-          "edition",
-          "editor",
-          "element",
-          "emac",
-          "email",
-          "embed",
-          "embedded",
-          "ember",
-          "emitter",
-          "emulator",
-          "encoding",
-          "endpoint",
-          "engine",
-          "english",
-          "enhanced",
-          "entity",
-          "entry",
-          "env_",
-          "episode",
-          "erlang",
-          "error",
-          "espresso",
-          "event",
-          "evented",
-          "example",
-          "exchange",
-          "exercise",
-          "experiment",
-          "expire",
-          "exploit",
-          "explorer",
-          "export",
-          "exporter",
-          "expres",
-          "ext-",
-          "ext.",
-          "ext_",
-          "extended",
-          "extension",
-          "external",
-          "extra",
-          "extractor",
-          "fabric",
-          "facebook",
-          "factory",
-          "fake",
-          "fast",
-          "feature",
-          "feed",
-          "fewfwef",
-          "ffmpeg",
-          "field",
-          "file",
-          "filter",
-          "find",
-          "finder",
-          "firefox",
-          "firmware",
-          "first",
-          "fish",
-          "fix-",
-          "fix_",
-          "flash",
-          "flask",
-          "flat",
-          "flex",
-          "flexible",
-          "flickr",
-          "flow",
-          "fluent",
-          "fluentd",
-          "fluid",
-          "folder",
-          "font",
-          "force",
-          "foreman",
-          "fork",
-          "form",
-          "format",
-          "formatter",
-          "forum",
-          "foundry",
-          "framework",
-          "free",
-          "friend",
-          "friendly",
-          "front-end",
-          "frontend",
-          "ftp-",
-          "ftp.",
-          "ftp_",
-          "fuel",
-          "full",
-          "fun-",
-          "fun.",
-          "fun_",
-          "func",
-          "future",
-          "gaia",
-          "gallery",
-          "game",
-          "gateway",
-          "gem-",
-          "gem.",
-          "gem_",
-          "gen-",
-          "gen.",
-          "gen_",
-          "general",
-          "generator",
-          "generic",
-          "genetic",
-          "get-",
-          "get.",
-          "get_",
-          "getenv",
-          "getting",
-          "ghost",
-          "gist",
-          "git-",
-          "git.",
-          "git_",
-          "github",
-          "gitignore",
-          "gitlab",
-          "glas",
-          "gmail",
-          "gnome",
-          "gnu-",
-          "gnu.",
-          "gnu_",
-          "goal",
-          "golang",
-          "gollum",
-          "good",
-          "google",
-          "gpu-",
-          "gpu.",
-          "gpu_",
-          "gradle",
-          "grail",
-          "graph",
-          "graphic",
-          "great",
-          "grid",
-          "groovy",
-          "group",
-          "grunt",
-          "guard",
-          "gui-",
-          "gui.",
-          "gui_",
-          "guide",
-          "guideline",
-          "gulp",
-          "gwt-",
-          "gwt.",
-          "gwt_",
-          "hack",
-          "hackathon",
-          "hacker",
-          "hacking",
-          "hadoop",
-          "haml",
-          "handler",
-          "hardware",
-          "has-",
-          "has_",
-          "hash",
-          "haskell",
-          "have",
-          "haxe",
-          "hello",
-          "help",
-          "helper",
-          "here",
-          "hero",
-          "heroku",
-          "high",
-          "hipchat",
-          "history",
-          "home",
-          "homebrew",
-          "homepage",
-          "hook",
-          "host",
-          "hosting",
-          "hot-",
-          "hot.",
-          "hot_",
-          "house",
-          "how-",
-          "how.",
-          "how_",
-          "html",
-          "http",
-          "hub-",
-          "hub.",
-          "hub_",
-          "hubot",
-          "human",
-          "icon",
-          "ide-",
-          "ide.",
-          "ide_",
-          "idea",
-          "identity",
-          "idiomatic",
-          "image",
-          "impact",
-          "import",
-          "important",
-          "importer",
-          "impres",
-          "index",
-          "infinite",
-          "info",
-          "injection",
-          "inline",
-          "input",
-          "inside",
-          "inspector",
-          "instagram",
-          "install",
-          "installer",
-          "instant",
-          "intellij",
-          "interface",
-          "internet",
-          "interview",
-          "into",
-          "intro",
-          "ionic",
-          "iphone",
-          "ipython",
-          "irc-",
-          "irc_",
-          "iso-",
-          "iso.",
-          "iso_",
-          "issue",
-          "jade",
-          "jasmine",
-          "java",
-          "jbos",
-          "jekyll",
-          "jenkin",
-          "jetbrains",
-          "job-",
-          "job.",
-          "job_",
-          "joomla",
-          "jpa-",
-          "jpa.",
-          "jpa_",
-          "jquery",
-          "json",
-          "just",
-          "kafka",
-          "karma",
-          "kata",
-          "kernel",
-          "keyboard",
-          "kindle",
-          "kit-",
-          "kit.",
-          "kit_",
-          "kitchen",
-          "knife",
-          "koan",
-          "kohana",
-          "lab-",
-          "lab.",
-          "lab_",
-          "lambda",
-          "lamp",
-          "language",
-          "laravel",
-          "last",
-          "latest",
-          "latex",
-          "launcher",
-          "layer",
-          "layout",
-          "lazy",
-          "ldap",
-          "leaflet",
-          "league",
-          "learn",
-          "learning",
-          "led-",
-          "led.",
-          "led_",
-          "leetcode",
-          "les-",
-          "les.",
-          "les_",
-          "level",
-          "leveldb",
-          "lib-",
-          "lib.",
-          "lib_",
-          "librarie",
-          "library",
-          "license",
-          "life",
-          "liferay",
-          "light",
-          "lightbox",
-          "like",
-          "line",
-          "link",
-          "linked",
-          "linkedin",
-          "linux",
-          "lisp",
-          "list",
-          "lite",
-          "little",
-          "load",
-          "loader",
-          "local",
-          "location",
-          "lock",
-          "log-",
-          "log.",
-          "log_",
-          "logger",
-          "logging",
-          "logic",
-          "login",
-          "logstash",
-          "longer",
-          "look",
-          "love",
-          "lua-",
-          "lua.",
-          "lua_",
-          "mac-",
-          "mac.",
-          "mac_",
-          "machine",
-          "made",
-          "magento",
-          "magic",
-          "mail",
-          "make",
-          "maker",
-          "making",
-          "man-",
-          "man.",
-          "man_",
-          "manage",
-          "manager",
-          "manifest",
-          "manual",
-          "map-",
-          "map.",
-          "map_",
-          "mapper",
-          "mapping",
-          "markdown",
-          "markup",
-          "master",
-          "math",
-          "matrix",
-          "maven",
-          "md5",
-          "mean",
-          "media",
-          "mediawiki",
-          "meetup",
-          "memcached",
-          "memory",
-          "menu",
-          "merchant",
-          "message",
-          "messaging",
-          "meta",
-          "metadata",
-          "meteor",
-          "method",
-          "metric",
-          "micro",
-          "middleman",
-          "migration",
-          "minecraft",
-          "miner",
-          "mini",
-          "minimal",
-          "mirror",
-          "mit-",
-          "mit.",
-          "mit_",
-          "mobile",
-          "mocha",
-          "mock",
-          "mod-",
-          "mod.",
-          "mod_",
-          "mode",
-          "model",
-          "modern",
-          "modular",
-          "module",
-          "modx",
-          "money",
-          "mongo",
-          "mongodb",
-          "mongoid",
-          "mongoose",
-          "monitor",
-          "monkey",
-          "more",
-          "motion",
-          "moved",
-          "movie",
-          "mozilla",
-          "mqtt",
-          "mule",
-          "multi",
-          "multiple",
-          "music",
-          "mustache",
-          "mvc-",
-          "mvc.",
-          "mvc_",
-          "mysql",
-          "nagio",
-          "name",
-          "native",
-          "need",
-          "neo-",
-          "neo.",
-          "neo_",
-          "nest",
-          "nested",
-          "net-",
-          "net.",
-          "net_",
-          "nette",
-          "network",
-          "new-",
-          "new.",
-          "new_",
-          "next",
-          "nginx",
-          "ninja",
-          "nlp-",
-          "nlp.",
-          "nlp_",
-          "node",
-          "nodej",
-          "nosql",
-          "not-",
-          "not.",
-          "not_",
-          "note",
-          "notebook",
-          "notepad",
-          "notice",
-          "notifier",
-          "now-",
-          "now.",
-          "now_",
-          "number",
-          "oauth",
-          "object",
-          "objective",
-          "obsolete",
-          "ocaml",
-          "octopres",
-          "official",
-          "old-",
-          "old.",
-          "old_",
-          "onboard",
-          "online",
-          "only",
-          "open",
-          "opencv",
-          "opengl",
-          "openshift",
-          "openwrt",
-          "option",
-          "oracle",
-          "org-",
-          "org.",
-          "org_",
-          "origin",
-          "original",
-          "orm-",
-          "orm.",
-          "orm_",
-          "osx-",
-          "osx_",
-          "our-",
-          "our.",
-          "our_",
-          "out-",
-          "out.",
-          "out_",
-          "output",
-          "over",
-          "overview",
-          "own-",
-          "own.",
-          "own_",
-          "pack",
-          "package",
-          "packet",
-          "page",
-          "panel",
-          "paper",
-          "paperclip",
-          "para",
-          "parallax",
-          "parallel",
-          "parse",
-          "parser",
-          "parsing",
-          "particle",
-          "party",
-          "password",
-          "patch",
-          "path",
-          "pattern",
-          "payment",
-          "paypal",
-          "pdf-",
-          "pdf.",
-          "pdf_",
-          "pebble",
-          "people",
-          "perl",
-          "personal",
-          "phalcon",
-          "phoenix",
-          "phone",
-          "phonegap",
-          "photo",
-          "php-",
-          "php.",
-          "php_",
-          "physic",
-          "picker",
-          "pipeline",
-          "platform",
-          "play",
-          "player",
-          "please",
-          "plu-",
-          "plu.",
-          "plu_",
-          "plug-in",
-          "plugin",
-          "plupload",
-          "png-",
-          "png.",
-          "png_",
-          "poker",
-          "polyfill",
-          "polymer",
-          "pool",
-          "pop-",
-          "pop.",
-          "pop_",
-          "popcorn",
-          "popup",
-          "port",
-          "portable",
-          "portal",
-          "portfolio",
-          "post",
-          "power",
-          "powered",
-          "powerful",
-          "prelude",
-          "pretty",
-          "preview",
-          "principle",
-          "print",
-          "pro-",
-          "pro.",
-          "pro_",
-          "problem",
-          "proc",
-          "product",
-          "profile",
-          "profiler",
-          "program",
-          "progres",
-          "project",
-          "protocol",
-          "prototype",
-          "provider",
-          "proxy",
-          "public",
-          "pull",
-          "puppet",
-          "pure",
-          "purpose",
-          "push",
-          "pusher",
-          "pyramid",
-          "python",
-          "quality",
-          "query",
-          "queue",
-          "quick",
-          "rabbitmq",
-          "rack",
-          "radio",
-          "rail",
-          "railscast",
-          "random",
-          "range",
-          "raspberry",
-          "rdf-",
-          "rdf.",
-          "rdf_",
-          "react",
-          "reactive",
-          "read",
-          "reader",
-          "readme",
-          "ready",
-          "real",
-          "real-time",
-          "reality",
-          "realtime",
-          "recipe",
-          "recorder",
-          "red-",
-          "red.",
-          "red_",
-          "reddit",
-          "redi",
-          "redmine",
-          "reference",
-          "refinery",
-          "refresh",
-          "registry",
-          "related",
-          "release",
-          "remote",
-          "rendering",
-          "repo",
-          "report",
-          "request",
-          "require",
-          "required",
-          "requirej",
-          "research",
-          "resource",
-          "response",
-          "resque",
-          "rest",
-          "restful",
-          "resume",
-          "reveal",
-          "reverse",
-          "review",
-          "riak",
-          "rich",
-          "right",
-          "ring",
-          "robot",
-          "role",
-          "room",
-          "router",
-          "routing",
-          "rpc-",
-          "rpc.",
-          "rpc_",
-          "rpg-",
-          "rpg.",
-          "rpg_",
-          "rspec",
-          "ruby-",
-          "ruby.",
-          "ruby_",
-          "rule",
-          "run-",
-          "run.",
-          "run_",
-          "runner",
-          "running",
-          "runtime",
-          "rust",
-          "rvm-",
-          "rvm.",
-          "rvm_",
-          "salt",
-          "sample",
-          "sandbox",
-          "sas-",
-          "sas.",
-          "sas_",
-          "sbt-",
-          "sbt.",
-          "sbt_",
-          "scala",
-          "scalable",
-          "scanner",
-          "schema",
-          "scheme",
-          "school",
-          "science",
-          "scraper",
-          "scratch",
-          "screen",
-          "script",
-          "scroll",
-          "scs-",
-          "scs.",
-          "scs_",
-          "sdk-",
-          "sdk.",
-          "sdk_",
-          "sdl-",
-          "sdl.",
-          "sdl_",
-          "search",
-          "secure",
-          "security",
-          "see-",
-          "see.",
-          "see_",
-          "seed",
-          "select",
-          "selector",
-          "selenium",
-          "semantic",
-          "sencha",
-          "send",
-          "sentiment",
-          "serie",
-          "server",
-          "service",
-          "session",
-          "set-",
-          "set.",
-          "set_",
-          "setting",
-          "setup",
-          "sha1",
-          "sha2",
-          "sha256",
-          "share",
-          "shared",
-          "sharing",
-          "sheet",
-          "shell",
-          "shield",
-          "shipping",
-          "shop",
-          "shopify",
-          "shortener",
-          "should",
-          "show",
-          "showcase",
-          "side",
-          "silex",
-          "simple",
-          "simulator",
-          "single",
-          "site",
-          "skeleton",
-          "sketch",
-          "skin",
-          "slack",
-          "slide",
-          "slider",
-          "slim",
-          "small",
-          "smart",
-          "smtp",
-          "snake",
-          "snapshot",
-          "snippet",
-          "soap",
-          "social",
-          "socket",
-          "software",
-          "solarized",
-          "solr",
-          "solution",
-          "solver",
-          "some",
-          "soon",
-          "source",
-          "space",
-          "spark",
-          "spatial",
-          "spec",
-          "sphinx",
-          "spine",
-          "spotify",
-          "spree",
-          "spring",
-          "sprite",
-          "sql-",
-          "sql.",
-          "sql_",
-          "sqlite",
-          "ssh-",
-          "ssh.",
-          "ssh_",
-          "stack",
-          "staging",
-          "standard",
-          "stanford",
-          "start",
-          "started",
-          "starter",
-          "startup",
-          "stat",
-          "statamic",
-          "state",
-          "static",
-          "statistic",
-          "statsd",
-          "statu",
-          "steam",
-          "step",
-          "still",
-          "stm-",
-          "stm.",
-          "stm_",
-          "storage",
-          "store",
-          "storm",
-          "story",
-          "strategy",
-          "stream",
-          "streaming",
-          "string",
-          "stripe",
-          "structure",
-          "studio",
-          "study",
-          "stuff",
-          "style",
-          "sublime",
-          "sugar",
-          "suite",
-          "summary",
-          "super",
-          "support",
-          "supported",
-          "svg-",
-          "svg.",
-          "svg_",
-          "svn-",
-          "svn.",
-          "svn_",
-          "swagger",
-          "swift",
-          "switch",
-          "switcher",
-          "symfony",
-          "symphony",
-          "sync",
-          "synopsi",
-          "syntax",
-          "system",
-          "tab-",
-          "tab.",
-          "tab_",
-          "table",
-          "tag-",
-          "tag.",
-          "tag_",
-          "talk",
-          "target",
-          "task",
-          "tcp-",
-          "tcp.",
-          "tcp_",
-          "tdd-",
-          "tdd.",
-          "tdd_",
-          "team",
-          "tech",
-          "template",
-          "term",
-          "terminal",
-          "testing",
-          "tetri",
-          "text",
-          "textmate",
-          "theme",
-          "theory",
-          "three",
-          "thrift",
-          "time",
-          "timeline",
-          "timer",
-          "tiny",
-          "tinymce",
-          "tip-",
-          "tip.",
-          "tip_",
-          "title",
-          "todo",
-          "todomvc",
-          "token",
-          "tool",
-          "toolbox",
-          "toolkit",
-          "top-",
-          "top.",
-          "top_",
-          "tornado",
-          "touch",
-          "tower",
-          "tracker",
-          "tracking",
-          "traffic",
-          "training",
-          "transfer",
-          "translate",
-          "transport",
-          "tree",
-          "trello",
-          "try-",
-          "try.",
-          "try_",
-          "tumblr",
-          "tut-",
-          "tut.",
-          "tut_",
-          "tutorial",
-          "tweet",
-          "twig",
-          "twitter",
-          "type",
-          "typo",
-          "ubuntu",
-          "uiview",
-          "ultimate",
-          "under",
-          "unit",
-          "unity",
-          "universal",
-          "unix",
-          "update",
-          "updated",
-          "upgrade",
-          "upload",
-          "uploader",
-          "uri-",
-          "uri.",
-          "uri_",
-          "url-",
-          "url.",
-          "url_",
-          "usage",
-          "usb-",
-          "usb.",
-          "usb_",
-          "use-",
-          "use.",
-          "use_",
-          "used",
-          "useful",
-          "user",
-          "using",
-          "util",
-          "utilitie",
-          "utility",
-          "vagrant",
-          "validator",
-          "value",
-          "variou",
-          "varnish",
-          "version",
-          "via-",
-          "via.",
-          "via_",
-          "video",
-          "view",
-          "viewer",
-          "vim-",
-          "vim.",
-          "vim_",
-          "vimrc",
-          "virtual",
-          "vision",
-          "visual",
-          "vpn",
-          "want",
-          "warning",
-          "watch",
-          "watcher",
-          "wave",
-          "way-",
-          "way.",
-          "way_",
-          "weather",
-          "web-",
-          "web_",
-          "webapp",
-          "webgl",
-          "webhook",
-          "webkit",
-          "webrtc",
-          "website",
-          "websocket",
-          "welcome",
-          "what",
-          "what'",
-          "when",
-          "where",
-          "which",
-          "why-",
-          "why.",
-          "why_",
-          "widget",
-          "wifi",
-          "wiki",
-          "win-",
-          "win.",
-          "win_",
-          "window",
-          "wip-",
-          "wip.",
-          "wip_",
-          "within",
-          "without",
-          "wizard",
-          "word",
-          "wordpres",
-          "work",
-          "worker",
-          "workflow",
-          "working",
-          "workshop",
-          "world",
-          "wrapper",
-          "write",
-          "writer",
-          "writing",
-          "written",
-          "www-",
-          "www.",
-          "www_",
-          "xamarin",
-          "xcode",
-          "xml-",
-          "xml.",
-          "xml_",
-          "xmpp",
-          "xxxxxx",
-          "yahoo",
-          "yaml",
-          "yandex",
-          "yeoman",
-          "yet-",
-          "yet.",
-          "yet_",
-          "yii-",
-          "yii.",
-          "yii_",
-          "youtube",
-          "yui-",
-          "yui.",
-          "yui_",
-          "zend",
-          "zero",
-          "zip-",
-          "zip.",
-          "zip_",
-          "zsh-",
-          "zsh.",
-          "zsh_"
-        ]
-      },
-      {
-        "regexTarget": "line",
-        "regexes": [
-          {
-            "source": "--mount=type=secret,",
-            "flags": ""
-          },
-          {
-            "source": `import[ \\t]+{[ \\t\\w,]+}[ \\t]+from[ \\t]+['"][^'"]+['"]`,
-            "flags": ""
-          }
-        ]
-      },
-      {
-        "condition": "AND",
-        "regexTarget": "line",
-        "regexes": [
-          {
-            "source": 'LICENSE[^=]*=\\s*"[^"]+',
-            "flags": ""
-          },
-          {
-            "source": 'LIC_FILES_CHKSUM[^=]*=\\s*"[^"]+',
-            "flags": ""
-          },
-          {
-            "source": 'SRC[^=]*=\\s*"[a-zA-Z0-9]+',
-            "flags": ""
-          }
-        ],
-        "paths": [
-          {
-            "source": "\\.bb$",
-            "flags": ""
-          },
-          {
-            "source": "\\.bbappend$",
-            "flags": ""
-          },
-          {
-            "source": "\\.bbclass$",
-            "flags": ""
-          },
-          {
-            "source": "\\.inc$",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "github-app-token",
-    "regex": {
-      "source": "(?:ghu|ghs)_[0-9a-zA-Z]{36}",
-      "flags": ""
-    },
-    "keywords": [
-      "ghu_",
-      "ghs_"
-    ],
-    "entropy": 3,
-    "allowlists": [
-      {
-        "paths": [
-          {
-            "source": "(?:^|/)@octokit/auth-token/README\\.md$",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "github-fine-grained-pat",
-    "regex": {
-      "source": "github_pat_\\w{82}",
-      "flags": ""
-    },
-    "keywords": [
-      "github_pat_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "github-oauth",
-    "regex": {
-      "source": "gho_[0-9a-zA-Z]{36}",
-      "flags": ""
-    },
-    "keywords": [
-      "gho_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "github-pat",
-    "regex": {
-      "source": "ghp_[0-9a-zA-Z]{36}",
-      "flags": ""
-    },
-    "keywords": [
-      "ghp_"
-    ],
-    "entropy": 3,
-    "allowlists": [
-      {
-        "paths": [
-          {
-            "source": "(?:^|/)@octokit/auth-token/README\\.md$",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "github-refresh-token",
-    "regex": {
-      "source": "ghr_[0-9a-zA-Z]{36}",
-      "flags": ""
-    },
-    "keywords": [
-      "ghr_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-cicd-job-token",
-    "regex": {
-      "source": "glcbt-[0-9a-zA-Z]{1,5}_[0-9a-zA-Z_-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "glcbt-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-deploy-token",
-    "regex": {
-      "source": "gldt-[0-9a-zA-Z_\\-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "gldt-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-feature-flag-client-token",
-    "regex": {
-      "source": "glffct-[0-9a-zA-Z_\\-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "glffct-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-feed-token",
-    "regex": {
-      "source": "glft-[0-9a-zA-Z_\\-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "glft-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-incoming-mail-token",
-    "regex": {
-      "source": "glimt-[0-9a-zA-Z_\\-]{25}",
-      "flags": ""
-    },
-    "keywords": [
-      "glimt-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-kubernetes-agent-token",
-    "regex": {
-      "source": "glagent-[0-9a-zA-Z_\\-]{50}",
-      "flags": ""
-    },
-    "keywords": [
-      "glagent-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-oauth-app-secret",
-    "regex": {
-      "source": "gloas-[0-9a-zA-Z_\\-]{64}",
-      "flags": ""
-    },
-    "keywords": [
-      "gloas-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-pat",
-    "regex": {
-      "source": "glpat-[\\w-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "glpat-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-pat-routable",
-    "regex": {
-      "source": "\\bglpat-[0-9a-zA-Z_-]{27,300}\\.[0-9a-z]{2}[0-9a-z]{7}\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "glpat-"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "gitlab-ptt",
-    "regex": {
-      "source": "glptt-[0-9a-f]{40}",
-      "flags": ""
-    },
-    "keywords": [
-      "glptt-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-rrt",
-    "regex": {
-      "source": "GR1348941[\\w-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "gr1348941"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-runner-authentication-token",
-    "regex": {
-      "source": "glrt-[0-9a-zA-Z_\\-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "glrt-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-runner-authentication-token-routable",
-    "regex": {
-      "source": "\\bglrt-t\\d_[0-9a-zA-Z_\\-]{27,300}\\.[0-9a-z]{2}[0-9a-z]{7}\\b",
-      "flags": ""
-    },
-    "keywords": [
-      "glrt-"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "gitlab-scim-token",
-    "regex": {
-      "source": "glsoat-[0-9a-zA-Z_\\-]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "glsoat-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitlab-session-cookie",
-    "regex": {
-      "source": "_gitlab_session=[0-9a-z]{32}",
-      "flags": ""
-    },
-    "keywords": [
-      "_gitlab_session="
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "gitter-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:gitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "gitter"
-    ]
-  },
-  {
-    "id": "gocardless-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:gocardless)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(live_[a-z0-9\\-_=]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "live_",
-      "gocardless"
-    ]
-  },
-  {
-    "id": "grafana-api-key",
-    "regex": {
-      "source": `\\b(eyJrIjoi[A-Za-z0-9]{70,400}={0,3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "eyjrijoi"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "grafana-cloud-api-token",
-    "regex": {
-      "source": `\\b(glc_[A-Za-z0-9+/]{32,400}={0,3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "glc_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "grafana-service-account-token",
-    "regex": {
-      "source": `\\b(glsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "glsa_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "harness-api-key",
-    "regex": {
-      "source": "(?:pat|sat)\\.[a-zA-Z0-9_-]{22}\\.[a-zA-Z0-9]{24}\\.[a-zA-Z0-9]{20}",
-      "flags": ""
-    },
-    "keywords": [
-      "pat.",
-      "sat."
-    ]
-  },
-  {
-    "id": "hashicorp-tf-api-token",
-    "regex": {
-      "source": "[a-z0-9]{14}\\.(?:atlasv1)\\.[a-z0-9\\-_=]{60,70}",
-      "flags": "i"
-    },
-    "keywords": [
-      "atlasv1"
-    ],
-    "entropy": 3.5
-  },
-  {
-    "id": "hashicorp-tf-password",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:administrator_login_password|password)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}("[a-z0-9=_\\-]{8,20}")(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "administrator_login_password",
-      "password"
-    ],
-    "entropy": 2,
-    "scopePath": {
-      "source": "\\.(?:tf|hcl)$",
-      "flags": "i"
-    }
-  },
-  {
-    "id": "heroku-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:heroku)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "heroku"
-    ]
-  },
-  {
-    "id": "heroku-api-key-v2",
-    "regex": {
-      "source": `\\b((HRKU-AA[0-9a-zA-Z_-]{58}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "hrku-aa"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "hubspot-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:hubspot)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "hubspot"
-    ]
-  },
-  {
-    "id": "huggingface-access-token",
-    "regex": {
-      "source": `\\b(hf_(?:[a-z]{34}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "hf_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "huggingface-organization-api-token",
-    "regex": {
-      "source": `\\b(api_org_(?:[a-z]{34}))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "api_org_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "infracost-api-token",
-    "regex": {
-      "source": `\\b(ico-[a-zA-Z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "ico-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "intercom-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:intercom)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{60})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "intercom"
-    ]
-  },
-  {
-    "id": "intra42-client-secret",
-    "regex": {
-      "source": `\\b(s-s4t2(?:ud|af)-[abcdef0123456789]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "intra",
-      "s-s4t2ud-",
-      "s-s4t2af-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "jfrog-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:jfrog|artifactory|bintray|xray)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{73})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "jfrog",
-      "artifactory",
-      "bintray",
-      "xray"
-    ]
-  },
-  {
-    "id": "jfrog-identity-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:jfrog|artifactory|bintray|xray)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "jfrog",
-      "artifactory",
-      "bintray",
-      "xray"
-    ]
-  },
-  {
-    "id": "jwt",
-    "regex": {
-      "source": `\\b(ey[a-zA-Z0-9]{17,}\\.ey[a-zA-Z0-9\\/\\\\_-]{17,}\\.(?:[a-zA-Z0-9\\/\\\\_-]{10,}={0,2})?)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "ey"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "jwt-base64",
-    "regex": {
-      "source": "\\bZXlK(?:(?<alg>aGJHY2lPaU)|(?<apu>aGNIVWlPaU)|(?<apv>aGNIWWlPaU)|(?<aud>aGRXUWlPaU)|(?<b64>aU5qUWlP)|(?<crit>amNtbDBJanBi)|(?<cty>amRIa2lPaU)|(?<epk>bGNHc2lPbn)|(?<enc>bGJtTWlPaU)|(?<jku>cWEzVWlPaU)|(?<jwk>cWQyc2lPb)|(?<iss>cGMzTWlPaU)|(?<iv>cGRpSTZJ)|(?<kid>cmFXUWlP)|(?<key_ops>clpYbGZiM0J6SWpwY)|(?<kty>cmRIa2lPaUp)|(?<nonce>dWIyNWpaU0k2)|(?<p2c>d01tTWlP)|(?<p2s>d01uTWlPaU)|(?<ppt>d2NIUWlPaU)|(?<sub>emRXSWlPaU)|(?<svt>emRuUWlP)|(?<tag>MFlXY2lPaU)|(?<typ>MGVYQWlPaUp)|(?<url>MWNtd2l)|(?<use>MWMyVWlPaUp)|(?<ver>MlpYSWlPaU)|(?<version>MlpYSnphVzl1SWpv)|(?<x>NElqb2)|(?<x5c>NE5XTWlP)|(?<x5t>NE5YUWlPaU)|(?<x5ts256>NE5YUWpVekkxTmlJNkl)|(?<x5u>NE5YVWlPaU)|(?<zip>NmFYQWlPaU))[a-zA-Z0-9\\/\\\\_+\\-\\r\\n]{40,}={0,2}",
-      "flags": ""
-    },
-    "keywords": [
-      "zxlk"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "kraken-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:kraken)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9\\/=_\\+\\-]{80,90})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "kraken"
-    ]
-  },
-  {
-    "id": "kubernetes-secret-yaml",
-    "regex": {
-      "source": `(?:\\bkind:[ \\t]*["']?\\bsecret\\b["']?(?:[\\s\\S]){0,200}?\\bdata:(?:[\\s\\S]){0,100}?\\s+([\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:["']?[a-z0-9+/]{10,}={0,3}["']?|\\{\\{[ \\t\\w"|$:=,.-]+}}|""|''))|\\bdata:(?:[\\s\\S]){0,100}?\\s+([\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:["']?[a-z0-9+/]{10,}={0,3}["']?|\\{\\{[ \\t\\w"|$:=,.-]+}}|""|''))(?:[\\s\\S]){0,200}?\\bkind:[ \\t]*["']?\\bsecret\\b["']?)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "secret"
-    ],
-    "scopePath": {
-      "source": "\\.ya?ml$",
-      "flags": "i"
-    },
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": `[\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:\\{\\{[ \\t\\w"|$:=,.-]+}}|""|'')`,
-            "flags": ""
-          }
-        ]
-      },
-      {
-        "regexTarget": "match",
-        "regexes": [
-          {
-            "source": "(kind:(?:[\\s\\S])+\\n---\\n(?:[\\s\\S])+\\bdata:|data:(?:[\\s\\S])+\\n---\\n(?:[\\s\\S])+\\bkind:)",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "kucoin-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:kucoin)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "kucoin"
-    ]
-  },
-  {
-    "id": "kucoin-secret-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:kucoin)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "kucoin"
-    ]
-  },
-  {
-    "id": "launchdarkly-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:launchdarkly)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "launchdarkly"
-    ]
-  },
-  {
-    "id": "linear-api-key",
-    "regex": {
-      "source": "lin_api_[a-z0-9]{40}",
-      "flags": "i"
-    },
-    "keywords": [
-      "lin_api_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "linear-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:linear)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "linear"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "linkedin-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:linked[_-]?in)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{14})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "linkedin",
-      "linked_in",
-      "linked-in"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "linkedin-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:linked[_-]?in)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "linkedin",
-      "linked_in",
-      "linked-in"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "lob-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:lob)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}((live|test)_[a-f0-9]{35})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "test_",
-      "live_"
-    ]
-  },
-  {
-    "id": "lob-pub-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:lob)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}((test|live)_pub_[a-f0-9]{31})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "test_pub",
-      "live_pub",
-      "_pub"
-    ]
-  },
-  {
-    "id": "looker-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:looker)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "looker"
-    ]
-  },
-  {
-    "id": "looker-client-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:looker)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "looker"
-    ]
-  },
-  {
-    "id": "mailchimp-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:MailchimpSDK.initialize|mailchimp)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{32}-us\\d\\d)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "mailchimp"
-    ]
-  },
-  {
-    "id": "mailgun-private-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:mailgun)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(key-[a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "mailgun"
-    ]
-  },
-  {
-    "id": "mailgun-pub-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:mailgun)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(pubkey-[a-f0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "mailgun"
-    ]
-  },
-  {
-    "id": "mailgun-signing-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:mailgun)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-h0-9]{32}-[a-h0-9]{8}-[a-h0-9]{8})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "mailgun"
-    ]
-  },
-  {
-    "id": "mapbox-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:mapbox)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(pk\\.[a-z0-9]{60}\\.[a-z0-9]{22})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "mapbox"
-    ]
-  },
-  {
-    "id": "mattermost-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:mattermost)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{26})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "mattermost"
-    ]
-  },
-  {
-    "id": "maxmind-license-key",
-    "regex": {
-      "source": `\\b([A-Za-z0-9]{6}_[A-Za-z0-9]{29}_mmk)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "_mmk"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "messagebird-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:message[_-]?bird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{25})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "messagebird",
-      "message-bird",
-      "message_bird"
-    ]
-  },
-  {
-    "id": "messagebird-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:message[_-]?bird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "messagebird",
-      "message-bird",
-      "message_bird"
-    ]
-  },
-  {
-    "id": "microsoft-teams-webhook",
-    "regex": {
-      "source": "https://[a-z0-9]+\\.webhook\\.office\\.com/webhookb2/[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}@[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}/IncomingWebhook/[a-z0-9]{32}/[a-z0-9]{8}-([a-z0-9]{4}-){3}[a-z0-9]{12}",
-      "flags": ""
-    },
-    "keywords": [
-      "webhook.office.com",
-      "webhookb2",
-      "incomingwebhook"
-    ]
-  },
-  {
-    "id": "netlify-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:netlify)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{40,46})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "netlify"
-    ]
-  },
-  {
-    "id": "new-relic-browser-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(NRJS-[a-f0-9]{19})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "nrjs-"
-    ]
-  },
-  {
-    "id": "new-relic-insert-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(NRII-[a-z0-9-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "nrii-"
-    ]
-  },
-  {
-    "id": "new-relic-user-api-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "new-relic",
-      "newrelic",
-      "new_relic"
-    ]
-  },
-  {
-    "id": "new-relic-user-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:new-relic|newrelic|new_relic)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(NRAK-[a-z0-9]{27})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "nrak"
-    ]
-  },
-  {
-    "id": "notion-api-token",
-    "regex": {
-      "source": `\\b(ntn_[0-9]{11}[A-Za-z0-9]{32}[A-Za-z0-9]{3})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "ntn_"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "npm-access-token",
-    "regex": {
-      "source": `\\b(npm_[a-z0-9]{36})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "npm_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "nuget-config-password",
-    "regex": {
-      "source": '<add key=\\"(?:(?:ClearText)?Password)\\"\\s*value=\\"(.{8,})\\"\\s*/>',
-      "flags": "i"
-    },
-    "keywords": [
-      "<add key="
-    ],
-    "entropy": 1,
-    "scopePath": {
-      "source": "nuget\\.config$",
-      "flags": "i"
-    },
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": "33f!!lloppa",
-            "flags": ""
-          },
-          {
-            "source": "hal\\+9ooo_da!sY",
-            "flags": ""
-          },
-          {
-            "source": "^\\%\\S.*\\%$",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "nytimes-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:nytimes|new-york-times,|newyorktimes)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9=_\\-]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "nytimes",
-      "new-york-times",
-      "newyorktimes"
-    ]
-  },
-  {
-    "id": "octopus-deploy-api-key",
-    "regex": {
-      "source": `\\b(API-[A-Z0-9]{26})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "api-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "okta-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:(?:[Oo]kta|OKTA))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(00[\\w=\\-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "okta"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "openai-api-key",
-    "regex": {
-      "source": `\\b(sk-(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})\\b|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "t3blbkfj"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "openshift-user-token",
-    "regex": {
-      "source": "\\b(sha256~[\\w-]{43})(?:[^\\w-]|$)",
-      "flags": ""
-    },
-    "keywords": [
-      "sha256~"
-    ],
-    "entropy": 3.5
-  },
-  {
-    "id": "perplexity-api-key",
-    "regex": {
-      "source": `\\b(pplx-[a-zA-Z0-9]{48})(?:[\\x60'"\\s;]|\\\\[nr]|$|\\b)`,
-      "flags": ""
-    },
-    "keywords": [
-      "pplx-"
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "plaid-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:plaid)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(access-(?:sandbox|development|production)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "plaid"
-    ]
-  },
-  {
-    "id": "plaid-client-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:plaid)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{24})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "plaid"
-    ],
-    "entropy": 3.5
-  },
-  {
-    "id": "plaid-secret-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:plaid)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{30})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "plaid"
-    ],
-    "entropy": 3.5
-  },
-  {
-    "id": "planetscale-api-token",
-    "regex": {
-      "source": `\\b(pscale_tkn_[\\w=\\.-]{32,64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "pscale_tkn_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "planetscale-oauth-token",
-    "regex": {
-      "source": `\\b(pscale_oauth_[\\w=\\.-]{32,64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "pscale_oauth_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "planetscale-password",
-    "regex": {
-      "source": `\\b(pscale_pw_[\\w=\\.-]{32,64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "pscale_pw_"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "postman-api-token",
-    "regex": {
-      "source": `\\b(PMAK-[a-f0-9]{24}\\-[a-f0-9]{34})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "pmak-"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "prefect-api-token",
-    "regex": {
-      "source": `\\b(pnu_[a-zA-Z0-9]{36})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "pnu_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "private-key",
-    "regex": {
-      "source": "-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\\s\\S-]{64,}?KEY(?: BLOCK)?-----",
-      "flags": "i"
-    },
-    "keywords": [
-      "-----begin"
-    ]
-  },
-  {
-    "id": "privateai-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:private[_-]?ai)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{32})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "privateai",
-      "private_ai",
-      "private-ai"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "pulumi-api-token",
-    "regex": {
-      "source": `\\b(pul-[a-f0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "pul-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "pypi-upload-token",
-    "regex": {
-      "source": "pypi-AgEIcHlwaS5vcmc[\\w-]{50,1000}",
-      "flags": ""
-    },
-    "keywords": [
-      "pypi-ageichlwas5vcmc"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "rapidapi-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:rapidapi)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9_-]{50})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "rapidapi"
-    ]
-  },
-  {
-    "id": "readme-api-token",
-    "regex": {
-      "source": `\\b(rdme_[a-z0-9]{70})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "rdme_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "rubygems-api-token",
-    "regex": {
-      "source": `\\b(rubygems_[a-f0-9]{48})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "rubygems_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "scalingo-api-token",
-    "regex": {
-      "source": `\\b(tk-us-[\\w-]{48})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "tk-us-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "sendbird-access-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:sendbird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sendbird"
-    ]
-  },
-  {
-    "id": "sendbird-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:sendbird)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sendbird"
-    ]
-  },
-  {
-    "id": "sendgrid-api-token",
-    "regex": {
-      "source": `\\b(SG\\.[a-z0-9=_\\-\\.]{66})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sg."
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "sendinblue-api-token",
-    "regex": {
-      "source": `\\b(xkeysib-[a-f0-9]{64}\\-[a-z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "xkeysib-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "sentry-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:sentry)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sentry"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "sentry-org-token",
-    "regex": {
-      "source": "\\bsntrys_eyJpYXQiO[a-zA-Z0-9+/]{10,200}(?:LCJyZWdpb25fdXJs|InJlZ2lvbl91cmwi|cmVnaW9uX3VybCI6)[a-zA-Z0-9+/]{10,200}={0,2}_[a-zA-Z0-9+/]{43}(?:[^a-zA-Z0-9+/]|$)",
-      "flags": ""
-    },
-    "keywords": [
-      "sntrys_eyjpyxqio"
-    ],
-    "entropy": 4.5
-  },
-  {
-    "id": "sentry-user-token",
-    "regex": {
-      "source": `\\b(sntryu_[a-f0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sntryu_"
-    ],
-    "entropy": 3.5
-  },
-  {
-    "id": "settlemint-application-access-token",
-    "regex": {
-      "source": `\\b(sm_aat_[a-zA-Z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sm_aat"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "settlemint-personal-access-token",
-    "regex": {
-      "source": `\\b(sm_pat_[a-zA-Z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sm_pat"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "settlemint-service-access-token",
-    "regex": {
-      "source": `\\b(sm_sat_[a-zA-Z0-9]{16})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sm_sat"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "shippo-api-token",
-    "regex": {
-      "source": `\\b(shippo_(?:live|test)_[a-fA-F0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "shippo_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "shopify-access-token",
-    "regex": {
-      "source": "shpat_[a-fA-F0-9]{32}",
-      "flags": ""
-    },
-    "keywords": [
-      "shpat_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "shopify-custom-access-token",
-    "regex": {
-      "source": "shpca_[a-fA-F0-9]{32}",
-      "flags": ""
-    },
-    "keywords": [
-      "shpca_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "shopify-private-app-access-token",
-    "regex": {
-      "source": "shppa_[a-fA-F0-9]{32}",
-      "flags": ""
-    },
-    "keywords": [
-      "shppa_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "shopify-shared-secret",
-    "regex": {
-      "source": "shpss_[a-fA-F0-9]{32}",
-      "flags": ""
-    },
-    "keywords": [
-      "shpss_"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "sidekiq-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:BUNDLE_ENTERPRISE__CONTRIBSYS__COM|BUNDLE_GEMS__CONTRIBSYS__COM)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-f0-9]{8}:[a-f0-9]{8})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "bundle_enterprise__contribsys__com",
-      "bundle_gems__contribsys__com"
-    ]
-  },
-  {
-    "id": "sidekiq-sensitive-url",
-    "regex": {
-      "source": "\\bhttps?://([a-f0-9]{8}:[a-f0-9]{8})@(?:gems.contribsys.com|enterprise.contribsys.com)(?:[\\/|\\#|\\?|:]|$)",
-      "flags": "i"
-    },
-    "keywords": [
-      "gems.contribsys.com",
-      "enterprise.contribsys.com"
-    ]
-  },
-  {
-    "id": "slack-app-token",
-    "regex": {
-      "source": "xapp-\\d-[A-Z0-9]+-\\d+-[a-z0-9]+",
-      "flags": "i"
-    },
-    "keywords": [
-      "xapp"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-bot-token",
-    "regex": {
-      "source": "xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*",
-      "flags": ""
-    },
-    "keywords": [
-      "xoxb"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "slack-config-access-token",
-    "regex": {
-      "source": "xoxe.xox[bp]-\\d-[A-Z0-9]{163,166}",
-      "flags": "i"
-    },
-    "keywords": [
-      "xoxe.xoxb-",
-      "xoxe.xoxp-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-config-refresh-token",
-    "regex": {
-      "source": "xoxe-\\d-[A-Z0-9]{146}",
-      "flags": "i"
-    },
-    "keywords": [
-      "xoxe-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-legacy-bot-token",
-    "regex": {
-      "source": "xoxb-[0-9]{8,14}-[a-zA-Z0-9]{18,26}",
-      "flags": ""
-    },
-    "keywords": [
-      "xoxb"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-legacy-token",
-    "regex": {
-      "source": "xox[os]-\\d+-\\d+-\\d+-[a-fA-F\\d]+",
-      "flags": ""
-    },
-    "keywords": [
-      "xoxo",
-      "xoxs"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-legacy-workspace-token",
-    "regex": {
-      "source": "xox[ar]-(?:\\d-)?[0-9a-zA-Z]{8,48}",
-      "flags": ""
-    },
-    "keywords": [
-      "xoxa",
-      "xoxr"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-user-token",
-    "regex": {
-      "source": "xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}",
-      "flags": ""
-    },
-    "keywords": [
-      "xoxp-",
-      "xoxe-"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "slack-webhook-url",
-    "regex": {
-      "source": "(?:https?://)?hooks.slack.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}",
-      "flags": ""
-    },
-    "keywords": [
-      "hooks.slack.com"
-    ]
-  },
-  {
-    "id": "snyk-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:snyk[_.-]?(?:(?:api|oauth)[_.-]?)?(?:key|token))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "snyk"
-    ]
-  },
-  {
-    "id": "sonar-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:sonar[_.-]?(login|token))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}((?:squ_|sqp_|sqa_)?[a-z0-9=_\\-]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sonar"
-    ],
-    "secretGroup": 2
-  },
-  {
-    "id": "sourcegraph-access-token",
-    "regex": {
-      "source": `\\b(\\b(sgp_(?:[a-fA-F0-9]{16}|local)_[a-fA-F0-9]{40}|sgp_[a-fA-F0-9]{40}|[a-fA-F0-9]{40})\\b)(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sgp_",
-      "sourcegraph"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "square-access-token",
-    "regex": {
-      "source": `\\b((?:EAAA|sq0atp-)[\\w-]{22,60})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sq0atp-",
-      "eaaa"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "squarespace-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:squarespace)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "squarespace"
-    ]
-  },
-  {
-    "id": "stripe-access-token",
-    "regex": {
-      "source": `\\b((?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "sk_test",
-      "sk_live",
-      "sk_prod",
-      "rk_test",
-      "rk_live",
-      "rk_prod"
-    ],
-    "entropy": 2
-  },
-  {
-    "id": "sumologic-access-id",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:[\\w.-]{0,50}?(?:(?:[Ss]umo|SUMO))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3})(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(su[a-zA-Z0-9]{12})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sumo"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "sumologic-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:(?:[Ss]umo|SUMO))(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{64})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "sumo"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "telegram-bot-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:telegr)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{5,16}:(?:A)[a-z0-9_\\-]{34})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "telegr"
-    ]
-  },
-  {
-    "id": "travisci-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:travis)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{22})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "travis"
-    ]
-  },
-  {
-    "id": "twilio-api-key",
-    "regex": {
-      "source": "SK[0-9a-fA-F]{32}",
-      "flags": ""
-    },
-    "keywords": [
-      "sk"
-    ],
-    "entropy": 3
-  },
-  {
-    "id": "twitch-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:twitch)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{30})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "twitch"
-    ]
-  },
-  {
-    "id": "twitter-access-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{45})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "twitter"
-    ]
-  },
-  {
-    "id": "twitter-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([0-9]{15,25}-[a-zA-Z0-9]{20,40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "twitter"
-    ]
-  },
-  {
-    "id": "twitter-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{25})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "twitter"
-    ]
-  },
-  {
-    "id": "twitter-api-secret",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{50})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "twitter"
-    ]
-  },
-  {
-    "id": "twitter-bearer-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:twitter)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(A{22}[a-zA-Z0-9%]{80,100})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "twitter"
-    ]
-  },
-  {
-    "id": "typeform-api-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:typeform)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(tfp_[a-z0-9\\-_\\.=]{59})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "tfp_"
-    ]
-  },
-  {
-    "id": "vault-batch-token",
-    "regex": {
-      "source": `\\b(hvb\\.[\\w-]{138,300})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": ""
-    },
-    "keywords": [
-      "hvb."
-    ],
-    "entropy": 4
-  },
-  {
-    "id": "vault-service-token",
-    "regex": {
-      "source": `\\b((?:hvs\\.[\\w-]{90,120}|s\\.(?:[a-z0-9]{24})))(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "hvs.",
-      "s."
-    ],
-    "entropy": 3.5,
-    "allowlists": [
-      {
-        "regexes": [
-          {
-            "source": "s\\.[A-Za-z]{24}",
-            "flags": ""
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "id": "yandex-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:yandex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(t1\\.[A-Z0-9a-z_-]+[=]{0,2}\\.[A-Z0-9a-z_-]{86}[=]{0,2})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "yandex"
-    ]
-  },
-  {
-    "id": "yandex-api-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:yandex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(AQVN[A-Za-z0-9_\\-]{35,38})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "yandex"
-    ]
-  },
-  {
-    "id": "yandex-aws-access-token",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:yandex)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}(YC[a-zA-Z0-9_\\-]{38})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "yandex"
-    ]
-  },
-  {
-    "id": "zendesk-secret-key",
-    "regex": {
-      "source": `[\\w.-]{0,50}?(?:zendesk)(?:[ \\t\\w.-]{0,20})[\\s'"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'"\\s=]{0,5}([a-z0-9]{40})(?:[\\x60'"\\s;]|\\\\[nr]|$)`,
-      "flags": "i"
-    },
-    "keywords": [
-      "zendesk"
-    ]
-  }
-];
-var PATH_RULES = [
-  {
-    "id": "pkcs12-file",
-    "path": {
-      "source": "(?:^|\\/)[^\\/]+\\.p(?:12|fx)$",
-      "flags": "i"
-    }
-  }
-];
-var GLOBAL_ALLOWLIST = {
-  "paths": [
-    "gitleaks\\.toml",
-    "\\.(?:bmp|gif|jpe?g|png|svg|tiff?)$",
-    "\\.(?:eot|[ot]tf|woff2?)$",
-    "\\.(?:docx?|xlsx?|pdf|bin|socket|vsidx|v2|suo|wsuo|.dll|pdb|exe|gltf)$",
-    "go\\.(?:mod|sum|work(?:\\.sum)?)$",
-    "(?:^|/)vendor/modules\\.txt$",
-    "(?:^|/)vendor/(?:github\\.com|golang\\.org/x|google\\.golang\\.org|gopkg\\.in|istio\\.io|k8s\\.io|sigs\\.k8s\\.io)(?:/.*)?$",
-    "(?:^|/)gradlew(?:\\.bat)?$",
-    "(?:^|/)gradle\\.lockfile$",
-    "(?:^|/)mvnw(?:\\.cmd)?$",
-    "(?:^|/)\\.mvn/wrapper/MavenWrapperDownloader\\.java$",
-    "(?:^|/)node_modules(?:/.*)?$",
-    "(?:^|/)(?:deno\\.lock|npm-shrinkwrap\\.json|package-lock\\.json|pnpm-lock\\.yaml|yarn\\.lock)$",
-    "(?:^|/)bower_components(?:/.*)?$",
-    "(?:^|/)(?:angular|bootstrap|jquery(?:-?ui)?|plotly|swagger-?ui)[a-zA-Z0-9.-]*(?:\\.min)?\\.js(?:\\.map)?$",
-    "(?:^|/)javascript\\.json$",
-    "(?:^|/)(?:Pipfile|poetry)\\.lock$",
-    "(?:^|/)(?:v?env|virtualenv)/lib(?:64)?(?:/.*)?$",
-    "(?:^|/)(?:lib(?:64)?/python[23](?:\\.\\d{1,2})+|python/[23](?:\\.\\d{1,2})+/lib(?:64)?)(?:/.*)?$",
-    "(?:^|/)[a-z0-9_.]+-[0-9.]+\\.dist-info(?:/.+)?$",
-    "(?:^|/)vendor/(?:bundle|ruby)(?:/.*?)?$",
-    "\\.gem$",
-    "verification-metadata\\.xml",
-    "Database.refactorlog",
-    "(?:^|/)\\.git$"
-  ],
-  "regexes": [
-    {
-      "source": "^true|false|null$",
-      "flags": "i"
-    },
-    {
-      "source": "^(?:a+|b+|c+|d+|e+|f+|g+|h+|i+|j+|k+|l+|m+|n+|o+|p+|q+|r+|s+|t+|u+|v+|w+|x+|y+|z+|\\*+|\\.+)$",
-      "flags": "i"
-    },
-    {
-      "source": "^\\$(?:\\d+|{\\d+})$",
-      "flags": ""
-    },
-    {
-      "source": "^\\$(?:[A-Z_]+|[a-z_]+)$",
-      "flags": ""
-    },
-    {
-      "source": "^\\${(?:[A-Z_]+|[a-z_]+)}$",
-      "flags": ""
-    },
-    {
-      "source": "^\\{\\{[ \\t]*[\\w ().|]+[ \\t]*}}$",
-      "flags": ""
-    },
-    {
-      "source": `^\\$\\{\\{[ \\t]*(?:(?:env|github|secrets|vars)(?:\\.[A-Za-z]\\w+)+[\\w "'&./=|]*)[ \\t]*}}$`,
-      "flags": ""
-    },
-    {
-      "source": "^%(?:[A-Z_]+|[a-z_]+)%$",
-      "flags": ""
-    },
-    {
-      "source": "^%[+\\-# 0]?[bcdeEfFgGoOpqstTUvxX]$",
-      "flags": ""
-    },
-    {
-      "source": "^\\{\\d{0,2}}$",
-      "flags": ""
-    },
-    {
-      "source": "^@(?:[A-Z_]+|[a-z_]+)@$",
-      "flags": ""
-    },
-    {
-      "source": "^/Users/[a-z0-9]+/[\\w .-/]+$",
-      "flags": "i"
-    },
-    {
-      "source": "^/(?:bin|etc|home|opt|tmp|usr|var)/[\\w ./-]+$",
-      "flags": ""
-    }
-  ],
-  "stopwords": [
-    "014df517-39d1-4453-b7b3-9930c563627c",
-    "abcdefghijklmnopqrstuvwxyz"
-  ]
-};
-
-// src/engine/scanner.ts
-var ScanBudgetError = class extends Error {
-  constructor(ms) {
-    super(`scan exceeded its ${ms}ms budget`);
-    this.name = "ScanBudgetError";
-  }
-};
-var PLACEHOLDER = /SECRETGATE_[0-9a-f]{12}(?![0-9a-f])/g;
-var SEPARATORS_ONLY = /^[\s"'`.,;:=_\-()[\]{}<>|/\\]{0,3}$/;
-var hasMaterial = (text) => !SEPARATORS_ONLY.test(text);
-var blanked = (text) => text.includes("SECRETGATE_") ? text.replace(PLACEHOLDER, (p) => "_".repeat(p.length)) : text;
-function alreadyRedacted(secret) {
-  if (!secret.includes("SECRETGATE_")) return false;
-  const rest = secret.replace(PLACEHOLDER, "");
-  return rest.length < secret.length && !hasMaterial(rest);
-}
-function compileAllowlist(a) {
-  return {
-    condition: a.condition === "AND" ? "AND" : "OR",
-    regexTarget: a.regexTarget ?? "secret",
-    regexes: (a.regexes ?? []).map((r) => new RegExp(r.source, r.flags)),
-    stopwords: a.stopwords ?? [],
-    paths: (a.paths ?? []).map((r) => new RegExp(r.source, r.flags))
-  };
-}
-var IIN = /^(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|3[47]\d{13}|6(?:011|5\d{2})\d{12})$/;
-var PLACEHOLDER_WORDS = /* @__PURE__ */ new Set([
-  "password",
-  "passwd",
-  "pass",
-  "secret",
-  "changeme",
-  "change-me",
-  "example",
-  "examplepassword",
-  "test",
-  "testpassword",
-  "token",
-  "your_password",
-  "yourpassword",
-  "admin",
-  "root",
-  "user",
-  "username",
-  "guest",
-  "none",
-  "null",
-  "redacted",
-  "hunter2",
-  "placeholder"
-]);
-function unquote(v) {
-  const first = v[0];
-  if ((first === '"' || first === "'" || first === "`") && v.length >= 2 && v[v.length - 1] === first) {
-    return v.slice(1, -1);
-  }
-  return v;
-}
-function looksLikeInterpolation(v) {
-  return /^\$\{[^{}]*\}$/.test(v) || // ${VAR}, ${this.key}, ${env:DB_PASSWORD}
-  /^\$\([^()]*\)$/.test(v) || // $(cat /run/secrets/db)
-  /^#\{.*\}$/.test(v) || // Ruby / CoffeeScript #{...}
-  /^\{\{.*\}\}$/.test(v) || // Jinja / Go / Handlebars {{ ... }}
-  /^\{[A-Za-z_][\w.]*\}$/.test(v) || // Python str.format {settings.api_key}
-  /^%\([A-Za-z_]\w*\)[a-z]$/.test(v) || // printf mapping %(db_password)s
-  /^<%=?[\s\S]*%>$/.test(v);
-}
-function looksLikePlaceholder(raw) {
-  const v = unquote(raw);
-  const low = v.toLowerCase();
-  if (PLACEHOLDER_WORDS.has(low)) return true;
-  if (/^[*x•.\-_]+$/.test(v)) return true;
-  if (/^\$\{?[a-z_][\w]*\}?$/i.test(v)) return true;
-  if (looksLikeInterpolation(v.trim())) return true;
-  if (/^%[a-z_]+%$/i.test(v)) return true;
-  if (/^<[^>]+>$/.test(v)) return true;
-  if (/^[a-z]+$/.test(low) && new Set(low).size <= 3) return true;
-  return false;
-}
-function looksLikeFilesystemPath(raw) {
-  const v = unquote(raw);
-  if (!/^(?:\/|\.\.?\/|~\/|[A-Za-z]:[\\/])/.test(v)) return false;
-  const separators = (v.match(/[\\/]/g) ?? []).length;
-  if (separators < 2) return false;
-  return /^[A-Za-z0-9._\-\\/: ]+$/.test(v);
-}
-var NAME_TRUSTING_RULES = /* @__PURE__ */ new Set(["generic-api-key", "password-assignment"]);
-function assignedName(text, lineStart2, valueStart) {
-  const before = text.slice(Math.max(lineStart2, valueStart - 160), valueStart);
-  const head = before.replace(/[\s"'`=:>,|?]+$/, "");
-  const phrase = /[\w.\- \t]*$/.exec(head)[0];
-  return phrase.split(/[ \t]+/).filter((w) => w !== "");
-}
-var alnum = (v) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
-var nameKeywords;
-function nameTrustingKeywords() {
-  nameKeywords ??= [...new Set(COMPILED.filter((r) => NAME_TRUSTING_RULES.has(r.id)).flatMap((r) => r.keywords))];
-  return nameKeywords;
-}
-var namesACredential = (text) => {
-  const low = text.toLowerCase();
-  return nameTrustingKeywords().some((k) => low.includes(k));
-};
-var PUBLIC_NAME = /pub(?:lic)?[ _.-]?key(s?)(?![a-z])/i;
-function namedPublic(name) {
-  const label = name.slice(-3).join(" ");
-  const m = PUBLIC_NAME.exec(label);
-  return m !== null && !namesACredential(`${label.slice(0, m.index)} ${label.slice(m.index + m[0].length)}`);
-}
-function publishableByName(value, name) {
-  if (!/^pk_(?:test|live)_[A-Za-z0-9]+$/.test(value)) return false;
-  const label = name.slice(-3).join(" ");
-  const says = /publi(?:c|shable)/i.exec(label);
-  if (says === null) return false;
-  const rest = `${label.slice(0, says.index)} ${label.slice(says.index + says[0].length)}`.replace(/key/i, "");
-  return !namesACredential(rest);
-}
-function notASecretInContext(secret, name) {
-  const value = unquote(secret);
-  const last = name[name.length - 1];
-  if (last !== void 0 && alnum(last).length >= 6 && alnum(last) === alnum(value)) return true;
-  return publishableByName(value, name) || namedPublic(name);
-}
-var GITHUB_TOKEN_RULES = /* @__PURE__ */ new Set(["github-pat", "github-fine-grained-pat", "github-oauth", "github-app-token", "github-refresh-token"]);
-var EIGHT_IN_A_ROW = /(.)\1{7}/;
-var BUILTIN_RULES = [
-  {
-    id: "credit-card-number",
-    // The lookarounds exclude a DECIMAL context, not just an adjacent digit. On
-    // a 42k-file corpus, 231 of 250 card findings were SVG path/ellipse
-    // coordinates and the rest geo fixtures: a long fraction satisfies Luhn
-    // roughly one time in ten, and vector art emits thousands of them. A PAN is
-    // never written immediately after a decimal point, nor immediately before
-    // one followed by digits.
-    re: /(?<![\d.-])(\d(?:[ -]?\d){12,18})(?![\d-])(?!\.\d)/dg,
-    keywords: [],
-    allowlists: [],
-    post: (secret) => {
-      const digits = secret.replace(/[ -]/g, "");
-      return IIN.test(digits) && luhnValid(digits);
-    }
-  },
-  // Credentials embedded in a URL / connection string: scheme://[user]:PASSWORD@host
-  // (postgres, mysql, mongodb+srv, redis, amqp, https basic-auth, …). gitleaks
-  // ships no generic rule for this and it is an extremely common leak. The
-  // captured group is the PASSWORD; a placeholder-ish value is skipped.
-  {
-    id: "url-credentials",
-    // The scheme is bounded and anchored on a non-scheme character: `\b` fired
-    // after every `.`/`-`, making `x://a.a.a.…` quadratic (6 s on 160 KB), and
-    // the scan deadline is only checked between rules.
-    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:([^\s:/@]{3,256})@[^\s]+/dgi,
-    keywords: ["://"],
-    allowlists: [],
-    post: (secret) => !looksLikePlaceholder(secret),
-    // The username and the scheme are only knowable from the whole match, so
-    // this gate can't live in `post`. 44 of 196 URL-credential findings on the
-    // corpus repeated one or the other — the canonical docker-compose and
-    // tutorial string, where the password IS `postgres`, `root` or `mongodb`.
-    // EQUALITY, never containment: a password that merely BEGINS with the
-    // username still fires. (Spelling that counter-example out as a real URL
-    // here would trip the repo's own self-scan, which reads this comment.)
-    postMatch: (secret, match) => {
-      const m = /^([a-z][a-z0-9+.-]*):\/\/([^\s:/@]*):/i.exec(match);
-      if (!m) return true;
-      const low = secret.toLowerCase();
-      const scheme = m[1].toLowerCase().split("+")[0];
-      return low !== m[2].toLowerCase() && low !== scheme;
-    }
-  },
-  // QUOTED password / secret assignment with a BROADER value charset than
-  // gitleaks' generic-api-key (which stops at `[\w.=-]`, missing `$!@#…`).
-  // Quoted-only on purpose: an unquoted value can't be told apart from ordinary
-  // code (`secret === undefined`, `apiKey = getKey()`), which floods false
-  // positives — quoted values after a secret keyword are almost always literals.
-  // Entropy-gated and placeholder-filtered.
-  {
-    id: "password-assignment",
-    re: /(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)["']?\s*(?:[:=]|:=|=>)\s*(?:"([^"\n]{6,200})"|'([^'\n]{6,200})'|`([^`\n]{6,200})`)/dgi,
-    keywords: ["password", "passwd", "pwd", "secret", "key", "token"],
-    entropy: 3,
-    allowlists: [],
-    // Whitespace disqualifies the value. gitleaks' generic-api-key stops at
-    // `[\w.=-]`, so upstream never matches a spaced value at all; this rule
-    // widened the charset to catch punctuation-heavy passwords, and that
-    // widening is exactly what let prose in. 155 of 649 findings on the corpus
-    // held a space, and every sampled one was a UI label or a sentence
-    // (`"password": "Client Secret"` in Airflow's connection-form metadata).
-    // The cost is a spaced passphrase, which this rule now leaves to a real
-    // password manager — the same trade-off the README already states.
-    post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret) && !alreadyRedacted(secret)
-  },
-  // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
-  // for (fed one by one to both engines, gitleaks 8.30 missed all four). The
-  // vendor prefix carries the confidence, so no keyword context is required;
-  // the length ranges absorb a format revision, the entropy gate a dummy.
-  {
-    id: "groq-api-key",
-    re: /(?<![A-Za-z0-9_])(gsk_[A-Za-z0-9]{48,60})(?![A-Za-z0-9])/dg,
-    keywords: ["gsk_"],
-    entropy: 3,
-    allowlists: []
-  },
-  {
-    id: "replicate-api-token",
-    re: /(?<![A-Za-z0-9_])(r8_[A-Za-z0-9]{35,40})(?![A-Za-z0-9])/dg,
-    keywords: ["r8_"],
-    entropy: 3,
-    allowlists: []
-  },
-  {
-    id: "xai-api-key",
-    re: /(?<![A-Za-z0-9_-])(xai-[A-Za-z0-9]{70,100})(?![A-Za-z0-9])/dg,
-    keywords: ["xai-"],
-    entropy: 3,
-    allowlists: []
-  },
-  // Anyone holding the URL can post as the webhook; the token is its last part.
-  {
-    id: "discord-webhook-url",
-    re: /https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d{1,2}\/)?webhooks\/\d{17,20}\/([\w-]{60,80})(?![\w-])/dgi,
-    keywords: ["discord"],
-    entropy: 3,
-    allowlists: []
-  }
-];
-var COMPILED = [
-  ...RULES.map((r) => ({
-    id: r.id,
-    re: new RegExp(r.regex.source, r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
-    entropy: r.entropy,
-    secretGroup: r.secretGroup,
-    keywords: r.keywords,
-    allowlists: (r.allowlists ?? []).map(compileAllowlist),
-    scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : void 0
-  })),
-  ...BUILTIN_RULES
-];
-var RULE_SOURCE_BLOB;
-function isRuleSourceText(secret) {
-  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\0");
-  return !secret.includes("\0") && RULE_SOURCE_BLOB.includes(secret);
-}
-function isNonSecret(secret) {
-  return alreadyRedacted(secret) || isRuleSourceText(secret) || looksLikePlaceholder(secret);
-}
-function isNonSecretInContext(text, start, secret, ruleId) {
-  if (GITHUB_TOKEN_RULES.has(ruleId) && EIGHT_IN_A_ROW.test(secret)) return true;
-  if (!NAME_TRUSTING_RULES.has(ruleId)) return false;
-  return notASecretInContext(secret, assignedName(blanked(text), text.lastIndexOf("\n", start - 1) + 1, start));
-}
-var PATH_RULES_COMPILED = PATH_RULES.map((r) => ({ id: r.id, re: new RegExp(r.path.source, r.path.flags.replaceAll(/[gy]/g, "")) }));
-function sensitiveFileNameRule(path) {
-  return PATH_RULES_COMPILED.find((r) => r.re.test(path))?.id;
-}
-var GLOBAL_PATHS = GLOBAL_ALLOWLIST.paths.map((p) => new RegExp(p));
-var GLOBAL_REGEXES = GLOBAL_ALLOWLIST.regexes.map((r) => new RegExp(r.source, r.flags));
-var GLOBAL_STOPWORDS = GLOBAL_ALLOWLIST.stopwords;
-function lineStarts(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\n") starts.push(i + 1);
-  }
-  return starts;
-}
-function lineAt(starts, offset) {
-  let lo = 0;
-  let hi = starts.length - 1;
-  while (lo < hi) {
-    const mid = lo + hi + 1 >> 1;
-    if (starts[mid] <= offset) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-function lineText(text, starts, line) {
-  const start = starts[line];
-  const end = line + 1 < starts.length ? starts[line + 1] - 1 : text.length;
-  return text.slice(start, end);
-}
-function allowlistMatches(a, secret, target, sourcePath) {
-  const checks = [];
-  if (a.regexes.length > 0) checks.push(a.regexes.some((re) => re.test(target)));
-  if (a.stopwords.length > 0) {
-    const lowerSecret = secret.toLowerCase();
-    checks.push(a.stopwords.some((s) => lowerSecret.includes(s)));
-  }
-  if (a.paths.length > 0) checks.push(sourcePath !== void 0 && a.paths.some((re) => re.test(sourcePath)));
-  if (checks.length === 0) return false;
-  return a.condition === "AND" ? checks.every(Boolean) : checks.some(Boolean);
-}
-function pickSecret(match, secretGroup) {
-  const indices = match.indices;
-  if (secretGroup && secretGroup > 0 && match[secretGroup] !== void 0) {
-    const [s2, e2] = indices[secretGroup];
-    return { secret: match[secretGroup], start: s2, end: e2 };
-  }
-  for (let g = 1; g < match.length; g++) {
-    if (match[g] !== void 0 && match[g].length > 0) {
-      const [s2, e2] = indices[g];
-      return { secret: match[g], start: s2, end: e2 };
-    }
-  }
-  const [s, e] = indices[0];
-  return { secret: match[0], start: s, end: e };
-}
-var GATE_MIN_TEXT = 256;
-var GATE_BITS = 16;
-var gateSeen = new Uint32Array(1 << GATE_BITS);
-var gateGeneration = 0;
-var trigram = (a, b, c) => (Math.imul(a, 2654435761) ^ Math.imul(b, 2246822507) ^ Math.imul(c, 3266489909)) >>> 32 - GATE_BITS;
-var keywordTrigrams = /* @__PURE__ */ new Map();
-function trigramsOf(keyword) {
-  let out = keywordTrigrams.get(keyword);
-  if (!out) {
-    out = new Uint32Array(Math.max(0, keyword.length - 2));
-    for (let i = 2; i < keyword.length; i++) out[i - 2] = trigram(keyword.charCodeAt(i - 2), keyword.charCodeAt(i - 1), keyword.charCodeAt(i));
-    keywordTrigrams.set(keyword, out);
-  }
-  return out;
-}
-function keywordGate(lower) {
-  if (lower.length < GATE_MIN_TEXT) return (k) => lower.includes(k);
-  if (++gateGeneration === 4294967295) {
-    gateSeen.fill(0);
-    gateGeneration = 1;
-  }
-  const generation = gateGeneration;
-  let a = lower.charCodeAt(0);
-  let b = lower.charCodeAt(1);
-  for (let i = 2; i < lower.length; i++) {
-    const c = lower.charCodeAt(i);
-    gateSeen[trigram(a, b, c)] = generation;
-    a = b;
-    b = c;
-  }
-  return (k) => {
-    if (generation === gateGeneration)
-      for (const h of trigramsOf(k)) {
-        if (gateSeen[h] !== generation) return false;
-      }
-    return lower.includes(k);
-  };
-}
-function scanRaw(text, cfg, deadline, merge = true) {
-  if (text.length === 0) return [];
-  const subject = blanked(text);
-  const lower = subject.toLowerCase();
-  const starts = lineStarts(text);
-  const pragmaLines = cfg.pragmas === false ? /* @__PURE__ */ new Set() : pragmaAllowedLines(text);
-  const findings = [];
-  const holds = keywordGate(lower);
-  for (const rule of COMPILED) {
-    if (isDisabledRule(rule.id, cfg.allowlist)) continue;
-    if (rule.scope && cfg.sourcePath && !rule.scope.test(cfg.sourcePath)) continue;
-    if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
-    if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
-    rule.re.lastIndex = 0;
-    for (const match of subject.matchAll(rule.re)) {
-      const { start, end } = pickSecret(match, rule.secretGroup);
-      const secret = text.slice(start, end);
-      const fullMatch = text.slice(match.index, match.index + match[0].length);
-      const matchContext = subject === text ? fullMatch : subject.slice(match.index, start) + secret + subject.slice(end, match.index + match[0].length);
-      if (secret.length === 0) continue;
-      if (alreadyRedacted(secret)) continue;
-      if (rule.post && !rule.post(secret)) continue;
-      if (rule.postMatch && !rule.postMatch(secret, matchContext)) continue;
-      if (isRuleSourceText(secret)) continue;
-      if (looksLikePlaceholder(secret)) continue;
-      if (GITHUB_TOKEN_RULES.has(rule.id) && EIGHT_IN_A_ROW.test(secret)) continue;
-      const entropy = shannonEntropy(secret);
-      if (rule.entropy !== void 0 && entropy <= rule.entropy) continue;
-      const line = lineAt(starts, start);
-      if (pragmaLines.has(line)) continue;
-      if (NAME_TRUSTING_RULES.has(rule.id) && notASecretInContext(secret, assignedName(subject, starts[line], start))) continue;
-      let allowed = false;
-      for (const a of rule.allowlists) {
-        const target = a.regexTarget === "match" ? matchContext : a.regexTarget === "line" ? lineText(subject, starts, line) : secret;
-        if (allowlistMatches(a, secret, target, cfg.sourcePath)) {
-          allowed = true;
-          break;
-        }
-      }
-      if (allowed) continue;
-      if (GLOBAL_REGEXES.length > 0 && GLOBAL_REGEXES.some((re) => re.test(secret))) continue;
-      if (GLOBAL_STOPWORDS.length > 0 && GLOBAL_STOPWORDS.some((s) => secret.toLowerCase().includes(s))) continue;
-      if (isAllowedValue(secret, cfg.allowlist)) continue;
-      findings.push({ ruleId: rule.id, match: fullMatch, secret, start, end, entropy, line });
-    }
-  }
-  const kept = merge ? dedupe(findings, text) : findings;
-  if (isDisabledRule(AWS_SECRET_RULE, cfg.allowlist)) return kept;
-  return withAwsSecretKeys(kept, text, starts, pragmaLines, cfg);
-}
-var AWS_SECRET_RULE = "aws-secret-access-key";
-var AWS_KEY_ID_RULE = "aws-access-token";
-var AWS_SECRET_AFTER_ID = /["'`]?[ \t]{0,3}[:,][ \t]{0,3}["'`]?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])/y;
-var AWS_SECRET_ENTROPY = 3.5;
-function withAwsSecretKeys(findings, text, starts, pragmaLines, cfg) {
-  const paired = [];
-  for (const id of findings) {
-    if (id.ruleId !== AWS_KEY_ID_RULE) continue;
-    AWS_SECRET_AFTER_ID.lastIndex = id.end;
-    const m = AWS_SECRET_AFTER_ID.exec(text);
-    if (!m) continue;
-    const secret = m[1];
-    const start = m.index + m[0].length - secret.length;
-    const end = start + secret.length;
-    if (findings.some((f) => f.start < end && start < f.end)) continue;
-    if (/^[0-9A-Fa-f]+$/.test(secret)) continue;
-    const entropy = shannonEntropy(secret);
-    if (entropy <= AWS_SECRET_ENTROPY) continue;
-    const line = lineAt(starts, start);
-    if (pragmaLines.has(line) || isAllowedValue(secret, cfg.allowlist)) continue;
-    paired.push({ ruleId: AWS_SECRET_RULE, match: text.slice(id.start, end), secret, start, end, entropy, line });
-  }
-  return paired.length === 0 ? findings : [...findings, ...paired].sort((a, b) => a.start - b.start);
-}
-var specificity = (ruleId) => ruleId === "generic-api-key" ? 0 : ruleId === "password-assignment" ? 1 : 2;
-function dedupe(findings, text) {
-  const sorted = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
-  const kept = [];
-  for (const f of sorted) {
-    const other = kept[kept.length - 1];
-    if (other === void 0 || f.start >= other.end) {
-      kept.push(f);
-      continue;
-    }
-    const preferF = specificity(f.ruleId) > specificity(other.ruleId);
-    if (f.end <= other.end) {
-      const around = text.slice(other.start, f.start) + text.slice(f.end, other.end);
-      if (preferF && !hasMaterial(around)) kept[kept.length - 1] = f;
-      continue;
-    }
-    const named = preferF ? f : other;
-    const secret = text.slice(other.start, f.end);
-    const merged = { ...named, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy(secret), line: other.line };
-    delete merged.encoding;
-    kept[kept.length - 1] = merged;
-  }
-  return kept;
-}
-var RUN_CLASS = new Uint8Array(128);
-var SEXTET = new Int8Array(128).fill(-1);
-var NIBBLE = new Int8Array(128).fill(-1);
-{
-  const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  for (let i = 0; i < 62; i++) {
-    RUN_CLASS[b64.charCodeAt(i)] = 1;
-    SEXTET[b64.charCodeAt(i)] = i;
-  }
-  for (const [c, cls, v] of [
-    ["+", 2, 62],
-    ["/", 2, 63],
-    ["-", 3, 62],
-    ["_", 3, 63]
-  ]) {
-    RUN_CLASS[c.charCodeAt(0)] = cls;
-    SEXTET[c.charCodeAt(0)] = v;
-  }
-  for (let i = 0; i < 16; i++) {
-    NIBBLE["0123456789abcdef".charCodeAt(i)] = i;
-    NIBBLE["0123456789ABCDEF".charCodeAt(i)] = i;
-  }
-}
-var UTF8 = new TextDecoder("utf-8", { fatal: true });
-var isControl = (c) => c < 32 ? c !== 9 && c !== 10 && c !== 13 : c >= 127 && c <= 159;
-function utf8Step(b, owed) {
-  if (owed > 0) return b >= 128 && b <= 191 ? owed - 1 : -1;
-  if (b < 128) return isControl(b) ? -1 : 0;
-  return b >= 194 && b <= 223 ? 1 : b >= 224 && b <= 239 ? 2 : b >= 240 && b <= 244 ? 3 : -1;
-}
-function hexIsText(text, start, end) {
-  let owed = 0;
-  for (let i = start; i < end; i += 2) {
-    owed = utf8Step(NIBBLE[text.charCodeAt(i)] << 4 | NIBBLE[text.charCodeAt(i + 1)], owed);
-    if (owed < 0) return false;
-  }
-  return owed === 0;
-}
-function base64IsText(text, start, end) {
-  let owed = 0;
-  let acc = 0;
-  let bits = 0;
-  for (let i = start; i < end; i++) {
-    acc = (acc << 6 | SEXTET[text.charCodeAt(i)]) & 16383;
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      owed = utf8Step(acc >> bits & 255, owed);
-      if (owed < 0) return false;
-    }
-  }
-  return owed === 0;
-}
-var HAS_ESCAPE = 1;
-var NOT_HEX = 2;
-var BASE64_ONLY = 4;
-var BASE64URL_ONLY = 8;
-function decodeRun(text, start, end, pad, seen) {
-  const length = end - start;
-  let value;
-  let encoding;
-  if (seen & HAS_ESCAPE) {
-    const raw = text.slice(start, end);
-    try {
-      value = decodeURIComponent(raw);
-    } catch {
-      return void 0;
-    }
-    if (value === raw) return void 0;
-    encoding = "percent";
-  } else {
-    if (!(seen & NOT_HEX) && pad === 0 && length >= 16 && length % 2 === 0) {
-      if (!hexIsText(text, start, end)) return void 0;
-      encoding = "hex";
-    } else {
-      if (length < 12 || pad > 0 && length % 4 !== 0) return void 0;
-      if (seen & BASE64_ONLY && seen & BASE64URL_ONLY) return void 0;
-      const body = end - pad;
-      const rem = (body - start) % 4;
-      if (rem === 1 || rem > 1 && (SEXTET[text.charCodeAt(body - 1)] & (rem === 2 ? 15 : 3)) !== 0) return void 0;
-      if (!base64IsText(text, start, body)) return void 0;
-      encoding = seen & BASE64URL_ONLY ? "base64url" : "base64";
-    }
-    try {
-      value = UTF8.decode(Buffer.from(text.slice(start, end - pad), encoding));
-    } catch {
-      return void 0;
-    }
-  }
-  if (value.length < 8) return void 0;
-  for (let i = 0; i < value.length; i++) if (isControl(value.charCodeAt(i))) return void 0;
-  return { value, encoding };
-}
-function scan(text, cfg = {}) {
-  if (text.length === 0) return [];
-  if (cfg.sourcePath && (GLOBAL_PATHS.some((re) => re.test(cfg.sourcePath)) || isAllowedPath(cfg.sourcePath, cfg.allowlist))) return [];
-  const deadline = cfg.deadlineMs !== void 0 ? performance.now() + cfg.deadlineMs : Number.POSITIVE_INFINITY;
-  const plain2 = scanRaw(text, cfg, deadline);
-  const runs = [];
-  const pieces = [];
-  let length = 0;
-  const push = (piece) => {
-    pieces.push(piece);
-    length += piece.length;
-  };
-  const lineEndFrom = (from) => {
-    const nl = text.indexOf("\n", from);
-    return nl === -1 ? text.length : nl;
-  };
-  let line = 0;
-  let lineStart2 = 0;
-  let lineEnd = lineEndFrom(0);
-  let open2 = false;
-  let copied = 0;
-  const marked = text.includes("SECRETGATE_");
-  const isEscape = (i) => text.charCodeAt(i) === 37 && NIBBLE[text.charCodeAt(i + 1)] >= 0 && NIBBLE[text.charCodeAt(i + 2)] >= 0;
-  let runsSeen = 0;
-  for (let i = 0; i < text.length; ) {
-    const start = i;
-    let units = 0;
-    let seen = 0;
-    for (; ; ) {
-      const c = text.charCodeAt(i);
-      const cls = c < 128 ? RUN_CLASS[c] : 0;
-      if (cls !== 0) {
-        if (NIBBLE[c] < 0) seen |= NOT_HEX;
-        if (cls === 2) seen |= BASE64_ONLY;
-        else if (cls === 3) seen |= BASE64URL_ONLY;
-        i++;
-      } else if (c === 37 && isEscape(i)) {
-        seen |= HAS_ESCAPE;
-        i += 3;
-      } else break;
-      units++;
-    }
-    if (units === 0) {
-      i++;
-      continue;
-    }
-    let pad = 0;
-    while (pad < 2 && text.charCodeAt(i) === 61) {
-      pad++;
-      i++;
-    }
-    if (units < 8) continue;
-    if ((++runsSeen & 255) === 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
-    if (marked && alreadyRedacted(text.slice(start, i))) continue;
-    const decoded = decodeRun(text, start, i, pad, seen);
-    if (decoded === void 0 || isAllowedValue(text.slice(start, i), cfg.allowlist)) continue;
-    const end = i;
-    if (start > lineEnd) {
-      if (open2) push(text.slice(copied, lineEnd));
-      open2 = false;
-      do {
-        lineStart2 = lineEnd + 1;
-        lineEnd = lineEndFrom(lineStart2);
-        line++;
-      } while (start > lineEnd);
-    }
-    if (!open2) {
-      if (length > 0) push("\n");
-      open2 = true;
-      copied = lineStart2;
-    }
-    push(text.slice(copied, start));
-    runs.push({ from: length, to: length + decoded.value.length, start, end, line, encoding: decoded.encoding });
-    push(decoded.value);
-    copied = end;
-  }
-  if (runs.length === 0) return plain2;
-  if (open2) push(text.slice(copied, lineEnd));
-  const decodedFindings = scanRaw(pieces.join(""), { ...cfg, pragmas: false }, deadline, false);
-  const best = new Array(runs.length);
-  for (const f of decodedFindings) {
-    let lo = 0;
-    let hi = runs.length - 1;
-    while (lo < hi) {
-      const mid = lo + hi + 1 >> 1;
-      if (runs[mid].from <= f.start) lo = mid;
-      else hi = mid - 1;
-    }
-    const r = runs[lo];
-    if (f.start < r.from || f.end > r.to) continue;
-    const prev = best[lo];
-    const rank = prev === void 0 ? 1 : specificity(f.ruleId) - specificity(prev.ruleId) || f.end - f.start - (prev.end - prev.start);
-    if (rank > 0) best[lo] = f;
-  }
-  let pragmaLines;
-  const mapped = [];
-  let p = 0;
-  for (let i = 0; i < runs.length; i++) {
-    const f = best[i];
-    if (f === void 0) continue;
-    const r = runs[i];
-    if (cfg.pragmas !== false && (pragmaLines ??= pragmaAllowedLines(text)).has(r.line)) continue;
-    while (p < plain2.length && plain2[p].end <= r.start) p++;
-    if (p < plain2.length && plain2[p].start <= r.start && r.end <= plain2[p].end) continue;
-    const original = text.slice(r.start, r.end);
-    mapped.push({ ruleId: f.ruleId, match: original, secret: original, start: r.start, end: r.end, entropy: f.entropy, line: r.line, encoding: r.encoding });
-  }
-  return mapped.length === 0 ? plain2 : dedupe([...plain2, ...mapped], text);
-}
+// src/cli.ts
+init_scanner2();
 
 // src/history/agents.ts
 init_config2();
@@ -16178,10 +17101,10 @@ import { spawn as spawn2 } from "child_process";
 import { createHash as createHash4, randomBytes as randomBytes3 } from "crypto";
 import {
   closeSync as closeSync5,
-  existsSync as existsSync5,
+  existsSync as existsSync6,
   constants as fsConstants,
   fstatSync as fstatSync3,
-  lstatSync as lstatSync3,
+  lstatSync as lstatSync4,
   lutimesSync,
   mkdirSync as mkdirSync7,
   openSync as openSync5,
@@ -16198,190 +17121,15 @@ import { homedir as homedir8, hostname } from "os";
 import { basename as basename6, dirname as dirname7, isAbsolute as isAbsolute5, join as join11, relative as relative4, resolve as resolve7, sep as sep4 } from "path";
 
 // src/history/scrub.ts
+init_scanner2();
+init_fs_atomic();
+init_redact();
+init_placeholder();
+init_vault();
 import * as nodeBuffer from "buffer";
 import { createHash as createHash3 } from "crypto";
 import { closeSync as closeSync4, fstatSync as fstatSync2, ftruncateSync, mkdirSync as mkdirSync6, openSync as openSync4, readFileSync as readFileSync8, readSync, realpathSync as realpathSync4, statSync as statSync6, writeSync as writeSync2 } from "fs";
 import { dirname as dirname6, join as join10 } from "path";
-init_fs_atomic();
-
-// src/redact.ts
-init_placeholder();
-var MAX_ROUNDS = 3;
-var RedactionUnsettledError = class extends Error {
-  constructor() {
-    super(`redaction did not settle in ${MAX_ROUNDS} rounds`);
-    this.name = "RedactionUnsettledError";
-  }
-};
-function expandCopies(text, detected, seeds = detected, budget = () => {
-}) {
-  const unique = /* @__PURE__ */ new Map();
-  for (const f of seeds) {
-    for (const secret of [f.secret, f.secret.replace(/[.,;:!?]+$/, "")]) {
-      if (secret.length >= 6 && !unique.has(secret)) unique.set(secret, { ...f, secret });
-    }
-  }
-  if (!unique.size) return [...detected];
-  const ordered = [...detected].sort((a, b) => a.start - b.start);
-  const excluded = [...ordered, ...Array.from(text.matchAll(PLACEHOLDER_RE), (m) => ({ start: m.index, end: m.index + m[0].length }))].sort(
-    (a, b) => a.start - b.start
-  );
-  const prefixes = /* @__PURE__ */ new Map();
-  for (const secret of unique.keys()) {
-    budget();
-    const prefix2 = secret.slice(0, 6);
-    const lengths = prefixes.get(prefix2);
-    if (!lengths) prefixes.set(prefix2, [secret.length]);
-    else if (!lengths.includes(secret.length)) lengths.push(secret.length);
-  }
-  for (const lengths of prefixes.values()) lengths.sort((a, b) => b - a);
-  const word = (pos) => /[A-Za-z0-9_]/.test(text[pos] ?? "");
-  const added = [];
-  let at = 0;
-  let line = 0;
-  let newline = text.indexOf("\n");
-  for (const span of [...excluded, { start: text.length, end: text.length }]) {
-    for (; at + 6 <= span.start; at++) {
-      if (word(at - 1)) continue;
-      budget();
-      const lengths = prefixes.get(text.slice(at, at + 6));
-      if (!lengths) continue;
-      for (const length of lengths) {
-        budget();
-        const end = at + length;
-        if (end > span.start || word(end)) continue;
-        const f = unique.get(text.slice(at, end));
-        if (!f) continue;
-        while (newline >= 0 && newline < at) {
-          line++;
-          newline = text.indexOf("\n", newline + 1);
-        }
-        added.push({ ...f, start: at, end, line, match: f.secret });
-        at = end - 1;
-        break;
-      }
-    }
-    at = Math.max(at, span.end);
-  }
-  budget();
-  return [...ordered, ...added].sort((a, b) => a.start - b.start);
-}
-function redactTextSafely(text, vault, source, cfg = {}) {
-  return redactText(text, vault, source, cfg, void 0, true);
-}
-function redactText(text, vault, source, cfg = {}, extra, protectCopies = false) {
-  let deadline = cfg.deadlineMs !== void 0 ? performance.now() + cfg.deadlineMs : void 0;
-  const scanNow = (t) => scan(t, { ...cfg, pragmas: cfg.pragmas ?? false, ...deadline !== void 0 ? { deadlineMs: deadline - performance.now() } : {} });
-  const ruleFindings = scanNow(text);
-  let findings = ruleFindings;
-  if (extra) {
-    const t0 = performance.now();
-    let proposed = [];
-    try {
-      proposed = extra(text, ruleFindings);
-    } catch {
-    }
-    const added = proposed.filter((x) => x.end > x.start && !ruleFindings.some((f) => f.start < x.end && x.start < f.end));
-    if (deadline !== void 0) deadline += performance.now() - t0;
-    const disjoint = [];
-    for (const x of [...added].sort((a, b) => a.start - b.start)) if (disjoint.every((d) => x.start >= d.end || x.end <= d.start)) disjoint.push(x);
-    if (disjoint.length > 0) findings = [...ruleFindings, ...disjoint].sort((a, b) => a.start - b.start);
-  }
-  const expand = (t, detected) => expandCopies(t, detected, detected, () => {
-    if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
-  });
-  findings = expand(text, findings);
-  if (findings.length === 0) return { text, findings, replaced: [] };
-  const replaced = [];
-  const known = /* @__PURE__ */ new Map();
-  let current = text;
-  let found = findings;
-  for (let round = 0; found.length > 0 && round < MAX_ROUNDS; round++) {
-    const ordered = [...found].sort((a, b) => a.start - b.start);
-    const placeholders = vault.recordSecrets(ordered.map((f) => ({ secret: f.secret, ruleId: f.ruleId, source })));
-    const pieces = [];
-    let at = 0;
-    ordered.forEach((f, i) => {
-      pieces.push(current.slice(at, f.start), placeholders[i]);
-      at = f.end;
-      replaced.push({ placeholder: placeholders[i], ruleId: f.ruleId });
-      if (protectCopies && f.secret.length >= 6) known.set(f.secret, placeholders[i]);
-    });
-    pieces.push(current.slice(at));
-    current = pieces.join("");
-    found = expand(current, scanNow(current));
-  }
-  if (found.length > 0) throw new RedactionUnsettledError();
-  if (protectCopies) {
-    const checkBudget = () => {
-      if (deadline !== void 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs ?? 0);
-    };
-    for (const [secret, placeholder] of [...known].sort(([a], [b]) => b.length - a.length)) {
-      checkBudget();
-      if (!current.includes(secret)) continue;
-      const parts = [];
-      let at = 0;
-      for (const m of current.matchAll(PLACEHOLDER_RE)) {
-        parts.push(
-          current.slice(at, m.index).replaceAll(secret, () => placeholder),
-          m[0]
-        );
-        at = m.index + m[0].length;
-      }
-      parts.push(current.slice(at).replaceAll(secret, () => placeholder));
-      current = parts.join("");
-    }
-    const protectedSpans = [...current.matchAll(PLACEHOLDER_RE)];
-    for (const secret of known.keys()) {
-      checkBudget();
-      let at = current.indexOf(secret);
-      let i = 0;
-      while (at !== -1) {
-        checkBudget();
-        while (protectedSpans[i] && protectedSpans[i].index + protectedSpans[i][0].length <= at) i++;
-        const span = protectedSpans[i];
-        if (!span || span.index > at || span.index + span[0].length < at + secret.length) throw new RedactionUnsettledError();
-        at = current.indexOf(secret, at + 1);
-      }
-    }
-    if (scanNow(current).length) throw new RedactionUnsettledError();
-  }
-  return { text: current, findings, replaced };
-}
-function redactReason(prompt, reason, vault, deadlineMs) {
-  const whole = redactTextSafely(prompt, vault, "prompt:reason", { deadlineMs });
-  const rendered = redactText(reason, vault, "prompt:reason", { deadlineMs }, (text, found) => expandCopies(text, found, whole.findings)).text;
-  if (whole.findings.some((f) => rendered.includes(f.secret)))
-    return "secretgate: scope or sensitive-path block; prompt blocked or attachment was removed (credential-bearing details withheld)";
-  return rendered;
-}
-var MAX_NESTING = 4;
-function restorePlaceholders(text, vault) {
-  if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
-  const lookup = vault.lookup();
-  let restored = 0;
-  let out = text;
-  for (let depth = 0; depth < MAX_NESTING; depth++) {
-    const before = restored;
-    out = out.replace(PLACEHOLDER_RE, (match) => {
-      const hex = match.slice(PLACEHOLDER_PREFIX.length);
-      for (const len of PLACEHOLDER_LENGTHS) {
-        if (hex.length < len) continue;
-        const secret = lookup(PLACEHOLDER_PREFIX + hex.slice(0, len));
-        if (secret === void 0) continue;
-        restored++;
-        return secret + hex.slice(len);
-      }
-      return match;
-    });
-    if (restored === before || !out.includes(PLACEHOLDER_PREFIX)) break;
-  }
-  return { text: out, restored };
-}
-
-// src/history/scrub.ts
-init_placeholder();
-init_vault();
 var MIN_VALUE_BYTES = 8;
 var SLICE_BYTES = 64 * 1024;
 var SLICE_OVERLAP = 4 * 1024;
@@ -17371,18 +18119,18 @@ function undoHole(fd, seen, offset, n) {
 // src/history/agents.ts
 var HISTORY_AGENTS = ["claude-code", "codex", "opencode"];
 var BACKGROUND_SCRUB_BUDGET_MS = 1e4;
-function historyFiles(agent, env = process.env) {
-  const home = env.HOME || homedir8();
-  if (agent === "claude-code") return [join11(claudeConfigDir(env), "history.jsonl")];
-  if (agent === "codex") return [join11(env.CODEX_HOME || join11(home, ".codex"), "history.jsonl")];
-  const state = join11(env.XDG_STATE_HOME || join11(home, ".local", "state"), "opencode");
+function historyFiles(agent, env2 = process.env) {
+  const home = env2.HOME || homedir8();
+  if (agent === "claude-code") return [join11(claudeConfigDir(env2), "history.jsonl")];
+  if (agent === "codex") return [join11(env2.CODEX_HOME || join11(home, ".codex"), "history.jsonl")];
+  const state = join11(env2.XDG_STATE_HOME || join11(home, ".local", "state"), "opencode");
   return [join11(state, "prompt-history.jsonl"), join11(state, "prompt-stash.jsonl")];
 }
-var claudeConfigDir = (env) => env.CLAUDE_CONFIG_DIR || join11(env.HOME || homedir8(), ".claude");
-var claudeProjectsDir = (env = process.env) => join11(claudeConfigDir(env), "projects");
-var opencodeLogDir = (env = process.env) => join11(env.XDG_DATA_HOME || join11(env.HOME || homedir8(), ".local", "share"), "opencode", "log");
+var claudeConfigDir = (env2) => env2.CLAUDE_CONFIG_DIR || join11(env2.HOME || homedir8(), ".claude");
+var claudeProjectsDir = (env2 = process.env) => join11(claudeConfigDir(env2), "projects");
+var opencodeLogDir = (env2 = process.env) => join11(env2.XDG_DATA_HOME || join11(env2.HOME || homedir8(), ".local", "share"), "opencode", "log");
 var TRANSCRIPT_DEPTH = 4;
-function claudeTranscripts(env = process.env) {
+function claudeTranscripts(env2 = process.env) {
   const out = [];
   const walk = (dir, depth) => {
     let entries;
@@ -17398,11 +18146,11 @@ function claudeTranscripts(env = process.env) {
       } else if (e.isFile() && e.name.endsWith(".jsonl")) out.push(path);
     }
   };
-  walk(claudeProjectsDir(env), 1);
+  walk(claudeProjectsDir(env2), 1);
   return out.sort();
 }
-function opencodeLogs(env = process.env) {
-  const dir = opencodeLogDir(env);
+function opencodeLogs(env2 = process.env) {
+  const dir = opencodeLogDir(env2);
   let names;
   try {
     names = readdirSync3(dir);
@@ -17414,24 +18162,24 @@ function opencodeLogs(env = process.env) {
     if (!name.endsWith(".log")) continue;
     const path = join11(dir, name);
     try {
-      const st = lstatSync3(path);
+      const st = lstatSync4(path);
       if (st.isFile()) logs.push({ path, mtime: st.mtimeMs });
     } catch {
     }
   }
   return logs.sort((a, b) => b.mtime - a.mtime || (a.path < b.path ? -1 : 1)).map((l) => l.path);
 }
-function historyScrubDisabled(env = process.env) {
-  const raw = (env.SECRETGATE_NO_HISTORY_SCRUB ?? "").trim().toLowerCase();
+function historyScrubDisabled(env2 = process.env) {
+  const raw = (env2.SECRETGATE_NO_HISTORY_SCRUB ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
-function targetsOf(agents, env = process.env, scope = "background") {
+function targetsOf(agents, env2 = process.env, scope = "background") {
   return agents.flatMap((agent) => {
-    const history = historyFiles(agent, env).map((path) => ({ agent, path }));
+    const history = historyFiles(agent, env2).map((path) => ({ agent, path }));
     if (agent === "claude-code" && scope === "all")
-      return [...history, ...claudeTranscripts(env).map((path) => ({ agent, path, kind: "transcript" }))];
+      return [...history, ...claudeTranscripts(env2).map((path) => ({ agent, path, kind: "transcript" }))];
     if (agent === "opencode") {
-      const logs = opencodeLogs(env);
+      const logs = opencodeLogs(env2);
       return [...history, ...(scope === "all" ? logs : logs.slice(0, 1)).map((path) => ({ agent, path, kind: "log" }))];
     }
     return history;
@@ -17467,7 +18215,7 @@ var UntrustedRefused = class extends Error {
 };
 var isLink = (path) => {
   try {
-    return lstatSync3(path).isSymbolicLink();
+    return lstatSync4(path).isSymbolicLink();
   } catch {
     return false;
   }
@@ -17482,13 +18230,13 @@ function trustedDir(dir, what) {
   } catch (err) {
     if (err.code !== "EEXIST") throw err;
   }
-  const st = lstatSync3(dir);
+  const st = lstatSync4(dir);
   if (st.isSymbolicLink()) throw new SymlinkRefused(what);
   if (!st.isDirectory()) throw new Error(`the scrub ${what} is not a directory`);
   checkOwned(st, what);
 }
 function openScrubDir(home) {
-  mkdirSync7(home, { recursive: true, mode: 448 });
+  if (!homeExists(home)) throw new HomeGone(home);
   const dir = scrubLockDir(home);
   trustedDir(dir, "directory");
   return dir;
@@ -17516,6 +18264,55 @@ var pidAlive = (pid) => {
     return err.code === "EPERM";
   }
 };
+var HomeGone = class extends Error {
+  constructor(home) {
+    super(`secretgate's home (${home}) is gone`);
+    this.name = "HomeGone";
+  }
+};
+var homeExists = (home) => {
+  try {
+    return statSync7(home).isDirectory();
+  } catch {
+    return false;
+  }
+};
+function makeHome(home) {
+  mkdirSync7(home, { recursive: true, mode: 448 });
+}
+var TOMBSTONE_MAX_MS2 = 60 * 6e4;
+var uninstallTombstone = (home = defaultVaultHome()) => `${home.replace(/[\\/]+$/, "")}.uninstalling`;
+function uninstalling(home = defaultVaultHome()) {
+  const path = uninstallTombstone(home);
+  let st;
+  try {
+    st = lstatSync4(path);
+  } catch {
+    return false;
+  }
+  if (Date.now() - st.mtimeMs > TOMBSTONE_MAX_MS2) return false;
+  if (!st.isFile()) return true;
+  const holder = lockHolder(path);
+  return !(holder && holder.host === hostname() && !pidAlive(holder.pid));
+}
+function scrubMayWrite(home = defaultVaultHome()) {
+  return homeExists(home) && !uninstalling(home);
+}
+function scrubLockFresh(path) {
+  try {
+    const st = lstatSync4(path);
+    return st.isFile() && Date.now() - st.mtimeMs <= LOCK_STALE_MS2;
+  } catch {
+    return false;
+  }
+}
+function scrubLockHolder(path) {
+  try {
+    return lockHolder(path);
+  } catch {
+    return void 0;
+  }
+}
 function lockHolder(path) {
   let fd;
   try {
@@ -17560,7 +18357,7 @@ function tryLock(home, path = lockPath(home)) {
       if (err.code !== "EEXIST") throw err;
       let st;
       try {
-        st = lstatSync3(path);
+        st = lstatSync4(path);
       } catch {
         continue;
       }
@@ -17593,7 +18390,7 @@ function touchLock(home, path = lockPath(home)) {
 }
 function lockHeld(path) {
   try {
-    const st = lstatSync3(path);
+    const st = lstatSync4(path);
     if (st.isSymbolicLink()) return false;
     return !isStale(path, st.mtimeMs);
   } catch {
@@ -17602,7 +18399,7 @@ function lockHeld(path) {
 }
 function stillAt(path, fd) {
   try {
-    const now = lstatSync3(path);
+    const now = lstatSync4(path);
     const open2 = fstatSync3(fd);
     return now.ino === open2.ino && now.dev === open2.dev;
   } catch {
@@ -17645,7 +18442,7 @@ function historyAt(path, name) {
   for (let hop = 0; ; hop++) {
     let st;
     try {
-      st = lstatSync3(at);
+      st = lstatSync4(at);
     } catch {
       return false;
     }
@@ -17666,17 +18463,17 @@ function historyAt(path, name) {
     return false;
   }
 }
-function transcriptTarget(path, env = process.env) {
+function transcriptTarget(path, env2 = process.env) {
   if (!entryPath(path) || !basename6(path).endsWith(".jsonl")) return void 0;
   if (isLink(path) && resolved(path) === void 0) return void 0;
   const file = resolvedAhead(path);
-  const root = resolvedAhead(claudeProjectsDir(env));
+  const root = resolvedAhead(claudeProjectsDir(env2));
   return file && root && inside(file, root) ? { agent: "claude-code", path, kind: "transcript" } : void 0;
 }
-function queuedTarget(path, env = process.env) {
+function queuedTarget(path, env2 = process.env) {
   if (!entryPath(path)) return void 0;
   const name = basename6(path);
-  const transcript = transcriptTarget(path, env);
+  const transcript = transcriptTarget(path, env2);
   if (transcript) return transcript;
   if (HISTORY_BASENAMES.has(name)) {
     if (!historyAt(path, name)) return void 0;
@@ -17684,13 +18481,13 @@ function queuedTarget(path, env = process.env) {
   }
   if (name.endsWith(".log")) {
     const file = resolved(path);
-    const root = resolved(opencodeLogDir(env));
+    const root = resolved(opencodeLogDir(env2));
     return file && root && dirname7(file) === root ? { agent: "opencode", path, kind: "log" } : void 0;
   }
   return void 0;
 }
 var countEntries = (dir) => readdirSync3(dir).filter((n) => ENTRY.test(n)).length;
-function queue(targets, home, env) {
+function queue(targets, home, env2) {
   const dir = openQueueDir(home);
   const names = new Set(readdirSync3(dir).filter((n) => ENTRY.test(n)));
   const dropped = [];
@@ -17699,8 +18496,8 @@ function queue(targets, home, env) {
     const { path } = target;
     if (seen.has(path)) continue;
     seen.add(path);
-    if (!queuedTarget(path, env)) {
-      if ((target.kind ?? "history") === "history" && !existsSync5(path)) continue;
+    if (!queuedTarget(path, env2)) {
+      if ((target.kind ?? "history") === "history" && !existsSync6(path)) continue;
       dropped.push(target);
       continue;
     }
@@ -17730,7 +18527,7 @@ function queue(targets, home, env) {
     }
     if (!existed && countEntries(dir) > QUEUE_CAP) {
       try {
-        const now = lstatSync3(entry);
+        const now = lstatSync4(entry);
         if (!now.isSymbolicLink() && now.ino === ino) {
           unlinkSync2(entry);
           dropped.push(target);
@@ -17775,7 +18572,7 @@ function readEntry(file) {
     closeSync5(fd);
   }
 }
-function readQueue(home, stuck, env) {
+function readQueue(home, stuck, env2) {
   const dir = openQueueDir(home);
   const out = [];
   for (const name of readdirSync3(dir)) {
@@ -17783,14 +18580,14 @@ function readQueue(home, stuck, env) {
     const file = join11(dir, name);
     if (!ENTRY.test(name)) {
       try {
-        if (name.startsWith(".") && Date.now() - lstatSync3(file).mtimeMs > LOCK_STALE_MS2 && !drop(file)) stuck.add(name);
+        if (name.startsWith(".") && Date.now() - lstatSync4(file).mtimeMs > LOCK_STALE_MS2 && !drop(file)) stuck.add(name);
       } catch {
       }
       continue;
     }
     const entry = readEntry(file);
     if (entry === void 0) continue;
-    const target = entry === "drop" ? void 0 : queuedTarget(entry.text, env);
+    const target = entry === "drop" ? void 0 : queuedTarget(entry.text, env2);
     if (entry === "drop" || !target || entryName(entry.text) !== name) {
       if (!drop(file)) stuck.add(name);
       continue;
@@ -17801,7 +18598,7 @@ function readQueue(home, stuck, env) {
 }
 function release(entry, stuck) {
   try {
-    const now = lstatSync3(entry.file);
+    const now = lstatSync4(entry.file);
     if (now.isSymbolicLink() || now.ino !== entry.ino || now.dev !== entry.dev) return;
     const again = readEntry(entry.file);
     if (again === "drop" || again?.text !== entry.path) return;
@@ -17810,9 +18607,9 @@ function release(entry, stuck) {
   }
   if (!drop(entry.file)) stuck.add(entry.name);
 }
-function queueHasWork(home, stuck, env) {
+function queueHasWork(home, stuck, env2) {
   try {
-    return readQueue(home, stuck, env).length > 0;
+    return readQueue(home, stuck, env2).length > 0;
   } catch {
     return false;
   }
@@ -17918,15 +18715,15 @@ function* passOver(targets, opts, deadlines, sliced, home) {
   const results = byGroup.flat();
   return results.map((r, i) => ({ agent: targets[i].agent, kind: targets[i].kind ?? "history", ...r }));
 }
-function scrubHistory(agents, opts = {}, env = process.env) {
-  return scrubTargets(targetsOf(agents, env, opts.scope), { env, ...opts });
+function scrubHistory(agents, opts = {}, env2 = process.env) {
+  return scrubTargets(targetsOf(agents, env2, opts.scope), { env: env2, ...opts });
 }
 function scrubTargets(targets, opts = {}) {
   return runSteps(scrubTargetsSteps(targets, opts, false));
 }
 function* scrubTargetsSteps(targets, opts, sliced) {
   const home = opts.home ?? defaultVaultHome();
-  const env = opts.env ?? process.env;
+  const env2 = opts.env ?? process.env;
   const now = performance.now();
   const deadlines = {
     detect: opts.budgetMs === void 0 ? void 0 : now + opts.budgetMs,
@@ -17937,6 +18734,10 @@ function* scrubTargetsSteps(targets, opts, sliced) {
     const results2 = yield* passOver(targets, opts, deadlines, sliced, home);
     return { status: vaultError(results2) ? "unreadable-vault" : "done", results: results2 };
   }
+  const nothing = { status: "done", results: [] };
+  if (uninstalling(home)) return nothing;
+  if (opts.wait) makeHome(home);
+  else if (!homeExists(home)) return nothing;
   let fd = tryLock(home);
   if (fd === void 0 && opts.wait && !sliced && !heldLocks.has(lockPath(home))) {
     const until2 = Date.now() + LOCK_WAIT_MS2;
@@ -17947,7 +18748,7 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   }
   let own = [...targets];
   if (fd === void 0) {
-    const dropped = queue(targets, home, env);
+    const dropped = queue(targets, home, env2);
     fd = tryLock(home);
     if (fd === void 0) return { status: dropped.length > 0 ? "dropped" : "queued", results: [] };
     own = dropped;
@@ -17962,13 +18763,17 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   for (; ; ) {
     try {
       for (; ; ) {
-        const entries = readQueue(home, stuck, env);
+        const entries = readQueue(home, stuck, env2);
         const batch = union(
           own,
           entries.map((e) => e.target)
         );
         own = [];
         if (batch.length === 0) break;
+        if (!scrubMayWrite(home)) {
+          stop = true;
+          break;
+        }
         opts.beforePass?.();
         const pass = yield* passOver(batch, first ? opts : { ...opts, full: false }, deadlines, sliced, home);
         first = false;
@@ -17997,13 +18802,13 @@ function* scrubTargetsSteps(targets, opts, sliced) {
     } finally {
       unlock(fd, home);
     }
-    if (over() || !queueHasWork(home, stuck, env)) break;
+    if (over() || !queueHasWork(home, stuck, env2)) break;
     fd = tryLock(home);
     if (fd === void 0) break;
   }
   const all = [...results.values()];
   if (unreadable) return { status: "unreadable-vault", results: all };
-  if (all.some((r) => r.status === "scanned")) {
+  if (all.some((r) => r.status === "scanned") && scrubMayWrite(home)) {
     try {
       recordScrubPass(
         all.reduce((n, r) => n + r.secrets, 0),
@@ -18016,11 +18821,11 @@ function* scrubTargetsSteps(targets, opts, sliced) {
 }
 var AUTO_PASS_FLAG = "--background";
 var AUTO_PASS_ALIAS = "--auto";
-var spawnDetached = (cwd, env) => {
+var spawnDetached = (cwd, env2) => {
   const self = childInvocation();
   const child = spawn2(self.file, [...self.args, "scrub-history", AUTO_PASS_FLAG], {
-    ...cwd && existsSync5(cwd) ? { cwd } : {},
-    env,
+    ...cwd && existsSync6(cwd) ? { cwd } : {},
+    env: env2,
     detached: true,
     stdio: "ignore",
     windowsHide: true
@@ -18030,20 +18835,21 @@ var spawnDetached = (cwd, env) => {
   child.unref();
 };
 var spawner = spawnDetached;
-function requestBackgroundScrub(cwd, env = process.env, extra = []) {
-  if (historyScrubDisabled(env)) return;
+function requestBackgroundScrub(cwd, env2 = process.env, extra = []) {
+  if (historyScrubDisabled(env2)) return;
+  if (!scrubMayWrite(defaultVaultHome())) return;
   try {
-    const targets = extra.map((path) => transcriptTarget(path, env)).filter((t) => t !== void 0);
-    if (targets.length > 0) queue(targets, defaultVaultHome(), env);
+    const targets = extra.map((path) => transcriptTarget(path, env2)).filter((t) => t !== void 0);
+    if (targets.length > 0) queue(targets, defaultVaultHome(), env2);
   } catch {
   }
   try {
-    spawner(cwd, env);
+    spawner(cwd, env2);
   } catch {
   }
 }
 function backgroundScrub() {
-  if (historyScrubDisabled()) return { status: "done", results: [] };
+  if (historyScrubDisabled() || !scrubMayWrite(defaultVaultHome())) return { status: "done", results: [] };
   return scrubHistory(HISTORY_AGENTS, { budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
 }
 function agentsOfCommand(command) {
@@ -18060,13 +18866,13 @@ init_fs_atomic();
 init_self();
 init_vault();
 import { spawn as spawn3 } from "child_process";
-import { closeSync as closeSync6, existsSync as existsSync6, constants as fsConstants2, fstatSync as fstatSync4, lstatSync as lstatSync4, openSync as openSync6, readSync as readSync3, unlinkSync as unlinkSync3 } from "fs";
+import { closeSync as closeSync6, existsSync as existsSync7, constants as fsConstants2, fstatSync as fstatSync4, lstatSync as lstatSync5, openSync as openSync6, readSync as readSync3, unlinkSync as unlinkSync3 } from "fs";
 import { homedir as homedir9, constants as osConstants, setPriority } from "os";
 import { join as join12 } from "path";
 var SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
 var SWEEP_FLAG = "--sweeper";
-function sweepSyncBytes(env = process.env) {
-  const raw = (env.SECRETGATE_SWEEP_SYNC_BYTES ?? "").trim();
+function sweepSyncBytes(env2 = process.env) {
+  const raw = (env2.SECRETGATE_SWEEP_SYNC_BYTES ?? "").trim();
   return /^\d+$/.test(raw) ? Number(raw) : SWEEP_SYNC_BYTES;
 }
 var UNIT_MS = 1e3;
@@ -18089,7 +18895,7 @@ function readSweepMarker(home = defaultVaultHome()) {
   const path = sweepMarkerPath(home);
   let fd;
   try {
-    if (lstatSync4(scrubLockDir(home)).isSymbolicLink()) return void 0;
+    if (lstatSync5(scrubLockDir(home)).isSymbolicLink()) return void 0;
     fd = openSync6(path, fsConstants2.O_RDONLY | NOFOLLOW2);
   } catch {
     return void 0;
@@ -18153,12 +18959,12 @@ function clearSweepMarker(home = defaultVaultHome()) {
   }
 }
 var sweeperRunning = (home = defaultVaultHome()) => lockHeld(sweeperLockPath(home));
-var spawnSweeperProcess = (env) => {
+var spawnSweeperProcess = (env2) => {
   const self = childInvocation();
-  const cwd = env.HOME || homedir9();
+  const cwd = env2.HOME || homedir9();
   const child = spawn3(self.file, [...self.args, "scrub-history", SWEEP_FLAG], {
-    ...existsSync6(cwd) ? { cwd } : {},
-    env,
+    ...existsSync7(cwd) ? { cwd } : {},
+    env: env2,
     detached: true,
     stdio: "ignore",
     windowsHide: true
@@ -18168,22 +18974,23 @@ var spawnSweeperProcess = (env) => {
   child.unref();
 };
 var sweepSpawner = spawnSweeperProcess;
-function resumeSweep(env = process.env, home = defaultVaultHome()) {
+function resumeSweep(env2 = process.env, home = defaultVaultHome()) {
   try {
-    if (historyScrubDisabled(env) || !readSweepMarker(home) || sweeperRunning(home)) return false;
-    sweepSpawner(env);
+    if (historyScrubDisabled(env2) || !scrubMayWrite(home) || !readSweepMarker(home) || sweeperRunning(home)) return false;
+    sweepSpawner(env2);
     return true;
   } catch {
     return false;
   }
 }
-var transcriptBytes = (env = process.env) => claudeTranscripts(env).reduce((n, p) => n + sizeOf(p), 0);
+var transcriptBytes = (env2 = process.env) => claudeTranscripts(env2).reduce((n, p) => n + sizeOf(p), 0);
 function requestSweep(req = {}) {
-  const env = req.env ?? process.env;
+  const env2 = req.env ?? process.env;
   const home = req.home ?? defaultVaultHome();
+  makeHome(home);
   const transcripts = req.transcripts !== false;
-  const claudeConfigDir2 = env.CLAUDE_CONFIG_DIR || join12(env.HOME || homedir9(), ".claude");
-  const bytes = transcripts ? transcriptBytes(env) : 0;
+  const claudeConfigDir2 = env2.CLAUDE_CONFIG_DIR || join12(env2.HOME || homedir9(), ".claude");
+  const bytes = transcripts ? transcriptBytes(env2) : 0;
   const pending = readSweepMarker(home);
   if (pending) {
     const agents = [.../* @__PURE__ */ new Set([...pending.agents ?? [], ...req.agents ?? []])];
@@ -18211,31 +19018,31 @@ function requestSweep(req = {}) {
   let started = false;
   if (!sweeperRunning(home))
     try {
-      sweepSpawner(env);
+      sweepSpawner(env2);
       started = true;
     } catch {
     }
   return { bytes, pending: pending !== void 0, started };
 }
-function initialScrub(agents, env = process.env, onSync, home = defaultVaultHome()) {
+function initialScrub(agents, env2 = process.env, onSync, home = defaultVaultHome()) {
   const claude = agents.includes("claude-code");
-  const bytes = claude ? transcriptBytes(env) : 0;
-  const sync = bytes <= sweepSyncBytes(env);
+  const bytes = claude ? transcriptBytes(env2) : 0;
+  const sync = bytes <= sweepSyncBytes(env2);
   if (claude && sync) onSync?.(bytes);
-  const targets = targetsOf(agents, env, "all").filter((t) => sync || t.kind !== "transcript");
-  const outcome = scrubTargets(targets, { env, full: true, wait: true });
+  const targets = targetsOf(agents, env2, "all").filter((t) => sync || t.kind !== "transcript");
+  const outcome = scrubTargets(targets, { env: env2, full: true, wait: true });
   if (outcome.status === "unreadable-vault") return { outcome };
   if (!claude) {
-    resumeSweep(env, home);
+    resumeSweep(env2, home);
     return { outcome };
   }
   if (sync) {
     const pending = readSweepMarker(home);
     if (outcome.status === "done" && pending && (pending.agents ?? []).every((a) => agents.includes(a))) clearSweepMarker(home);
-    else resumeSweep(env, home);
+    else resumeSweep(env2, home);
     return { outcome };
   }
-  requestSweep({ env, home });
+  requestSweep({ env: env2, home });
   return { outcome, background: bytes };
 }
 function lowerPriority() {
@@ -18249,9 +19056,11 @@ function runSweeper(opts = {}) {
   const lockPath2 = sweeperLockPath(home);
   if (opts.lowPriority !== false) lowerPriority();
   if (!readSweepMarker(home)) return "idle";
+  if (!scrubMayWrite(home)) return "uninstalling";
   const held = tryLock(home, lockPath2);
   if (held === void 0) return "busy";
   try {
+    if (!scrubMayWrite(home)) return "uninstalling";
     return sweep(home, lockPath2, opts);
   } finally {
     unlock(held, home, lockPath2);
@@ -18261,9 +19070,9 @@ function sweep(home, lockPath2, opts) {
   const first = readSweepMarker(home);
   if (!first) return "idle";
   const { requestedAt } = first;
-  const env = { ...opts.env ?? process.env, CLAUDE_CONFIG_DIR: first.claudeConfigDir };
+  const env2 = { ...opts.env ?? process.env, CLAUDE_CONFIG_DIR: first.claudeConfigDir };
   const allowlist = loadUserAllowlist(home);
-  const files = first.transcripts ? claudeTranscripts(env) : [];
+  const files = first.transcripts ? claudeTranscripts(env2) : [];
   const sizes = new Map(files.map((f) => [f, sizeOf(f)]));
   const all = files.reduce((n, f) => n + sizes.get(f), 0);
   updateSweepMarker(home, requestedAt, (m) => {
@@ -18274,19 +19083,21 @@ function sweep(home, lockPath2, opts) {
   let units = 0;
   let stall = 1;
   for (; ; ) {
+    if (!scrubMayWrite(home)) return "uninstalling";
     touchLock(home, lockPath2);
     if (!readSweepMarker(home)) return "cleared";
-    drainQueue(home, env, allowlist);
+    drainQueue(home, env2, allowlist);
     const marker = readSweepMarker(home);
     if (!marker || marker.requestedAt !== requestedAt) return "cleared";
-    const unit = nextUnit(marker, files, sizes, budget, env, home);
+    const unit = nextUnit(marker, files, sizes, budget, env2, home);
     if (!unit) return finish(home, lockPath2, requestedAt, first.transcripts ? { bytes: all, files: files.length } : void 0) ? "done" : "cleared";
     if (opts.maxUnits !== void 0 && units >= opts.maxUnits) return "stopped";
     const fd = waitForScrubLock(home, lockPath2, requestedAt);
-    if (fd === void 0) return "cleared";
+    if (fd === void 0) return scrubMayWrite(home) ? "cleared" : "uninstalling";
     const t0 = performance.now();
     let results;
     try {
+      if (!scrubMayWrite(home)) return "uninstalling";
       if (readSweepMarker(home)?.requestedAt !== requestedAt) return "cleared";
       const ms = unitMs * stall;
       const deadlines = unit.kind === "histories" ? { detect: void 0, mask: void 0 } : { detect: t0 + ms, mask: t0 + Math.round(ms * 1.5) };
@@ -18310,14 +19121,15 @@ function sweep(home, lockPath2, opts) {
     sleep(opts.gapMs ?? UNIT_GAP_MS);
   }
 }
-function drainQueue(home, env, allowlist) {
+function drainQueue(home, env2, allowlist) {
   try {
-    if (queueHasWork(home, /* @__PURE__ */ new Set(), env)) scrubTargets([], { home, env, allowlist, budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
+    if (queueHasWork(home, /* @__PURE__ */ new Set(), env2)) scrubTargets([], { home, env: env2, allowlist, budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
   } catch {
   }
 }
 function waitForScrubLock(home, lockPath2, requestedAt) {
   for (; ; ) {
+    if (!scrubMayWrite(home)) return void 0;
     const fd = tryLock(home);
     if (fd !== void 0) return fd;
     if (readSweepMarker(home)?.requestedAt !== requestedAt) return void 0;
@@ -18325,9 +19137,9 @@ function waitForScrubLock(home, lockPath2, requestedAt) {
     sleep(LOCK_POLL_MS);
   }
 }
-function nextUnit(m, files, sizes, budget, env, home) {
+function nextUnit(m, files, sizes, budget, env2, home) {
   if (m.agents && m.agents.length > 0 && !m.historiesDone) {
-    const targets = targetsOf(m.agents, env, "all").filter((t) => t.kind !== "transcript");
+    const targets = targetsOf(m.agents, env2, "all").filter((t) => t.kind !== "transcript");
     return { targets, full: true, kind: "histories" };
   }
   const transcript = (path) => ({ agent: "claude-code", path, kind: "transcript" });
@@ -18391,7 +19203,7 @@ function finish(home, lockPath2, requestedAt, transcripts) {
   if (fd === void 0) return false;
   try {
     const m = readSweepMarker(home);
-    if (!m || m.requestedAt !== requestedAt) return false;
+    if (!m || m.requestedAt !== requestedAt || !scrubMayWrite(home)) return false;
     try {
       const statePath2 = join12(home, "scrub-state.json");
       if (transcripts) recordSweep({ ...transcripts, secrets: m.secrets }, statePath2);
@@ -18431,6 +19243,9 @@ function formatBytes(n) {
 
 // src/hooks/claude-code.ts
 init_config2();
+import { existsSync as existsSync8, readFileSync as readFileSync13, rmSync as rmSync8, statSync as statSync9 } from "fs";
+import { join as join17 } from "path";
+init_scanner2();
 
 // src/pending-prompt.ts
 init_fs_atomic();
@@ -18447,18 +19262,27 @@ import { dirname as dirname8, join as join13 } from "path";
 function signalPath(id) {
   return id && /^[a-f0-9]{32}$/.test(id) ? join13(defaultVaultHome(), "run", id) : void 0;
 }
-function signalPendingPrompt(session, id = process.env.SECRETGATE_RUN_ID) {
+function signalPendingPrompt(session, id = process.env.SECRETGATE_RUN_ID, composer) {
   const path = signalPath(id);
   if (!path) return false;
   try {
     mkdirSync8(dirname8(path), { recursive: true, mode: 448 });
-    writeFileAtomic(path, Date.now() + " " + createHash5("sha256").update(session).digest("hex"), 384);
+    const length = composer !== void 0 && Number.isSafeInteger(composer) && composer >= 0 ? " " + Math.min(composer, 999999999) : "";
+    writeFileAtomic(path, Date.now() + " " + createHash5("sha256").update(session).digest("hex") + length, 384);
     return true;
   } catch {
     return false;
   }
 }
-function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs = 150) {
+var ERASE_MARGIN = 64;
+var MAX_ERASE = 64 * 1024;
+function resendKeys(composer, erase) {
+  const count = erase && composer !== void 0 ? Math.min(composer + ERASE_MARGIN, MAX_ERASE) : 0;
+  return "" + "\x7F".repeat(count) + "go";
+}
+var SIGNAL_MAX_AGE_MS = 6e4;
+var RESEND_GAP_MS = 3e3;
+function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs = 150, { erase = false } = {}) {
   const path = signalPath(id);
   if (!path) throw new Error("invalid run id");
   const dir = dirname8(path);
@@ -18469,27 +19293,33 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
   let debounce;
   let submit;
   let entered = 0;
+  let enters = 0;
+  let typed = false;
+  let lastResend = 0;
+  let resentAt = -1;
   let injected = false;
   const cancel = () => {
     clearTimeout(debounce);
     clearTimeout(submit);
-    entered = 0;
     if (injected) {
       injected = false;
       send("\x7F\x7F");
     }
   };
+  const mayResend = () => !typed && (enters !== resentAt || Math.abs(Date.now() - lastResend) >= RESEND_GAP_MS);
   const check = () => {
     if (stopped) return;
     let identity;
     let timestamp;
+    let composer;
     try {
       const fd = openSync7(path, "r");
       try {
         const stamp = readFileSync9(fd, "utf8");
-        const parts = /^(\d{13}) ([a-f0-9]{64})$/.exec(stamp);
+        const parts = /^(\d{13}) ([a-f0-9]{64})(?: (\d{1,9}))?$/.exec(stamp);
         if (!parts || parts[0] !== stamp) return;
         timestamp = Number(parts[1]);
+        composer = parts[3] === void 0 ? void 0 : Number(parts[3]);
         identity = stamp + ":" + fstatSync5(fd).ino;
       } finally {
         closeSync7(fd);
@@ -18499,13 +19329,15 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
     }
     if (identity === seen) return;
     seen = identity;
-    if (!entered || Date.now() - entered > 5e3 || timestamp <= entered || timestamp > Date.now()) return;
+    const now = Date.now();
+    if (timestamp <= entered || timestamp > now || now - timestamp > SIGNAL_MAX_AGE_MS || !mayResend()) return;
     clearTimeout(debounce);
     debounce = setTimeout(() => {
-      if (!entered || Date.now() - entered > 5e3) return;
-      entered = 0;
+      if (!mayResend()) return;
+      lastResend = Date.now();
+      resentAt = enters;
       injected = true;
-      send("go");
+      send(resendKeys(composer, erase));
       clearTimeout(submit);
       submit = setTimeout(() => {
         injected = false;
@@ -18523,7 +19355,11 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
   return {
     userInput(enter) {
       cancel();
-      if (enter) entered = Date.now();
+      if (enter) {
+        entered = Date.now();
+        enters++;
+        typed = false;
+      } else typed = true;
     },
     stop() {
       stopped = true;
@@ -18536,103 +19372,9 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
   };
 }
 
-// src/hooks/scan-budget.ts
-var SCAN_CAP = 2 * 1024 * 1024;
-var SCAN_DEADLINE_MS = 5e3;
-var deadlineOverride;
-function scanDeadlineMs() {
-  return deadlineOverride ?? SCAN_DEADLINE_MS;
-}
-function isBinaryField(key, value, parent) {
-  const media = ["image", "audio"].includes(parent.type ?? "");
-  if ((key === "data" || key === "base64") && media) return isAttachmentPayload(value, parent.mimeType ?? parent.mime);
-  if ((key === "url" || key === "uri") && typeof value === "string") {
-    const m = /^data:((?:image|audio)\/[^;,]*)(?:;[^;,]*)*;base64,/.exec(value);
-    return m !== null && isAttachmentPayload(value.slice(m[0].length), m[1]);
-  }
-  if (key === "content" && parent.encoding === "base64" && typeof parent.mime === "string" && /^(image|audio)\//.test(parent.mime))
-    return isAttachmentPayload(value, parent.mime);
-  return false;
-}
-var ascii = (text) => [...text].map((c) => c.charCodeAt(0));
-var SIGNATURES = [
-  [[0, [137, ...ascii("PNG\r\n"), 26, 10]]],
-  [[0, [255, 216, 255]]],
-  // JPEG
-  [[0, ascii("GIF87a")]],
-  [[0, ascii("GIF89a")]],
-  [
-    [0, ascii("RIFF")],
-    [8, ascii("WEBP")]
-  ],
-  [
-    [0, ascii("RIFF")],
-    [8, ascii("WAVE")]
-  ],
-  [
-    [0, ascii("FORM")],
-    [8, ascii("AIF")]
-  ],
-  [[0, [73, 73, 42, 0]]],
-  // TIFF
-  [[0, [77, 77, 0, 42]]],
-  [[4, ascii("ftyp")]],
-  // HEIC, AVIF, MP4, M4A
-  [[0, [0, 0, 1, 0]]],
-  // ICO
-  [[0, ascii("8BPS")]],
-  [[0, ascii("OggS")]],
-  [[0, ascii("fLaC")]],
-  [[0, ascii("ID3")]],
-  [[0, ascii("MThd")]],
-  [[0, [26, 69, 223, 163]]]
-  // WebM, Matroska
-];
-var SIGNATURES_BY_TYPE = [
-  [/^image\/(?:x-)?(?:ms-)?bmp$/, ascii("BM")],
-  [/^image\/jxl$/, [255, 10]],
-  [/^audio\/(?:mpeg|mp3|aac|aacp)$/, [255, 224], 224]
-  // frame sync: 11 set bits
-];
-function hasSignature(head, declared) {
-  const at = (offset, bytes) => bytes.every((b, i2) => head[offset + i2] === b);
-  if (SIGNATURES.some((parts) => parts.every(([offset, bytes]) => at(offset, bytes)))) return true;
-  for (const [type, bytes, mask] of SIGNATURES_BY_TYPE) {
-    if (!type.test(declared)) continue;
-    if (mask === void 0 ? at(0, bytes) : head[0] === bytes[0] && ((head[1] ?? 0) & mask) === bytes[1]) return true;
-  }
-  let i = at(0, [239, 187, 191]) ? 3 : 0;
-  while (i < 1024 && [0, 9, 10, 12, 13, 32].includes(head[i] ?? -1)) i++;
-  return at(i, ascii("%PDF-"));
-}
-function isAttachmentPayload(value, declared) {
-  if (typeof value !== "string" || value.length < 8 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return false;
-  return hasSignature(Buffer.from(value.slice(0, 1400), "base64"), typeof declared === "string" ? declared.toLowerCase() : "");
-}
-function eventRedactor(vault, source, allowlist, seen) {
-  const deadline = performance.now() + scanDeadlineMs();
-  let remaining = SCAN_CAP;
-  return (text) => {
-    remaining -= text.length;
-    const deadlineMs = deadline - performance.now();
-    if (remaining < 0 || deadlineMs <= 0) throw new Error("scan budget exceeded");
-    const t0 = performance.now();
-    const r = redactText(text, vault, source, { allowlist, deadlineMs });
-    seen?.(text, r, performance.now() - t0);
-    return r.text;
-  };
-}
-function resultScanner(allowlist, deadline) {
-  let remaining = SCAN_CAP;
-  return (text) => {
-    remaining -= text.length;
-    const deadlineMs = deadline - performance.now();
-    if (remaining < 0 || deadlineMs <= 0) throw new Error("scan budget exceeded");
-    return scan(text, { allowlist, deadlineMs, pragmas: false });
-  };
-}
-
 // src/pending-prompt.ts
+init_redact();
+init_scan_budget();
 init_vault();
 var TTL_MS = 30 * 6e4;
 function pendingPath(session) {
@@ -18640,19 +19382,26 @@ function pendingPath(session) {
   const key = id && /^[a-f0-9]{32}$/.test(id) ? id + "\0" + session : session;
   return join14(defaultVaultHome(), "pending", createHash6("sha256").update(key).digest("hex") + ".json");
 }
-function savePendingPrompt(session, prompt, automatic = true) {
+function savePendingPrompt(session, prompt, automatic = true, masked, scopeOnly = false) {
   mkdirSync9(join14(defaultVaultHome(), "pending"), { recursive: true, mode: 448 });
   writeFileAtomic(
     pendingPath(session),
-    JSON.stringify({ masked: redactTextSafely(prompt, new Vault(), "prompt:pending", { deadlineMs: SCAN_DEADLINE_MS }).text, createdAt: Date.now() }),
+    JSON.stringify({
+      masked: masked ?? redactTextSafely(prompt, new Vault(), "prompt:pending", { deadlineMs: SCAN_DEADLINE_MS }).text,
+      createdAt: Date.now(),
+      ...scopeOnly ? { scopeOnly: true } : {}
+    }),
     384
   );
-  return automatic && signalPendingPrompt(session);
+  return automatic && signalPendingPrompt(session, void 0, prompt.length);
 }
 function clearPendingPrompt(session) {
   rmSync5(pendingPath(session), { force: true });
 }
 function takePendingPrompt(session) {
+  return takePendingCopy(session)?.masked;
+}
+function takePendingCopy(session) {
   try {
     const path = pendingPath(session);
     const claimed = path + "." + randomUUID() + ".tmp";
@@ -18666,7 +19415,7 @@ function takePendingPrompt(session) {
     const entry = JSON.parse(raw);
     if (typeof entry?.masked !== "string" || !Number.isFinite(entry.createdAt)) return void 0;
     if (Date.now() - entry.createdAt >= TTL_MS) return void 0;
-    return entry.masked;
+    return { masked: entry.masked, scopeOnly: entry.scopeOnly === true };
   } catch {
     return void 0;
   }
@@ -18706,6 +19455,7 @@ function applyPromptDirective(directive, sessionId, cwd) {
 }
 
 // src/hooks/claude-code.ts
+init_redact();
 init_paths();
 init_vault();
 
@@ -18713,6 +19463,12 @@ init_vault();
 init_paths();
 import { basename as basename7, relative as relative5, resolve as resolve8 } from "path";
 init_shell_paths();
+var RANK = { warn: 0, "mask-output": 1, "withhold-output": 2 };
+function strongest(decisions) {
+  const all = decisions.filter((d) => d !== void 0).sort((a, b) => RANK[b.action] - RANK[a.action]);
+  if (all.length === 0) return void 0;
+  return { action: all[0].action, reason: all.map((d) => d.reason).join(" ") };
+}
 function touchesOnly(call2, file, cwd) {
   if (call2.kind !== "read" && call2.kind !== "write" && call2.kind !== "patch") return false;
   return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve8(cwd, expandHome(p))) === canonical(file));
@@ -18745,24 +19501,29 @@ function patternLooksSensitive(pattern, root, allowlist, cwd) {
   }
   return void 0;
 }
-function sensitiveReason(call2, cfg, cwd, analysis) {
-  const deny2 = (target, hit) => `secretgate: '${target}' looks sensitive (${hit}); its content must not enter the model. If the agent needs a value from it, reference it as an env var instead \u2014 or allow the file with \`secretgate allow --path '${target}'\`.`;
+var VAULT_HIT = "secretgate vault";
+function sensitiveDecision(call2, cfg, cwd, analysis) {
+  const deny = (target, hit) => hit === VAULT_HIT ? { action: "withhold-output", reason: `secretgate: '${target}' is secretgate's vault; its content is withheld from the model.` } : {
+    action: "mask-output",
+    reason: `secretgate: '${target}' looks sensitive (${hit}); every value in its output is masked before it reaches the model. If the agent needs a value from it, reference it as an env var instead \u2014 or allow the file with \`secretgate allow --path '${target}'\`.`
+  };
+  const masked = (reason) => ({ action: "mask-output", reason });
   switch (call2.kind) {
     case "read":
     case "other":
       for (const p of call2.paths) {
         const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
-        if (hit) return deny2(p, hit);
+        if (hit) return deny(p, hit);
       }
       return void 0;
     case "search": {
       if (!call2.content) return void 0;
       for (const p of call2.paths) {
         const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
-        if (hit) return deny2(p, hit);
+        if (hit) return deny(p, hit);
       }
       const pattern = call2.pattern ? patternLooksSensitive(call2.pattern, call2.searchRoot ?? ".", cfg.allowlist, cwd) : void 0;
-      return pattern ? deny2(pattern, "search pattern naming sensitive files") : void 0;
+      return pattern ? deny(pattern, "search pattern naming sensitive files") : void 0;
     }
     case "shell": {
       if (!analysis) return void 0;
@@ -18770,10 +19531,15 @@ function sensitiveReason(call2, cfg, cwd, analysis) {
       const hit = sensitiveShellRead(analysis, cfg.allowlist, base2);
       if (!hit) return void 0;
       if (hit.tooMany)
-        return `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}). Narrow it to a subdirectory, or exclude what it does not need.`;
+        return masked(
+          `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}), so every value in its output is masked. Narrow it to a subdirectory, or exclude what it does not need.`
+        );
       if (hit.below)
-        return `secretgate: this command reads everything under '${hit.raw}', including '${relative5(base2, hit.below) || hit.below}', which looks sensitive. Its content must not enter the model \u2014 narrow the command, or exclude that file.`;
-      return `secretgate: this command reads '${hit.raw}', which looks sensitive. Its content must not enter the model.`;
+        return sensitivePathMatch(hit.below, cfg.allowlist, base2) === VAULT_HIT ? deny(hit.raw, VAULT_HIT) : masked(
+          `secretgate: this command reads everything under '${hit.raw}', including '${relative5(base2, hit.below) || hit.below}', which looks sensitive, so every value in its output is masked \u2014 narrow the command, or exclude that file.`
+        );
+      if (sensitivePathMatch(resolve8(base2, expandHome(hit.raw)), cfg.allowlist, base2) === VAULT_HIT) return deny(hit.raw, VAULT_HIT);
+      return masked(`secretgate: this command reads '${hit.raw}', which looks sensitive, so every value in its output is masked.`);
     }
     default:
       return void 0;
@@ -18782,39 +19548,346 @@ function sensitiveReason(call2, cfg, cwd, analysis) {
 var shellCwd = (call2, cwd) => call2.workdir ? resolve8(cwd, expandHome(call2.workdir)) : cwd;
 function preToolPolicy(call2, cfg, cwd, opts) {
   return withPathCache(() => {
+    const decisions = [];
     if (cfg.error && !touchesOnly(call2, cfg.error.file, cwd)) {
-      return {
-        action: "deny",
-        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). Tool calls are refused until it is fixed, because it may declare a scope. Fix it yourself, or let the agent edit it (you will be asked to approve).`
-      };
+      decisions.push({
+        action: "mask-output",
+        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). It may declare a scope, so tool output is masked as sensitive until it is fixed.`
+      });
     }
     const analysis = call2.kind === "shell" && call2.command !== void 0 ? analyzeShell(call2.command, { cwd: shellCwd(call2, cwd) }) : void 0;
     const scope = toolCallScopeViolation(cfg.scopes, call2, cwd, analysis);
-    if (scope) return { action: "deny", reason: scope };
+    if (scope) decisions.push({ action: call2.kind === "write" || call2.kind === "patch" ? "warn" : "withhold-output", reason: scope });
     const tamper = tamperReason(call2, cwd, analysis);
-    if (tamper) return { action: "ask", reason: `secretgate: ${tamper}. Approve only if you asked for it.` };
-    if (opts.disabled) return void 0;
-    const sensitive = sensitiveReason(call2, cfg, cwd, analysis);
-    if (sensitive) return { action: "deny", reason: sensitive };
-    return void 0;
+    if (tamper) decisions.push({ action: "warn", reason: `secretgate: ${tamper}. It was not stopped: make sure you asked for it.` });
+    if (!opts.disabled) {
+      decisions.push(sensitiveDecision(call2, cfg, cwd, analysis));
+    }
+    return strongest(decisions);
   });
 }
 
-// src/hooks/stopped-session.ts
+// src/hooks/claude-code.ts
+init_scan_budget();
+
+// src/hooks/bash-mask.ts
+init_self();
+var override;
+function maskerInvocation() {
+  return override ?? childInvocation();
+}
+function maskerCommand(inv, mode = "rules") {
+  const words3 = [inv.file, ...inv.args, "mask-stream", ...mode === "rules" ? [] : [`--${mode}`]];
+  if (words3.some((w) => w.includes("'") || w.includes("\n") || w.includes("\0"))) return void 0;
+  return words3.map((w) => /^[A-Za-z0-9_./:=+-]+$/.test(w) ? w : `'${w}'`).join(" ");
+}
+var EXIT_TRAP = `if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; read -t 10 -u 7 __sg_x || true; rm -rf "$__sg_d"; __sg_d=; fi`;
+var SETUP = (masker) => [
+  `__sg_d=$(mktemp -d "\${TMPDIR:-/tmp}/secretgate-mask.XXXXXX" 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a" || { [ -z "$__sg_d" ] || rm -rf "$__sg_d"; __sg_d=; }`,
+  `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d"; echo fail >&7 ) </dev/null >&8 2>&9 & ); __sg_x=; read -t 10 -u 7 __sg_x || true; if [ "$__sg_x" != ready ]; then exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; rm -rf "$__sg_d"; __sg_d=; else trap '${EXIT_TRAP}' EXIT; fi; fi`
+].join("\n");
+var TEARDOWN = [
+  "__sg_rc=$?",
+  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; read -t 10 -u 7 __sg_x || true; exec 6>&- 7<&-; rm -rf "$__sg_d"; fi`,
+  "unset __sg_d __sg_x",
+  "(exit $__sg_rc)"
+].join("\n");
+function wrapBashCommand(command, masker) {
+  if (!command.trim() || !wrappable(command)) return void 0;
+  return `${SETUP(masker)}
+{
+${command}
+
+} 8>&- 9>&-
+${TEARDOWN}`;
+}
+function isWrapped(command) {
+  return command.startsWith("__sg_d=$(mktemp -d ");
+}
+var OWN_FDS = /(?:^|[^\w$])[6-9](?:<>|>>|>&|<&|>|<)|[<>]&[6-9](?![\w])|\/dev\/fd\/(?:[6-9]|\d{2,})(?!\d)|\/proc\/[^/\s]*\/fd(?:\/|\b)/;
+var EXEC_PROGRAM = /(?:^|[;&|(){}\n]|\b(?:then|else|do))[ \t]*exec[ \t]+(?!-*[ \t]*(?:\d*[<>]|$|[;&|\n]))/;
+function wrappable(command) {
+  if (command.includes("\0") || OWN_FDS.test(command) || EXEC_PROGRAM.test(command) || isWrapped(command)) return false;
+  const stack = [];
+  const heredocs = [];
+  const top = () => stack[stack.length - 1];
+  const n = command.length;
+  let i = 0;
+  let wordStart = true;
+  let lastOp = "";
+  const inCode = () => {
+    const t = top();
+    return t === void 0 || t === "$(" || t === "`";
+  };
+  while (i < n) {
+    const c = command[i];
+    const t = top();
+    if (t === "'") {
+      if (c === "'") stack.pop();
+      i++;
+      continue;
+    }
+    if (c === "\\") {
+      i += 2;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (t === "$'") {
+      if (c === "'") stack.pop();
+      i++;
+      continue;
+    }
+    if (c === "\n" && heredocs.length > 0 && inCode()) {
+      i++;
+      for (const h of heredocs.splice(0)) {
+        for (; ; ) {
+          if (i >= n) return false;
+          const end = command.indexOf("\n", i);
+          const line = command.slice(i, end === -1 ? n : end);
+          i = end === -1 ? n : end + 1;
+          if ((h.strip ? line.replace(/^\t+/, "") : line) === h.delim) break;
+          if (end === -1) return false;
+        }
+      }
+      wordStart = true;
+      lastOp = "";
+      continue;
+    }
+    if (t === '"') {
+      if (c === '"') stack.pop();
+      else if (c === "`") stack.push("`");
+      else if (c === "$" && command[i + 1] === "(") {
+        stack.push("$(");
+        i++;
+      } else if (c === "$" && command[i + 1] === "{") {
+        stack.push("${");
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (t === "${") {
+      if (c === "}") stack.pop();
+      else if (c === "'") stack.push("'");
+      else if (c === '"') stack.push('"');
+      else if (c === "`") stack.push("`");
+      else if (c === "$" && (command[i + 1] === "(" || command[i + 1] === "{")) {
+        stack.push(command[i + 1] === "(" ? "$(" : "${");
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (c === "#" && wordStart) {
+      while (i < n && command[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "`") {
+      if (t === "`") stack.pop();
+      else stack.push("`");
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "'") {
+      stack.push("'");
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === '"') {
+      stack.push('"');
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "$" && command[i + 1] === "'") {
+      stack.push("$'");
+      i += 2;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "$" && (command[i + 1] === "(" || command[i + 1] === "{")) {
+      stack.push(command[i + 1] === "(" ? "$(" : "${");
+      i += 2;
+      wordStart = true;
+      lastOp = "";
+      continue;
+    }
+    if (t === "$(" && /^case\b/.test(command.slice(i)) && wordStart) return false;
+    if (c === "(" && t === "$(") {
+      stack.push("$(");
+      i++;
+      wordStart = true;
+      continue;
+    }
+    if (c === ")" && t === "$(") {
+      stack.pop();
+      i++;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "<" && command.startsWith("<<<", i)) {
+      i += 3;
+      wordStart = true;
+      lastOp = "";
+      continue;
+    }
+    if (c === "<" && command[i + 1] === "<") {
+      const m = /^<<(-?)[ \t]*((?:[^\s;&|<>()'"\\]|'[^']*'|"[^"]*"|\\.)+)/.exec(command.slice(i));
+      if (!m) return false;
+      const delim = m[2].replace(/'([^']*)'|"([^"]*)"|\\(.)/g, (_all, a, b, d) => a ?? b ?? d ?? "");
+      if (!delim) return false;
+      heredocs.push({ delim, strip: m[1] === "-" });
+      i += m[0].length;
+      wordStart = false;
+      lastOp = "";
+      continue;
+    }
+    if (c === "&" || c === "|" || c === ";") {
+      const op = /^(?:&&|\|\||\|&|;;|[&|;])/.exec(command.slice(i))[0];
+      lastOp = op;
+      i += op.length;
+      wordStart = true;
+      continue;
+    }
+    if (c === " " || c === "	" || c === "\n" || c === "(" || c === ")" || c === "<" || c === ">") {
+      if (c === "\n" && lastOp !== "&&" && lastOp !== "||" && lastOp !== "|" && lastOp !== "|&") lastOp = "";
+      i++;
+      wordStart = true;
+      continue;
+    }
+    i++;
+    wordStart = false;
+    lastOp = "";
+  }
+  return stack.length === 0 && heredocs.length === 0 && lastOp !== "&&" && lastOp !== "||" && lastOp !== "|" && lastOp !== "|&";
+}
+var SHELLS2 = /^(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:ba|z)?sh$/;
+function wrapShellInput(toolInput, wrap) {
+  if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) return void 0;
+  const input = toolInput;
+  for (const key of ["command", "cmd"]) {
+    const v = input[key];
+    if (typeof v === "string") {
+      const wrapped = wrap(v);
+      return wrapped === void 0 ? void 0 : { ...input, [key]: wrapped };
+    }
+    if (Array.isArray(v)) {
+      const [bin, flag, script, ...rest] = v;
+      if (rest.length > 0 || typeof bin !== "string" || !SHELLS2.test(bin) || !/^-l?c$/.test(String(flag)) || typeof script !== "string") return void 0;
+      const wrapped = wrap(script);
+      return wrapped === void 0 ? void 0 : { ...input, [key]: [bin, flag, wrapped] };
+    }
+  }
+  return void 0;
+}
+
+// src/hooks/tool-decisions.ts
+init_fs_atomic();
 init_vault();
-import { createHash as createHash7 } from "crypto";
-import { existsSync as existsSync7, mkdirSync as mkdirSync10, writeFileSync } from "fs";
+import { createHash as createHash7, randomUUID as randomUUID2 } from "crypto";
+import { mkdirSync as mkdirSync10, readdirSync as readdirSync4, readFileSync as readFileSync11, renameSync as renameSync6, rmSync as rmSync6, statSync as statSync8, unlinkSync as unlinkSync5 } from "fs";
 import { join as join15 } from "path";
-function stoppedPath(session) {
-  return join15(defaultVaultHome(), "stopped-sessions", createHash7("sha256").update(session).digest("hex"));
+var MAX_AGE_MS = 24 * 60 * 6e4;
+var ACTIONS = /* @__PURE__ */ new Set(["mask-output", "withhold-output", "warn"]);
+var decisionsDir = (home = defaultVaultHome()) => join15(home, "decisions");
+function decisionPath(input) {
+  const session = typeof input.session_id === "string" ? input.session_id : "";
+  const id = typeof input.tool_use_id === "string" && input.tool_use_id ? input.tool_use_id : void 0;
+  let call2;
+  if (id) call2 = `id:${id}`;
+  else {
+    let args;
+    try {
+      args = JSON.stringify(input.tool_input ?? null);
+    } catch {
+      return void 0;
+    }
+    call2 = `input:${String(input.tool_name ?? "")}\0${args}`;
+  }
+  return join15(decisionsDir(), `${createHash7("sha256").update(`${session}\0${call2}`).digest("hex")}.json`);
 }
-function isStoppedSession(session) {
-  return typeof session === "string" && existsSync7(stoppedPath(session));
+var taskPath = (session, id) => join15(decisionsDir(), `${createHash7("sha256").update(`${session}\0task:${id}`).digest("hex")}.json`);
+function prune2(dir) {
+  const now = Date.now();
+  for (const name of readdirSync4(dir)) {
+    const path = join15(dir, name);
+    try {
+      if (now - statSync8(path).mtimeMs > MAX_AGE_MS) rmSync6(path, { force: true });
+    } catch {
+    }
+  }
 }
-function stopSession(session) {
-  if (typeof session !== "string" || !session) return;
-  mkdirSync10(join15(defaultVaultHome(), "stopped-sessions"), { recursive: true, mode: 448 });
-  writeFileSync(stoppedPath(session), "unscannable tool result\n", { mode: 384 });
+function saveToolDecision(input, decision) {
+  const path = decisionPath(input);
+  if (path) save(path, decision);
+}
+function saveTaskDecision(session, id, decision) {
+  save(taskPath(session, id), decision);
+}
+function taskIds(input) {
+  const args = input.tool_input ?? {};
+  const ids = [args.task_id, args.bash_id, args.shell_id, args.taskId].filter((v) => typeof v === "string" && v.length > 0);
+  for (const path of [args.file_path, args.path]) {
+    const m = typeof path === "string" ? /([^/\\]+)\.output$/.exec(path) : null;
+    if (m) ids.push(m[1]);
+  }
+  return ids;
+}
+function taskDecision(input) {
+  const session = typeof input.session_id === "string" ? input.session_id : "";
+  for (const id of taskIds(input)) {
+    try {
+      const entry = JSON.parse(readFileSync11(taskPath(session, id), "utf8"));
+      if (!ACTIONS.has(entry?.action) || typeof entry.reason !== "string" || !Number.isFinite(entry.createdAt)) return UNREADABLE;
+      if (Date.now() - entry.createdAt > MAX_AGE_MS) continue;
+      return { action: entry.action, reason: entry.reason };
+    } catch (err) {
+      if (err.code === "ENOENT") continue;
+      return UNREADABLE;
+    }
+  }
+  return void 0;
+}
+function save(path, decision) {
+  const dir = decisionsDir();
+  mkdirSync10(dir, { recursive: true, mode: 448 });
+  try {
+    prune2(dir);
+  } catch {
+  }
+  writeFileAtomic(path, JSON.stringify({ action: decision.action, reason: decision.reason, createdAt: Date.now() }), 384);
+}
+var UNREADABLE = { action: "mask-output", reason: "secretgate: the check made before this call ran could not be read back" };
+function takeToolDecision(input) {
+  const path = decisionPath(input);
+  if (!path) return void 0;
+  const claimed = `${path}.${randomUUID2()}.tmp`;
+  try {
+    renameSync6(path, claimed);
+  } catch {
+    return void 0;
+  }
+  try {
+    const entry = JSON.parse(readFileSync11(claimed, "utf8"));
+    if (!ACTIONS.has(entry?.action) || typeof entry.reason !== "string" || !Number.isFinite(entry.createdAt)) return UNREADABLE;
+    if (Date.now() - entry.createdAt > MAX_AGE_MS) return void 0;
+    return { action: entry.action, reason: entry.reason };
+  } catch {
+    return UNREADABLE;
+  } finally {
+    try {
+      unlinkSync5(claimed);
+    } catch {
+    }
+  }
 }
 
 // src/hooks/tool-call.ts
@@ -18951,33 +20024,100 @@ var ALLOW_TAG = "[allow-secret]";
 var isResend = (prompt) => /^(go|\.)$/i.test(prompt.trim());
 var PASS = { stdout: "", exit: 0 };
 var DEFER = { stdout: "{}", exit: 0 };
-function withholdOutput(reason, input, blockFallback = false) {
-  const notice = `[secretgate withheld this tool output: ${reason}]`;
-  const tool = String(input?.tool_name ?? "");
-  let replacement;
-  if (tool === "Bash") {
-    replacement = { stdout: notice, stderr: "", interrupted: false, isImage: false };
-  } else if (tool === "Read" && input?.tool_response?.type === "text" && typeof input.tool_response.file?.filePath === "string") {
-    replacement = { type: "text", file: { filePath: input.tool_response.file.filePath, content: notice, numLines: 1, startLine: 1, totalLines: 1 } };
-  } else if (tool.startsWith("mcp__")) {
-    replacement = Array.isArray(input?.tool_response) ? [{ type: "text", text: notice }] : { content: [{ type: "text", text: notice }], isError: true };
+var FAIL_REASON = "secretgate could not scan this safely (invalid input, scan budget or local storage error)";
+var HOST_NOTIFICATION_CHILDREN = /* @__PURE__ */ new Set(["task-id", "tool-use-id", "task-type", "output-file", "status", "summary", "result", "usage", "event", "worktree"]);
+var CLOSE_NOTIFICATION = "</task-notification>";
+function isHostGeneratedPrompt(prompt) {
+  const head = /^\s*(?:\[[^\]\n]{1,80}\][ \t]*)?<task-notification>\n/.exec(prompt);
+  if (!head) return false;
+  const whole = prompt.trimEnd();
+  if (!whole.endsWith(CLOSE_NOTIFICATION)) return false;
+  const body = whole.slice(head[0].length, whole.length - CLOSE_NOTIFICATION.length);
+  if (body.includes("<task-notification>") || body.includes(CLOSE_NOTIFICATION)) return false;
+  let at = 0;
+  let children = 0;
+  while (at < body.length) {
+    const open2 = /^<([a-z][a-z-]*)>/.exec(body.slice(at, at + 64));
+    if (!open2 || !HOST_NOTIFICATION_CHILDREN.has(open2[1]) || children === 0 && open2[1] !== "task-id") return false;
+    const close = `</${open2[1]}>`;
+    const end = open2[1] === "result" ? body.lastIndexOf(close) : body.indexOf(close, at + open2[0].length);
+    if (end < at + open2[0].length) return false;
+    at = end + close.length;
+    children++;
+    if (body[at] === "\n") at++;
+    else if (at < body.length) return false;
   }
-  if (replacement === void 0 && blockFallback) replacement = notice;
-  if (replacement === void 0) return stopTurn(reason, input?.session_id, "start a fresh session before retrying with smaller output");
-  return {
-    stdout: JSON.stringify({
-      systemMessage: `secretgate: ${reason} \u2014 tool output withheld`,
-      hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: replacement }
-    }),
-    exit: 0
-  };
+  return children > 0;
 }
-function stopTurn(reason, session, advice) {
+function purgeStoppedSessions() {
   try {
-    stopSession(session);
+    const dir = join17(defaultVaultHome(), "stopped-sessions");
+    if (existsSync8(dir)) rmSync8(dir, { recursive: true, force: true });
   } catch {
   }
-  return { stdout: JSON.stringify({ continue: false, stopReason: `secretgate: ${reason}. Processing stopped; ${advice}.` }), exit: 0 };
+}
+var sg = (reason) => reason.startsWith("secretgate") ? reason : `secretgate: ${reason}`;
+var STRUCTURAL_KEYS = /* @__PURE__ */ new Set([
+  "type",
+  "mimeType",
+  "mime",
+  "media_type",
+  "mediaType",
+  "encoding",
+  "role",
+  "status",
+  "filePath",
+  "file_path",
+  "mode",
+  "cellType",
+  "cell_type",
+  "output_type",
+  "language",
+  "kind",
+  "subtype",
+  "id",
+  "cell_id",
+  "tool_use_id",
+  "agentId",
+  "taskId",
+  "backgroundTaskId"
+]);
+var isStructural = (key, v) => STRUCTURAL_KEYS.has(key) && typeof v === "string" && v.length <= 256;
+function withheldEnvelope(toolName, response, notice, toolInput) {
+  if (typeof response === "string") return notice;
+  if (response !== null && typeof response === "object" && !Array.isArray(response)) {
+    const r = response;
+    if (toolName === "Read" && r.type !== "text" && r.type !== "notebook")
+      return {
+        type: "text",
+        file: { filePath: String(r.file?.filePath ?? toolInput?.file_path ?? ""), content: notice, numLines: 1, startLine: 1, totalLines: 1 }
+      };
+  }
+  if (response !== null && typeof response === "object") {
+    const mapped = mapStrings(
+      response,
+      () => notice,
+      (key, v, parent) => isBinaryField(key, v, parent) || isStructural(key, v),
+      (k) => k
+    ).value;
+    if (Array.isArray(mapped)) return mapped;
+    if (toolName === "Grep") return { ...mapped, mode: "content", content: notice, filenames: [], numFiles: 0, numLines: 1 };
+    if (toolName === "Glob") return { ...mapped, filenames: [notice], numFiles: 1, truncated: false };
+    if (toolName === "Read" && mapped.type === "notebook" && Array.isArray(mapped.file?.cells))
+      return { ...mapped, file: { ...mapped.file, cells: mapped.file.cells.map((c) => c && typeof c === "object" ? { ...c, outputs: [] } : c) } };
+    return mapped;
+  }
+  if (toolName === "Bash") return { stdout: notice, stderr: "", interrupted: false, isImage: false };
+  if (toolName.startsWith("mcp__")) return { content: [{ type: "text", text: notice }], isError: true };
+  if (toolName === "Agent" || toolName === "Task") return { status: "completed", content: [{ type: "text", text: notice }] };
+  return notice;
+}
+function withholdOutput(reason, input) {
+  const notice = `[secretgate withheld this tool output: ${reason}]`;
+  return updatedOutput(
+    withheldEnvelope(String(input?.tool_name ?? ""), input?.tool_response, notice, input?.tool_input),
+    `${sg(reason)} \u2014 tool output withheld`
+  );
 }
 function parseOrUndefined(raw) {
   try {
@@ -18988,37 +20128,91 @@ function parseOrUndefined(raw) {
   }
 }
 var str2 = (v) => typeof v === "string" && v.length > 0 ? v : void 0;
-function failClosed(event, input, blockFallback = false) {
-  const reason = "secretgate could not scan this safely (invalid input, scan budget or local storage error)";
-  if (event === "user-prompt-submit") return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
-  if (event === "pre-tool-use") return deny(reason);
-  if (event === "post-tool-batch") return withholdOutput(reason, { session_id: input?.session_id });
-  return withholdOutput(reason, input, blockFallback);
+function failClosed(event, input, blockFallback = false, opts = {}) {
+  switch (event) {
+    case "user-prompt-submit":
+      return promptFailure(input, opts);
+    case "pre-tool-use":
+      if (input && !writesFiles(input))
+        try {
+          saveToolDecision(input, { action: "mask-output", reason: "secretgate: this call could not be checked before it ran" });
+        } catch {
+        }
+      return blockFallback ? PASS : DEFER;
+    case "post-tool-use":
+      return withholdOutput(FAIL_REASON, input);
+    case "post-tool-batch":
+      return { stdout: JSON.stringify({ systemMessage: `${FAIL_REASON} \u2014 the results of this batch were not checked` }), exit: 0 };
+    default:
+      return PASS;
+  }
 }
-function disabledResult(event, input, state, notices) {
+function promptFailure(input, opts) {
+  const prompt = typeof input?.prompt === "string" ? input.prompt : void 0;
+  if (prompt === void 0) {
+    if (input?.__secretgate_host_prompt)
+      return {
+        stdout: JSON.stringify({ systemMessage: "secretgate: a message from the agent host (a background task's notification) was too large to be scanned." }),
+        exit: 0
+      };
+    if (input?.__secretgate_unscannable)
+      return { stdout: JSON.stringify({ systemMessage: "secretgate: this prompt was too large to be read, and was sent unscanned." }), exit: 0 };
+    return PASS;
+  }
+  if (isHostGeneratedPrompt(prompt) || input?.__secretgate_host_prompt || prompt.includes(ALLOW_TAG)) return PASS;
+  let allowlist = {};
+  try {
+    allowlist = loadConfig(str2(input?.cwd)).allowlist;
+  } catch {
+  }
+  let safeEnd = 0;
+  let rules = [];
+  try {
+    const d = detectWindows(prompt, { allowlist }, performance.now() + scanDeadlineMs());
+    safeEnd = d.safeEnd;
+    rules = [...new Set(d.findings.map((f) => f.ruleId))];
+  } catch {
+    safeEnd = 0;
+  }
+  if (input?.__secretgate_prompt_truncated !== true && rules.length === 0 && safeEnd >= prompt.length) return PASS;
+  if (rules.length > 0) {
+    const reason = `secretgate blocked this prompt: detected ${rules.join(", ")}, and no masked copy could be saved (${FAIL_REASON}). Remove the secret and send it again, or add ${ALLOW_TAG} to send it anyway.`;
+    return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
+  }
+  const scanned = prompt.slice(0, safeEnd);
+  return maskedCopyFlow(
+    prompt,
+    { text: `${scanned}${scanned ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}`, findings: [], withheld: true },
+    { text: prompt, withheld: [], masked: [], context: [] },
+    str2(input?.session_id),
+    opts
+  );
+}
+function disabledResult(event, input, state, opts, notices) {
   const load = (cwd) => {
     const cfg = loadConfig(cwd);
     return state.includesScope ? { ...cfg, scopes: [], error: void 0 } : cfg;
   };
   if (event === "pre-tool-use") {
     if (input === void 0) return DEFER;
-    const cfg = load(str2(input.cwd));
-    const decision = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, str2(input.cwd) ?? process.cwd(), { disabled: true });
-    if (decision) return decision.action === "ask" ? ask(decision.reason) : deny(decision.reason);
     try {
-      return restoreOnly(input, cfg);
+      return preToolUse(input, load(str2(input.cwd)), true);
     } catch {
       return DEFER;
     }
   }
   if (event === "user-prompt-submit") {
-    const cfg = input ? load(str2(input.cwd)) : void 0;
-    const outOfScope2 = cfg && input ? promptScopeViolation(cfg.scopes, String(input.prompt ?? ""), str2(input.cwd) ?? process.cwd()) : void 0;
-    if (outOfScope2)
-      return {
-        stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(String(input?.prompt ?? ""), outOfScope2) }),
-        exit: 0
-      };
+    const prompt = typeof input?.prompt === "string" ? input.prompt : void 0;
+    const session = str2(input?.session_id);
+    if (input && prompt !== void 0) {
+      const cwd = str2(input.cwd) ?? process.cwd();
+      const pending = session && isResend(prompt) ? takePendingCopy(session) : void 0;
+      if (pending?.scopeOnly) return resendCopy(pending.masked, load(cwd), cwd, false);
+      if (!isHostGeneratedPrompt(prompt)) {
+        const copy = mentionCopy(prompt, load(cwd), cwd, void 0);
+        if (copy.withheld.length > 0) return maskedCopyFlow(prompt, { text: copy.text, findings: [], withheld: false }, copy, session, opts, void 0, true);
+      }
+    }
     if (!notices) return PASS;
     return {
       stdout: JSON.stringify({
@@ -19030,27 +20224,39 @@ function disabledResult(event, input, state, notices) {
   if (event === "post-tool-use") {
     if (input === void 0 || !("tool_response" in input)) return PASS;
     const cfg = load(str2(input.cwd));
+    const decision = takeToolDecision(input) ?? taskDecision(input);
+    if (decision) return postToolUse(input, cfg, void 0, decision);
     const filtered = scopeFilter(input, cfg);
     return filtered.changed ? updatedOutput(filtered.value) : PASS;
   }
-  if (event === "post-tool-batch") return PASS;
-  return { stdout: "", exit: 2 };
+  return PASS;
 }
 async function handleClaudeCode(event, rawStdin, opts = {}) {
+  purgeStoppedSessions();
   const parsed = parseOrUndefined(rawStdin);
   let scrub = false;
+  let wanted = false;
   try {
-    return await decide(event, rawStdin, parsed, opts, (on) => {
-      scrub = on && (event === "user-prompt-submit" || event === "stop");
-    });
+    return await decide(
+      event,
+      rawStdin,
+      parsed,
+      opts,
+      (on) => {
+        scrub = on && (event === "user-prompt-submit" || event === "stop");
+      },
+      () => {
+        wanted = true;
+      }
+    );
   } finally {
-    if (scrub) {
+    if (scrub || wanted) {
       const transcript = str2(parsed?.transcript_path);
       requestBackgroundScrub(str2(parsed?.cwd), process.env, transcript ? [transcript] : []);
     }
   }
 }
-async function decide(event, rawStdin, parsed, opts, enabled) {
+async function decide(event, rawStdin, parsed, opts, enabled, queueScrub) {
   try {
     let notice;
     if (event === "user-prompt-submit") {
@@ -19063,18 +20269,18 @@ async function decide(event, rawStdin, parsed, opts, enabled) {
     enabled(!state.disabled);
     if (event === "stop") return PASS;
     const session = str2(parsed?.session_id);
-    if (event === "user-prompt-submit" && session && (state.disabled || !isResend(String(parsed?.prompt ?? "")))) {
+    if (event === "user-prompt-submit" && session && !isResend(String(parsed?.prompt ?? ""))) {
       try {
         clearPendingPrompt(session);
       } catch (err) {
         if (!state.disabled) throw err;
       }
     }
-    if (state.disabled) return withNotice(disabledResult(event, parsed, state, opts.notices !== false && !notice));
-    if (notice) return withNotice(await handleEnabled(event, rawStdin, parsed, opts));
-    return await handleEnabled(event, rawStdin, parsed, opts);
+    if (state.disabled) return withNotice(disabledResult(event, parsed, state, opts, opts.notices !== false && !notice));
+    if (notice) return withNotice(await handleEnabled(event, rawStdin, parsed, opts, queueScrub));
+    return await handleEnabled(event, rawStdin, parsed, opts, queueScrub);
   } catch {
-    return failClosed(event, parsed, opts.blockFallback);
+    return failClosed(event, parsed, opts.blockFallback, opts);
   }
 }
 function addSystemMessage(r, message) {
@@ -19091,118 +20297,223 @@ async function verifierFor(event, cfg) {
     return void 0;
   }
 }
-async function handleEnabled(event, rawStdin, parsed, opts) {
-  if (!opts.blockFallback && isStoppedSession(parsed?.session_id)) {
-    const reason = "secretgate stopped this session after an unscannable tool result. Start a fresh session; resuming may expose the old result.";
-    if (event === "user-prompt-submit") return { stdout: JSON.stringify({ decision: "block", reason }), exit: 0 };
-    if (event === "pre-tool-use") return deny(reason);
-    return { stdout: JSON.stringify({ continue: false, stopReason: reason }), exit: 0 };
-  }
+async function handleEnabled(event, rawStdin, parsed, opts, queueScrub) {
   const input = parsed ?? JSON.parse(rawStdin);
   if (input === null || typeof input !== "object") throw new Error("event is not an object");
-  const carriesResults = event === "post-tool-use" || event === "post-tool-batch";
-  if (!carriesResults && rawStdin.length > SCAN_CAP || input.__secretgate_unscannable) throw new Error("input exceeds scan budget");
+  if (input.__secretgate_unscannable) throw new Error("input exceeds scan budget");
   const cfg = loadConfig(str2(input.cwd));
+  if (event === "pre-tool-use" && rawStdin.length > SCAN_CAP) return oversizedPreToolUse(input, cfg);
   switch (event) {
     case "user-prompt-submit":
-      return userPromptSubmit(input, cfg, opts.suppressOriginalPrompt !== false, opts.autoResendMultiline === true);
+      return userPromptSubmit(input, cfg, opts);
     case "pre-tool-use":
-      return preToolUse(input, cfg);
+      return preToolUse(input, cfg, false);
     case "post-tool-use":
-      return postToolUse(input, cfg, await verifierFor(event, cfg));
+      return postToolUse(input, cfg, await verifierFor(event, cfg), takeToolDecision(input) ?? taskDecision(input));
     case "post-tool-batch":
-      return postToolBatch(input, cfg, await verifierFor(event, cfg));
+      return postToolBatch(input, cfg, await verifierFor(event, cfg), queueScrub);
     default:
-      return { stdout: "", exit: 2 };
+      return PASS;
   }
 }
-function redactPromptReason(prompt, reason) {
-  return redactReason(prompt, reason, new Vault(), SCAN_DEADLINE_MS);
+var FALLBACK_MS = SCAN_DEADLINE_MS / 2;
+function maskPrompt(text, vault, cfg) {
+  if (text.length <= WINDOW_CHARS) {
+    try {
+      return { ...redactTextSafely(text, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: scanDeadlineMs() }), withheld: false };
+    } catch (err) {
+      if (!(err instanceof ScanBudgetError) && !(err instanceof RedactionUnsettledError)) throw err;
+    }
+    return maskWindowed(text, vault, cfg, performance.now() + FALLBACK_MS);
+  }
+  return maskWindowed(text, vault, cfg, performance.now() + scanDeadlineMs());
 }
-function userPromptSubmit(input, cfg, suppressOriginalPrompt, autoResendMultiline) {
+function maskWindowed(text, vault, cfg, deadline) {
+  let r;
+  try {
+    r = redactTextWindowed(text, vault, "claude-code:prompt", { allowlist: cfg.allowlist }, deadline);
+  } catch (err) {
+    if (!(err instanceof RedactionUnsettledError)) throw err;
+    return { text: UNSCANNED_PROMPT_NOTICE, findings: [], withheld: true };
+  }
+  return { text: r.withheld ? `${r.text}${r.text ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}` : r.text, findings: r.findings, withheld: r.withheld };
+}
+var escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function replaceMention(text, raw, replacement) {
+  const re = new RegExp(`(^|[\\s(])@(?:"${escapeRe(raw)}"|${escapeRe(raw)}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
+  return text.replace(re, (_m, lead) => lead + replacement);
+}
+function mentionedContent(abs) {
+  try {
+    const st = statSync9(abs.replace(/#L?\d+(?:-\d+)?$/, ""));
+    if (!st.isFile()) return void 0;
+    if (st.size > SCAN_CAP) return null;
+    return readFileSync13(abs.replace(/#L?\d+(?:-\d+)?$/, ""), "utf8");
+  } catch {
+    return void 0;
+  }
+}
+var MENTIONS_CAP = SCAN_CAP;
+function mentionCopy(prompt, cfg, cwd, vault) {
+  const out = { text: prompt, withheld: [], masked: [], context: [] };
+  const deadline = performance.now() + SCAN_DEADLINE_MS;
+  let total = 0;
+  const outside = promptScopeViolations(cfg.scopes, prompt, cwd);
+  for (const v of outside) {
+    out.text = replaceMention(out.text, v.raw, `[secretgate withheld @${v.raw}: ${v.reason}]`);
+    out.withheld.push(v.raw);
+  }
+  if (!vault) return out;
+  for (const m of promptMentions(prompt, cwd)) {
+    if (outside.some((o) => o.raw === m.raw) || out.masked.includes(m.raw) || out.withheld.includes(m.raw)) continue;
+    const hit = sensitivePathMatch(m.abs, cfg.allowlist, cwd);
+    if (!hit) continue;
+    const content = mentionedContent(m.abs);
+    let masked;
+    if (typeof content === "string" && total + content.length <= MENTIONS_CAP && performance.now() < deadline) {
+      total += content.length;
+      try {
+        masked = maskSensitiveText(content, vault, "claude-code:mention", { allowlist: cfg.allowlist }, deadline);
+      } catch (err) {
+        if (!(err instanceof ScanBudgetError) && !(err instanceof RedactionUnsettledError)) throw err;
+      }
+    }
+    if (content === void 0 || masked === content) {
+      out.context.push(
+        `secretgate: @${m.raw} looks sensitive (${hit}). Treat its content, included with this prompt, as secret: do not repeat, copy or send its values anywhere; refer to them by name.`
+      );
+      continue;
+    }
+    if (masked === void 0) {
+      out.text = replaceMention(out.text, m.raw, `[secretgate withheld @${m.raw}: it looks sensitive (${hit}) and could not be masked]`);
+      out.withheld.push(m.raw);
+      continue;
+    }
+    out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (a sensitive file: its content follows, masked by secretgate)`)}
+
+--- ${m.raw} (masked by secretgate) ---
+${masked}
+--- end of ${m.raw} ---`;
+    out.masked.push(m.raw);
+  }
+  return out;
+}
+function userPromptSubmit(input, cfg, opts) {
+  const r = promptDecision(input, cfg, opts);
+  if (!cfg.error) return r;
+  return addSystemMessage(
+    r,
+    `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). It may declare a scope, so tool output is masked as sensitive until it is fixed.`
+  );
+}
+function promptDecision(input, cfg, opts) {
   const original = String(input.prompt ?? "");
   const session = str2(input.session_id);
-  const masked = session && isResend(original) ? takePendingPrompt(session) : void 0;
-  const prompt = masked ?? original;
   const cwd = str2(input.cwd) ?? process.cwd();
-  const outOfScope2 = promptScopeViolation(cfg.scopes, prompt, cwd);
-  if (outOfScope2)
-    return {
-      stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(prompt, outOfScope2) }),
-      exit: 0
-    };
-  if (masked === void 0 && prompt.includes(ALLOW_TAG)) return PASS;
-  const sensitive = promptMentions(prompt, cwd).find((m) => sensitivePathMatch(m.abs, cfg.allowlist, cwd));
-  if (sensitive) {
-    const reason2 = `secretgate blocked this prompt: @${sensitive.raw} looks sensitive, and mentioning it would send its content to the model. Reference the values as env vars instead, allow the file with \`secretgate allow --path '${sensitive.raw}'\`, or add ${ALLOW_TAG} to send it anyway.`;
-    return {
-      stdout: JSON.stringify({ decision: "block", reason: redactPromptReason(prompt, reason2) }),
-      exit: 0
-    };
-  }
-  if (masked !== void 0) {
-    return {
-      stdout: JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: "UserPromptSubmit",
-          additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.
-
-<<<
-${redactTextSafely(masked, new Vault(), "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS }).text}
->>>`
-        }
-      }),
-      exit: 0
-    };
-  }
+  const pending = session && isResend(original) ? takePendingPrompt(session) : void 0;
+  if (pending !== void 0) return resendCopy(pending, cfg, cwd, true);
+  const truncated = input.__secretgate_prompt_truncated === true;
+  if (isHostGeneratedPrompt(original) || input.__secretgate_host_prompt === true) return hostPrompt(original, cfg, truncated);
   const vault = new Vault();
-  const r = redactTextSafely(prompt, vault, "claude-code:prompt", { allowlist: cfg.allowlist, deadlineMs: SCAN_DEADLINE_MS });
-  if (r.findings.length === 0) return PASS;
+  const allow = original.includes(ALLOW_TAG);
+  const copy = mentionCopy(original, cfg, cwd, allow ? void 0 : vault);
+  if (allow && copy.withheld.length === 0) return PASS;
+  const r = allow ? { text: copy.text, findings: [], withheld: false } : maskPrompt(copy.text, vault, cfg);
+  if (truncated) {
+    r.text = `${r.text}${r.text ? "\n" : ""}${UNREAD_PROMPT_NOTICE}`;
+    r.withheld = true;
+  }
+  if (r.findings.length === 0 && !r.withheld && copy.withheld.length === 0 && copy.masked.length === 0) {
+    if (copy.context.length === 0) return PASS;
+    return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: copy.context.join("\n") } }), exit: 0 };
+  }
+  const strict = allow || !hasAllowlist(cfg.allowlist) ? r : maskPrompt(copy.text, vault, { ...cfg, allowlist: {} });
+  if (truncated && strict !== r) strict.text = `${strict.text}${strict.text ? "\n" : ""}${UNREAD_PROMPT_NOTICE}`;
+  return maskedCopyFlow(
+    original,
+    { ...r, text: strict.text, withheld: r.withheld || strict.withheld, seeds: [...r.findings, ...strict.findings] },
+    copy,
+    session,
+    opts,
+    vault
+  );
+}
+var hasAllowlist = (a) => Boolean(a?.sha256?.length || a?.rules?.length || a?.paths?.length);
+var UNREAD_PROMPT_NOTICE = "[secretgate withheld the rest of this prompt: it is too large to be read whole]";
+var PREVIEW_CHARS = 64 * 1024;
+function maskedCopyFlow(original, r, copy, session, opts, vault = new Vault(), scopeOnly = false) {
   const rules = [...new Set(r.findings.map((f) => f.ruleId))].join(", ");
   let saved = false;
   let automatic = false;
   if (session) {
     try {
-      automatic = savePendingPrompt(session, original, autoResendMultiline || !/[\r\n]/.test(original));
+      automatic = savePendingPrompt(session, original, opts.autoResendMultiline !== false || !/[\r\n]/.test(original), r.text, scopeOnly);
       saved = true;
     } catch {
     }
   }
-  const heading = saved ? `secretgate masked ${r.findings.length} secret(s) in this prompt (rules: ${rules}) \u2014 nothing was sent.
-${automatic ? "Resending this masked version automatically \u2014 if nothing happens, type `go`." : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):` : `secretgate blocked this prompt: detected ${rules}.
+  const render2 = (names) => {
+    const what = [];
+    if (r.findings.length > 0) what.push(`masked ${r.findings.length} secret(s) in this prompt (rules: ${rules})`);
+    for (const raw of copy.masked)
+      what.push(names ? `masked the values of @${raw}, which looks sensitive` : "masked the values of a sensitive file it mentions");
+    for (const raw of copy.withheld) what.push(names ? `withheld @${raw}` : "withheld a file it mentions");
+    if (r.withheld) what.push("withheld the part of it that could not be scanned in time");
+    const heading = saved ? `secretgate ${what.join("; ")} \u2014 nothing was sent.
+${automatic ? "Resending this masked version automatically \u2014 if nothing happens, type `go`." : "Clear the restored input if needed. Type `go` (or `.`) to send this masked version"} (placeholders map to your real values locally and are restored when written to files):` : `secretgate blocked this prompt: ${r.findings.length > 0 ? `detected ${rules}` : what.join("; ")}.
 
 A redacted copy you can resend (placeholders map to your real values locally and will be restored when written to files):`;
-  const reason = [
-    heading,
-    "",
-    redactTextSafely(prompt, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
-    "",
-    `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`
-  ].join("\n");
+    const preview = r.text.length > PREVIEW_CHARS ? `${r.text.slice(0, PREVIEW_CHARS)}
+\u2026 (${r.text.length - PREVIEW_CHARS} more characters in the copy)` : r.text;
+    const lines = [heading, "", preview];
+    if (r.findings.length > 0 || copy.masked.length > 0)
+      lines.push("", `To send the original anyway, add ${ALLOW_TAG} to your prompt. To permanently allow a value: \`secretgate allow <value>\`.`);
+    const text = lines.join("\n");
+    try {
+      return redactText(text, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }, (t, found) => expandCopies(t, found, seeds)).text;
+    } catch {
+      return text;
+    }
+  };
+  const seeds = r.seeds ?? r.findings;
+  let reason = render2(true);
+  if (seeds.some((f) => reason.includes(f.secret))) reason = render2(false);
   return {
     stdout: JSON.stringify({
       decision: "block",
-      reason: redactTextSafely(reason, vault, "prompt:reason", { deadlineMs: SCAN_DEADLINE_MS }).text,
-      ...suppressOriginalPrompt ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}
+      reason,
+      ...opts.suppressOriginalPrompt !== false ? { hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } } : {}
     }),
     exit: 0
   };
 }
-function deny(reason) {
+function resendCopy(masked, cfg, cwd, scan4) {
+  const scoped = mentionCopy(masked, cfg, cwd, void 0).text;
+  const text = scan4 ? maskPrompt(scoped, new Vault(), cfg).text : scoped;
   return {
     stdout: JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason }
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: `secretgate: the user's previous message, with secrets replaced by placeholders, follows. Treat it as the user's actual request and act on it now. Refer to secrets by their SECRETGATE_ placeholders; real values are restored locally when written to files.
+
+<<<
+${text}
+>>>`
+      }
     }),
     exit: 0
   };
 }
-function ask(reason) {
-  return {
-    stdout: JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason }
-    }),
-    exit: 0
-  };
+function hostPrompt(prompt, cfg, truncated = false) {
+  let unscanned = truncated;
+  const rules = new Set(resultScanner(cfg.allowlist, performance.now() + SCAN_DEADLINE_MS, () => unscanned = true)(prompt).map((f) => f.ruleId));
+  const messages = [];
+  if (rules.size > 0)
+    messages.push(
+      `secretgate: a message from the agent host (a background task's notification) holds a secret (${[...rules].join(", ")}) and reached the model as it is: it is not a prompt you typed, so it was not held back. secretgate masks it in this session's transcript; rotate the value if it is real.`
+    );
+  if (unscanned) messages.push("secretgate: part of a message from the agent host (a background task's notification) could not be scanned in time.");
+  return messages.length > 0 ? { stdout: JSON.stringify({ systemMessage: messages.join("\n") }), exit: 0 } : PASS;
 }
 function normalizeToolName(name) {
   switch (name.toLowerCase()) {
@@ -19232,26 +20543,63 @@ function normalizeToolName(name) {
   }
 }
 var RESTORE_TOOLS = /* @__PURE__ */ new Set(["Write", "Edit"]);
-function preToolUse(input, cfg) {
+function preToolUse(input, cfg, disabled) {
   const cwd = str2(input.cwd) ?? process.cwd();
-  const decision = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, cwd, { disabled: false });
-  if (decision?.action === "deny") return deny(decision.reason);
-  if (decision?.action === "ask") return ask(decision.reason);
-  return restoreOnly(input, cfg);
+  const decision = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, cwd, { disabled });
+  if (decision && decision.action !== "warn") {
+    try {
+      saveToolDecision(input, decision);
+    } catch {
+    }
+  }
+  const restored = restoredInput(input, cfg);
+  const masked = disabled && decision?.action !== "withhold-output" ? void 0 : maskBashCall(input, restored ?? input.tool_input, cfg, decision);
+  const updated = masked ?? restored;
+  const result = updated === void 0 ? DEFER : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: updated } }), exit: 0 };
+  return decision ? addSystemMessage(result, decisionMessage(decision)) : result;
 }
-function restoreOnly(input, cfg) {
+function decisionMessage(d) {
+  return d.action === "withhold-output" ? `${d.reason} The call runs; its output is withheld from the model.` : d.reason;
+}
+function restoredInput(input, cfg) {
   const toolName = normalizeToolName(String(input.tool_name ?? ""));
   const toolInput = input.tool_input ?? {};
-  if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return DEFER;
+  if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return void 0;
   const vault = new Vault();
   const { value, changed } = mapStrings(toolInput, (s) => restorePlaceholders(s, vault).text);
-  if (!changed) return DEFER;
-  return {
-    stdout: JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: value }
-    }),
-    exit: 0
-  };
+  return changed ? value : void 0;
+}
+var writesFiles = (input) => RESTORE_TOOLS.has(normalizeToolName(String(input.tool_name ?? "")));
+function oversizedPreToolUse(input, cfg) {
+  const write = writesFiles(input);
+  if (!write)
+    try {
+      saveToolDecision(input, { action: "mask-output", reason: "secretgate: this call could not be checked before it ran" });
+    } catch {
+    }
+  let restored;
+  try {
+    restored = restoredInput(input, cfg);
+  } catch {
+  }
+  const result = restored === void 0 ? DEFER : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
+  return addSystemMessage(
+    result,
+    `secretgate: this ${String(input.tool_name ?? "tool")} call is too large to be checked before it runs (project scope, sensitive paths, secretgate's own settings)${write ? "" : "; every value in its output is masked"}.`
+  );
+}
+function maskBashCall(input, toolInput, cfg, decision) {
+  const guarded = decision?.action === "mask-output" || decision?.action === "withhold-output";
+  if (!cfg.maskBashOutput || input.permission_mode !== "bypassPermissions" && !guarded) return void 0;
+  if (normalizeToolName(String(input.tool_name ?? "")) !== "Bash") return void 0;
+  try {
+    const mode = decision?.action === "mask-output" ? "sensitive" : decision?.action === "withhold-output" ? "withhold" : "rules";
+    const masker = maskerCommand(maskerInvocation(), mode);
+    if (masker === void 0) return void 0;
+    return wrapShellInput(toolInput, (command) => wrapBashCommand(command, masker));
+  } catch {
+    return void 0;
+  }
 }
 function scopeFilter(input, cfg) {
   if (cfg.scopes.length === 0) return { value: input.tool_response, changed: false };
@@ -19259,16 +20607,22 @@ function scopeFilter(input, cfg) {
   if (call2.kind !== "search" && call2.kind !== "list") return { value: input.tool_response, changed: false };
   return filterSearchOutput(cfg.scopes, input.tool_response, str2(input.cwd) ?? process.cwd());
 }
-function updatedOutput(value) {
+function updatedOutput(value, systemMessage) {
   return {
     stdout: JSON.stringify({
+      ...systemMessage ? { systemMessage } : {},
       hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: value }
     }),
     exit: 0
   };
 }
-function postToolUse(input, cfg, lib) {
+var SENSITIVE_UNMASKABLE = "[secretgate withheld this part of the tool output: it comes from a sensitive file and is not text that can be masked]";
+function postToolUse(input, cfg, lib, decision) {
   if (!("tool_response" in input)) return PASS;
+  if (decision && decision.action !== "warn") keepForBackgroundTask(input, decision);
+  if (decision?.action === "withhold-output") return withholdOutput(decision.reason, input);
+  const sensitive = decision?.action === "mask-output";
+  if (sensitive) lib = void 0;
   const toolName = String(input.tool_name ?? "");
   const filtered = scopeFilter(input, cfg);
   const vault = new Vault();
@@ -19288,7 +20642,13 @@ function postToolUse(input, cfg, lib) {
       first.set(s, { text: r.text, ms });
     }
   } : void 0;
-  const redact = eventRedactor(vault, source, cfg.allowlist, remember);
+  const firstOut = /* @__PURE__ */ new Map();
+  const ruleRedact = eventRedactor(vault, source, cfg.allowlist, remember);
+  const redact = (s) => {
+    const out = ruleRedact(s);
+    if (lib && !inKey) firstOut.set(s, out);
+    return out;
+  };
   const redactKey = (k) => {
     inKey = true;
     try {
@@ -19314,7 +20674,7 @@ function postToolUse(input, cfg, lib) {
       const known = answered.get(s);
       if (known !== void 0) return known;
       const pass = first.get(s);
-      let out = pass?.text ?? s;
+      let out = pass?.text ?? firstOut.get(s) ?? s;
       const extra = v.extra.get(s);
       if (extra && pass !== void 0) {
         const left = v.deadline - lib.verifierNow();
@@ -19339,19 +20699,59 @@ function postToolUse(input, cfg, lib) {
     } else for (const [s, p] of first) answered.set(s, p.text);
     if (v.completed) lib.recordHandled(input.session_id, [...answered.values()]);
   }
+  if (sensitive) {
+    const deadline = performance.now() + scanDeadlineMs();
+    const masked = mapStrings(
+      value,
+      (s) => maskSensitiveValues(s, vault, source, deadline) ?? SENSITIVE_UNMASKABLE,
+      (k, v, parent) => skip(k, v, parent) || isStructural(k, v),
+      (k) => k
+    );
+    value = masked.value;
+    changed ||= masked.changed;
+  }
   if (!changed && !filtered.changed) return PASS;
   return updatedOutput(value);
 }
-function postToolBatch(input, cfg, lib) {
+function keepForBackgroundTask(input, decision) {
+  if (normalizeToolName(String(input.tool_name ?? "")) !== "Bash") return;
+  const response = input.tool_response;
+  const id = [response?.backgroundTaskId, response?.shellId, response?.taskId, response?.bash_id].find((v) => typeof v === "string" && v);
+  if (!id && input.tool_input?.run_in_background !== true) return;
+  try {
+    if (id) saveTaskDecision(str2(input.session_id) ?? "", id, decision);
+  } catch {
+  }
+}
+function postToolBatch(input, cfg, lib, queueScrub) {
   const calls = Array.isArray(input.tool_calls) ? input.tool_calls : [];
   const deadline = performance.now() + scanDeadlineMs();
   const tools = /* @__PURE__ */ new Set();
   const rules = /* @__PURE__ */ new Set();
+  const unscanned = /* @__PURE__ */ new Set();
   const results = [];
+  const unapplied = /* @__PURE__ */ new Map();
+  for (const call2 of calls) {
+    if (call2 === null || typeof call2 !== "object") continue;
+    const c = call2;
+    let decision;
+    try {
+      decision = takeToolDecision({ session_id: input.session_id, tool_use_id: c.tool_use_id, tool_name: c.tool_name, tool_input: c.tool_input });
+    } catch {
+      decision = void 0;
+    }
+    if (!decision || decision.action === "warn") continue;
+    const command = c.tool_input?.command;
+    if (typeof command === "string" && isWrapped(command)) continue;
+    const what = decision.action === "withhold-output" ? "out of the project scope" : "from a sensitive file";
+    const tools2 = unapplied.get(what) ?? /* @__PURE__ */ new Set();
+    tools2.add(String(c.tool_name ?? "a tool"));
+    unapplied.set(what, tools2);
+  }
   for (const call2 of calls) {
     if (call2 === null || typeof call2 !== "object" || !("tool_response" in call2)) continue;
-    const findings = resultScanner(cfg.allowlist, deadline);
     const tool = String(call2.tool_name ?? "a tool");
+    const findings = resultScanner(cfg.allowlist, deadline, () => unscanned.add(tool));
     const strings2 = [];
     results.push({ tool, strings: strings2 });
     const blocks = Array.isArray(call2.tool_response) ? call2.tool_response : [];
@@ -19375,12 +20775,23 @@ function postToolBatch(input, cfg, lib) {
       scanned
     );
   }
-  if (rules.size === 0) return lib ? verifierBatchReport(results, cfg, lib, input.session_id) : PASS;
-  return stopTurn(
-    `the result of ${[...tools].join(", ")} still holds a secret (${[...rules].join(", ")}) on its way to the model. A hook can rewrite the output of a successful call only: this is the output of a call that failed (a command that exits non-zero, a tool error), or one whose redacted output Claude Code did not apply`,
-    input.session_id,
-    "that result stays in this session's transcript, so start a fresh session (if the value is not a secret, `secretgate allow` it first)"
-  );
+  if (rules.size === 0 && unscanned.size === 0 && unapplied.size === 0) return lib ? verifierBatchReport(results, cfg, lib, input.session_id) : PASS;
+  const messages = [];
+  if (unapplied.size > 0) {
+    queueScrub();
+    for (const [what, tools2] of unapplied)
+      messages.push(
+        `secretgate: the output of ${[...tools2].join(", ")} (${what}) could not be masked: the call failed, and a hook can rewrite the output of a successful call only. It reached the model as printed. secretgate masks this session's transcript; rotate any value it showed if it is real.`
+      );
+  }
+  if (rules.size > 0) {
+    queueScrub();
+    messages.push(
+      `secretgate: the result of ${[...tools].join(", ")} holds a secret (${[...rules].join(", ")}) that reached the model as the tool printed it. A hook can rewrite the output of a successful call only: this is the output of a call that failed (a command that exits non-zero, a tool error), or one whose redacted output Claude Code did not apply. The session goes on; secretgate masks the value in this session's transcript. Rotate it if it is real (if it is not a secret, \`secretgate allow\` it).`
+    );
+  }
+  if (unscanned.size > 0) messages.push(`secretgate: part of the result of ${[...unscanned].join(", ")} could not be scanned in time on its way to the model.`);
+  return { stdout: JSON.stringify({ systemMessage: messages.join("\n") }), exit: 0 };
 }
 function verifierBatchReport(results, cfg, lib, session) {
   const handled = lib.takeHandled(session);
@@ -19405,22 +20816,18 @@ async function handleCodex(event, rawStdin) {
     suppressOriginalPrompt: false,
     autoResendMultiline: true
   });
-  if (event === "pre-tool-use" && r.stdout.trim()) {
-    const output = JSON.parse(r.stdout);
-    if (output.hookSpecificOutput?.permissionDecision === "ask") {
-      output.hookSpecificOutput.permissionDecision = "deny";
-      output.hookSpecificOutput.permissionDecisionReason += " Codex cannot ask for approval from a hook, so this was refused: run the command yourself if you meant it.";
-      return { ...r, stdout: JSON.stringify(output) };
-    }
+  if (!r.stdout.trim()) return r;
+  const output = JSON.parse(r.stdout);
+  delete output.systemMessage;
+  if (event === "pre-tool-use") {
     if (output.hookSpecificOutput?.updatedInput !== void 0) {
       output.hookSpecificOutput.permissionDecision = "allow";
       return { ...r, stdout: JSON.stringify(output) };
     }
+    return { stdout: "", exit: r.exit };
   }
   if (event === "post-tool-use") {
-    if (!r.stdout.trim()) return r;
-    const output = JSON.parse(r.stdout);
-    const replacement = output.continue === false ? "[secretgate withheld this tool output: it could not be scanned safely]" : output.hookSpecificOutput?.updatedToolOutput;
+    const replacement = output.hookSpecificOutput?.updatedToolOutput;
     if (replacement === void 0) return { stdout: "", exit: r.exit };
     const shell = replacement;
     const text = typeof replacement === "string" ? replacement : shell && typeof shell === "object" && typeof shell.stdout === "string" ? `${shell.stdout}${typeof shell.stderr === "string" && shell.stderr ? `
@@ -19436,14 +20843,14 @@ ${text}`
       exit: 0
     };
   }
-  return r === DEFER ? { stdout: "", exit: 0 } : r;
+  return Object.keys(output).length > 0 ? { ...r, stdout: JSON.stringify(output) } : { stdout: "", exit: r.exit };
 }
 
 // src/install/allow-store.ts
 init_main();
 init_config2();
 init_fs_atomic();
-import { mkdirSync as mkdirSync12, readFileSync as readFileSync12 } from "fs";
+import { mkdirSync as mkdirSync12, readFileSync as readFileSync14 } from "fs";
 import { dirname as dirname10 } from "path";
 var AllowlistFileError = class extends Error {
 };
@@ -19453,7 +20860,7 @@ function writeAllow(add) {
   mkdirSync12(dirname10(path), { recursive: true, mode: 448 });
   let text;
   try {
-    text = readFileSync12(path, "utf8");
+    text = readFileSync14(path, "utf8");
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
     text = "";
@@ -19523,20 +20930,20 @@ function placeOurGroup(groups, ours3, group) {
 }
 
 // src/install/hook-marker.ts
-import { existsSync as existsSync8, readFileSync as readFileSync13 } from "fs";
-import { dirname as dirname11, join as join17, resolve as resolve10 } from "path";
+import { existsSync as existsSync9, readFileSync as readFileSync15 } from "fs";
+import { dirname as dirname11, join as join18, resolve as resolve10 } from "path";
 var EVENTS = /* @__PURE__ */ new Set(["user-prompt-submit", "pre-tool-use", "post-tool-use", "post-tool-batch", "stop"]);
 var PROGRAM = /^secretgate(?:\.(?:mjs|cjs|js|exe))?$/i;
 var RUNTIME = /^(?:node|nodejs|bun|tsx)(?:\.exe)?$/i;
-var ASSIGNMENT2 = /^[A-Za-z_][A-Za-z0-9_]*=/;
+var ASSIGNMENT3 = /^[A-Za-z_][A-Za-z0-9_]*=/;
 var words2 = (s) => [...s.matchAll(/(?:"[^"]*"|'[^']*'|[^\s"']+)+/g)].map((m) => m[0].replace(/"([^"]*)"|'([^']*)'/g, (_, d, q) => d ?? q ?? ""));
 var base = (p) => p.split(/[\\/]/).pop() ?? p;
 var CHECKOUT_ENTRY = /(?:^|[\\/])src[\\/](?:main|cli)\.ts$/;
 function ourCheckout(entry) {
   const file = resolve10(entry);
-  if (!existsSync8(file)) return /secretgate/i.test(entry);
+  if (!existsSync9(file)) return /secretgate/i.test(entry);
   try {
-    const pkg = JSON.parse(readFileSync13(join17(dirname11(dirname11(file)), "package.json"), "utf8"));
+    const pkg = JSON.parse(readFileSync15(join18(dirname11(dirname11(file)), "package.json"), "utf8"));
     return pkg?.name === "secretgate";
   } catch {
     return false;
@@ -19546,7 +20953,7 @@ function isSecretgateHook(command, agent) {
   if (typeof command !== "string") return false;
   const w = words2(command.trim());
   let i = 0;
-  while (i < w.length && ASSIGNMENT2.test(w[i])) i++;
+  while (i < w.length && ASSIGNMENT3.test(w[i])) i++;
   let runtime = false;
   if (i < w.length && RUNTIME.test(base(w[i]))) {
     runtime = true;
@@ -19563,8 +20970,8 @@ function isSecretgateHook(command, agent) {
 // src/install/json-merge.ts
 init_fs_atomic();
 init_paths();
-import { copyFileSync as copyFileSync2, existsSync as existsSync9, readdirSync as readdirSync4, readFileSync as readFileSync14, rmSync as rmSync7 } from "fs";
-import { basename as basename9, dirname as dirname12, join as join18 } from "path";
+import { copyFileSync as copyFileSync2, existsSync as existsSync10, readdirSync as readdirSync5, readFileSync as readFileSync16, rmSync as rmSync9 } from "fs";
+import { basename as basename9, dirname as dirname12, join as join19 } from "path";
 var SettingsParseError = class extends Error {
   constructor(path, cause) {
     super(`refusing to edit ${path}: it is not valid JSON (${cause}). Fix it manually, then re-run.`);
@@ -19605,8 +21012,8 @@ function editJsonFile(path, mutate, opts = {}) {
   assertWithin(path, opts.within ?? [dirname12(path)]);
   let original;
   let obj = {};
-  if (existsSync9(path)) {
-    original = readFileSync14(path, "utf8");
+  if (existsSync10(path)) {
+    original = readFileSync16(path, "utf8");
     if (original.trim() !== "") {
       try {
         obj = JSON.parse(original);
@@ -19631,7 +21038,7 @@ function editJsonFile(path, mutate, opts = {}) {
     backupPath = `${path}.secretgate-backup-${stamp}`;
     if (opts.latestBackupOnly) {
       const prefix2 = `${basename9(path)}.secretgate-backup-`;
-      for (const f of readdirSync4(dirname12(path))) if (f.startsWith(prefix2)) rmSync7(join18(dirname12(path), f), { force: true });
+      for (const f of readdirSync5(dirname12(path))) if (f.startsWith(prefix2)) rmSync9(join19(dirname12(path), f), { force: true });
     }
     copyFileSync2(path, backupPath);
   }
@@ -19640,9 +21047,9 @@ function editJsonFile(path, mutate, opts = {}) {
 }
 
 // src/install/claude-code.ts
-import { existsSync as existsSync10, readFileSync as readFileSync15, rmSync as rmSync8 } from "fs";
+import { existsSync as existsSync11, readFileSync as readFileSync17, rmSync as rmSync10 } from "fs";
 import { dirname as dirname13 } from "path";
-var CC_DENY_RULES = [
+var FORMER_DENY_RULES = [
   "Read(**/.env)",
   "Read(**/.env.local)",
   "Read(**/.env.*.local)",
@@ -19664,6 +21071,7 @@ var CC_DENY_RULES = [
   "Read(~/.secretgate/vault.key)"
 ];
 var RETIRED_DENY_RULES = [
+  ...FORMER_DENY_RULES,
   "Read(**/*.pem)",
   "Read(**/*.key)",
   "Read(**/id_rsa*)",
@@ -19694,14 +21102,14 @@ var LEGACY_DENY_RULES = [
   "Read(**/.docker/config.json)",
   "Read(**/credentials.json)"
 ];
-var LEGACY_KEPT_RULES = LEGACY_DENY_RULES.filter((r) => CC_DENY_RULES.includes(r));
-function unrecordedLegacyRules(deny2, recorded) {
-  if (recorded === void 0) return LEGACY_DENY_RULES.every((r) => deny2.includes(r)) ? LEGACY_DENY_RULES : [];
-  return LEGACY_KEPT_RULES.every((r) => deny2.includes(r) && !recorded.includes(r)) ? LEGACY_KEPT_RULES : [];
+var LEGACY_KEPT_RULES = LEGACY_DENY_RULES.filter((r) => FORMER_DENY_RULES.includes(r));
+function unrecordedLegacyRules(deny, recorded) {
+  if (recorded === void 0) return LEGACY_DENY_RULES.every((r) => deny.includes(r)) ? LEGACY_DENY_RULES : [];
+  return LEGACY_KEPT_RULES.every((r) => deny.includes(r) && !recorded.includes(r)) ? LEGACY_KEPT_RULES : [];
 }
-function retiredRulesToRemove(deny2, owned) {
-  const legacyInstall = LEGACY_DENY_RULES.every((r) => deny2.includes(r));
-  return RETIRED_DENY_RULES.filter((r) => deny2.includes(r) && (owned.includes(r) || legacyInstall));
+function retiredRulesToRemove(deny, owned) {
+  const legacyInstall = LEGACY_DENY_RULES.every((r) => deny.includes(r));
+  return RETIRED_DENY_RULES.filter((r) => deny.includes(r) && (owned.includes(r) || legacyInstall));
 }
 var PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|mcp__.*";
 var BATCH_HOOK_MIN_VERSION = "2.1.101";
@@ -19749,9 +21157,7 @@ function settingsTree(settingsPath, root) {
 function installClaudeCode({ settingsPath, command, root, claudeVersion }) {
   const recentEvents = claudeCodeTakesBatchHook(claudeVersion);
   const { ownershipPath, within } = settingsTree(settingsPath, root);
-  const previous = existsSync10(ownershipPath) ? JSON.parse(readFileSync15(ownershipPath, "utf8")) : {};
-  const added = [];
-  const adopted = [];
+  const previous = existsSync11(ownershipPath) ? JSON.parse(readFileSync17(ownershipPath, "utf8")) : {};
   const report = editJsonFile(
     settingsPath,
     (s) => {
@@ -19765,21 +21171,23 @@ function installClaudeCode({ settingsPath, command, root, claudeVersion }) {
         if (matcher) group.matcher = matcher;
         placeOurs(s.hooks, event, group);
       }
-      s.permissions ??= {};
-      const current = Array.isArray(s.permissions.deny) ? s.permissions.deny : [];
+      const current = Array.isArray(s.permissions?.deny) ? s.permissions.deny : [];
       const owned = previous.deny ?? [];
-      const retired = /* @__PURE__ */ new Set([...owned.filter((r) => !CC_DENY_RULES.includes(r)), ...retiredRulesToRemove(current, owned)]);
-      const deny2 = current.filter((r) => !retired.has(r));
-      added.push(...CC_DENY_RULES.filter((r) => !deny2.includes(r)));
-      adopted.push(...unrecordedLegacyRules(current, previous.deny));
-      s.permissions.deny = [...deny2, ...added];
+      const strings2 = current.filter((r) => typeof r === "string");
+      const retired = /* @__PURE__ */ new Set([...owned, ...retiredRulesToRemove(strings2, owned), ...unrecordedLegacyRules(current, previous.deny)]);
+      const deny = current.filter((r) => !(typeof r === "string" && retired.has(r)));
+      if (s.permissions && typeof s.permissions === "object") {
+        if (deny.length > 0) s.permissions.deny = deny;
+        else delete s.permissions.deny;
+        if (Object.keys(s.permissions).length === 0) delete s.permissions;
+      }
     },
     { within }
   );
   editJsonFile(
     ownershipPath,
     (state) => {
-      state.deny = [.../* @__PURE__ */ new Set([...previous.deny ?? [], ...added, ...adopted])].filter((r) => CC_DENY_RULES.includes(r));
+      state.deny = [];
     },
     { latestBackupOnly: true, within }
   );
@@ -19787,7 +21195,7 @@ function installClaudeCode({ settingsPath, command, root, claudeVersion }) {
 }
 function uninstallClaudeCode({ settingsPath, root }) {
   const { ownershipPath, within } = settingsTree(settingsPath, root);
-  const recorded = existsSync10(ownershipPath) ? JSON.parse(readFileSync15(ownershipPath, "utf8")).deny ?? [] : void 0;
+  const recorded = existsSync11(ownershipPath) ? JSON.parse(readFileSync17(ownershipPath, "utf8")).deny ?? [] : void 0;
   const report = editJsonFile(
     settingsPath,
     (s) => {
@@ -19796,25 +21204,25 @@ function uninstallClaudeCode({ settingsPath, root }) {
         if (Object.keys(s.hooks).length === 0) delete s.hooks;
       }
       if (Array.isArray(s.permissions?.deny)) {
-        const deny2 = s.permissions.deny;
-        const owned = [...recorded ?? [], ...unrecordedLegacyRules(deny2, recorded)];
-        s.permissions.deny = deny2.filter((r) => !(typeof r === "string" && owned.includes(r)));
+        const deny = s.permissions.deny;
+        const owned = [...recorded ?? [], ...unrecordedLegacyRules(deny, recorded)];
+        s.permissions.deny = deny.filter((r) => !(typeof r === "string" && owned.includes(r)));
         if (s.permissions.deny.length === 0) delete s.permissions.deny;
         if (Object.keys(s.permissions).length === 0) delete s.permissions;
       }
     },
     { within }
   );
-  if (existsSync10(ownershipPath)) rmSync8(ownershipPath);
+  if (existsSync11(ownershipPath)) rmSync10(ownershipPath);
   return report;
 }
 
 // src/install/codex.ts
 init_fs_atomic();
 import { createHash as createHash9 } from "crypto";
-import { copyFileSync as copyFileSync3, existsSync as existsSync11, mkdirSync as mkdirSync13, readFileSync as readFileSync16, realpathSync as realpathSync6 } from "fs";
+import { copyFileSync as copyFileSync3, existsSync as existsSync12, mkdirSync as mkdirSync13, readFileSync as readFileSync18, realpathSync as realpathSync6 } from "fs";
 import { homedir as homedir10 } from "os";
-import { dirname as dirname14, join as join19, resolve as resolve11 } from "path";
+import { dirname as dirname14, join as join20, resolve as resolve11 } from "path";
 
 // node_modules/.pnpm/smol-toml@1.9.1/node_modules/smol-toml/dist/error.js
 function getLineColFromPtr(string, ptr) {
@@ -20590,7 +21998,7 @@ var TomlEditError = class extends Error {
 var MANUAL_SNIPPET = `[features]
 hooks = true`;
 var BARE_KEY = /[A-Za-z0-9_-]+/y;
-var TOKEN = /[A-Za-z0-9_+\-.:]+/y;
+var TOKEN2 = /[A-Za-z0-9_+\-.:]+/y;
 var DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 var TIME_AFTER_SPACE = / \d{2}:[0-9:.+\-Zz]*/y;
 var HEX = /^[0-9A-Fa-f]+$/;
@@ -20782,8 +22190,8 @@ var Scanner = class {
       this.i++;
       return { span: { start, end: this.i }, kind: "inline", entries, open: open2, close };
     }
-    TOKEN.lastIndex = this.i;
-    const m = TOKEN.exec(s);
+    TOKEN2.lastIndex = this.i;
+    const m = TOKEN2.exec(s);
     if (!m) this.fail("expected a value");
     this.i += m[0].length;
     if (DATE_ONLY.test(m[0])) {
@@ -20985,19 +22393,20 @@ function hooksFeatureEnabled(content) {
     return false;
   }
 }
-function nextFeatureRemoval(doc) {
+function nextFeatureRemoval(doc, markedOnly) {
   const isOurs = (st) => st.kind === "keyval" && samePath2(st.path, FEATURE_HOOKS) && valueText(doc, st) === "true";
   for (const [n, startComment] of doc.comments.entries()) {
     if (doc.text.slice(startComment.span.start, startComment.span.end).trim() !== BLOCK_START) continue;
     const endComment = doc.comments.slice(n + 1).find((c) => doc.text.slice(c.span.start, c.span.end).trim() === BLOCK_END);
     if (!endComment) continue;
-    const inside2 = doc.top.filter((st) => st.startLine > startComment.line && st.endLine < endComment.line);
-    const header = inside2[0];
-    if (inside2.length === 2 && header?.kind === "header" && !header.array && samePath2(header.path, FEATURES) && isOurs(inside2[1])) {
+    const inside3 = doc.top.filter((st) => st.startLine > startComment.line && st.endLine < endComment.line);
+    const header = inside3[0];
+    if (inside3.length === 2 && header?.kind === "header" && !header.array && samePath2(header.path, FEATURES) && isOurs(inside3[1])) {
       return [removeLines(doc, startComment.line, endComment.line, true)];
     }
+    if (markedOnly) continue;
     const splices = [removeLines(doc, endComment.line, endComment.line, false)];
-    const featuresHeader = inside2.find((st) => st.kind === "header" && !st.array && samePath2(st.path, FEATURES));
+    const featuresHeader = inside3.find((st) => st.kind === "header" && !st.array && samePath2(st.path, FEATURES));
     const hooks = featuresHeader ? tableBody(doc, featuresHeader).find(isOurs) : void 0;
     if (hooks && featuresHeader) {
       splices.push(removeLines(doc, hooks.startLine, hooks.endLine, false));
@@ -21025,10 +22434,10 @@ function nextFeatureRemoval(doc) {
   }
   return void 0;
 }
-function disableHooksFeature(content) {
+function disableHooksFeature(content, { markedOnly = false } = {}) {
   let out = content;
   for (let guard = 0; guard < 64; guard++) {
-    const splices = nextFeatureRemoval(scan2(out));
+    const splices = nextFeatureRemoval(scan2(out), markedOnly);
     if (!splices) return { content: out, changed: out !== content };
     out = apply(out, splices);
   }
@@ -21174,14 +22583,53 @@ function staleHookTrustKeys(content, hooksPath, hashes, keep) {
   }
   return stale;
 }
-function configUsesHooksFeature(content) {
+function configDefinesHooks(content) {
   let doc;
   try {
     doc = scan2(content);
   } catch {
     return true;
   }
-  return doc.all.some((st) => st.path[0] === "hooks" && st.path.length >= 2 && st.path[1] !== "state" || st.path[0] === "plugins");
+  return doc.all.some((st) => st.path[0] === "hooks" && st.path.length >= 2 && st.path[1] !== "state");
+}
+function configHasPlugins(content) {
+  let doc;
+  try {
+    doc = scan2(content);
+  } catch {
+    return true;
+  }
+  return doc.all.some((st) => st.path[0] === "plugins");
+}
+function removeProjectTables(content, drop2) {
+  const doc = scan2(content);
+  const splices = [];
+  const removed = [];
+  for (const header of doc.top) {
+    if (header.kind !== "header" || header.array || header.path.length !== 2 || header.path[0] !== "projects") continue;
+    const path = header.path[1];
+    if (removed.includes(path) || !drop2(path)) continue;
+    const prefix2 = ["projects", path];
+    const body = tableBody(doc, header);
+    const elsewhere = doc.top.some(
+      (st) => st !== header && !body.includes(st) && (startsWith(st.path, prefix2) || st.kind === "keyval" && startsWith(prefix2, st.path))
+    );
+    if (elsewhere) continue;
+    splices.push(removeLines(doc, header.startLine, (body.at(-1) ?? header).endLine, true));
+    removed.push(path);
+  }
+  if (removed.length === 0) return { content, changed: false, removed };
+  const next = apply(content, splices);
+  const before = parseOrThrow(content, (where) => `config.toml is not valid TOML${where}: secretgate left it untouched.`);
+  const after = parseOrThrow(next, (where) => `secretgate's edit of config.toml would not be valid TOML${where}: nothing was written.`);
+  const expected = structuredClone(before);
+  const projects = expected.projects;
+  for (const path of removed) delete projects[path];
+  if (Object.keys(projects).length === 0) delete expected.projects;
+  const none = () => false;
+  if (render(expected, [], none) !== render(after, [], none))
+    throw new TomlEditError("secretgate's edit of config.toml would change settings it does not own: nothing was written.");
+  return { content: next, changed: true, removed };
 }
 function parseOrThrow(content, what) {
   try {
@@ -21243,7 +22691,7 @@ function assertSafeTomlEdit(before, after, trustKeys) {
 
 // src/install/codex.ts
 function codexHome() {
-  return process.env.CODEX_HOME ?? join19(homedir10(), ".codex");
+  return process.env.CODEX_HOME ?? join20(homedir10(), ".codex");
 }
 var ours2 = (handler) => isSecretgateHook(handler?.command, "codex");
 var EVENTS3 = [
@@ -21276,7 +22724,7 @@ function hookTrustHash(event, group, handler) {
   const serialized = JSON.stringify(canonicalize(identity));
   return `sha256:${createHash9("sha256").update(serialized).digest("hex")}`;
 }
-function ourHookTrustEntries(hooksPath, root = JSON.parse(readFileSync16(hooksPath, "utf8"))) {
+function ourHookTrustEntries(hooksPath, root = JSON.parse(readFileSync18(hooksPath, "utf8"))) {
   const entries = [];
   for (const { event } of EVENTS3) {
     for (const [groupIndex, group] of (root.hooks?.[event] ?? []).entries()) {
@@ -21293,8 +22741,8 @@ function ourHookTrustEntries(hooksPath, root = JSON.parse(readFileSync16(hooksPa
 }
 function codexWiringStatus(codexDir) {
   try {
-    const hooksPath = join19(realpathSync6(codexDir), "hooks.json");
-    const config = readFileSync16(join19(codexDir, "config.toml"), "utf8");
+    const hooksPath = join20(realpathSync6(codexDir), "hooks.json");
+    const config = readFileSync18(join20(codexDir, "config.toml"), "utf8");
     const entries = ourHookTrustEntries(hooksPath);
     const trust = readHookTrust(config);
     const trusted = entries.filter((entry) => {
@@ -21308,13 +22756,13 @@ function codexWiringStatus(codexDir) {
 }
 function codexTree(codexDir) {
   const within = [homedir10(), dirname14(resolve11(codexDir))];
-  assertWithin(join19(codexDir, "hooks.json"), within);
-  assertWithin(join19(codexDir, "config.toml"), within);
+  assertWithin(join20(codexDir, "hooks.json"), within);
+  assertWithin(join20(codexDir, "config.toml"), within);
   return within;
 }
 function readHooksRoot(path) {
-  if (!existsSync11(path)) return {};
-  const text = readFileSync16(path, "utf8");
+  if (!existsSync12(path)) return {};
+  const text = readFileSync18(path, "utf8");
   if (text.trim() === "") return {};
   let root;
   try {
@@ -21326,7 +22774,7 @@ function readHooksRoot(path) {
   return root;
 }
 function writeTextWithBackup(path, content) {
-  if (existsSync11(path)) {
+  if (existsSync12(path)) {
     const stamp = (/* @__PURE__ */ new Date()).toISOString().replaceAll(/[:.]/g, "-");
     copyFileSync3(path, `${path}.secretgate-backup-${stamp}`);
   }
@@ -21347,7 +22795,7 @@ function staleTrust(content, hooksPath, ours3, keep) {
 function installCodex({ codexDir, command }) {
   mkdirSync13(codexDir, { recursive: true });
   const within = codexTree(codexDir);
-  const hooksPath = join19(realpathSync6(codexDir), "hooks.json");
+  const hooksPath = join20(realpathSync6(codexDir), "hooks.json");
   let moved = [];
   const wire = (root) => {
     moved = [];
@@ -21365,8 +22813,8 @@ function installCodex({ codexDir, command }) {
   const planned = structuredClone(readHooksRoot(hooksPath));
   wire(planned);
   const mine = ourHookTrustEntries(hooksPath, planned);
-  const configPath2 = join19(codexDir, "config.toml");
-  const current = existsSync11(configPath2) ? readFileSync16(configPath2, "utf8") : "";
+  const configPath2 = join20(codexDir, "config.toml");
+  const current = existsSync12(configPath2) ? readFileSync18(configPath2, "utf8") : "";
   const featureEdit = enableHooksFeature(current);
   const legacyPath = resolve11(codexDir, "hooks.json");
   const legacyKeys = legacyPath === hooksPath ? [] : mine.map((entry) => entry.key.replace(hooksPath, legacyPath));
@@ -21394,10 +22842,20 @@ function installCodex({ codexDir, command }) {
     ]
   };
 }
+function hasHandlers(hooks) {
+  if (hooks === void 0) return false;
+  if (hooks === null || typeof hooks !== "object") return true;
+  return Object.values(hooks).some(
+    (groups) => !Array.isArray(groups) || groups.some((group) => {
+      const handlers = group?.hooks;
+      return !Array.isArray(handlers) || handlers.length > 0;
+    })
+  );
+}
 function uninstallCodex({ codexDir }) {
   const within = codexTree(codexDir);
-  const hooksPath = existsSync11(codexDir) ? join19(realpathSync6(codexDir), "hooks.json") : resolve11(codexDir, "hooks.json");
-  const hooksExist = existsSync11(hooksPath);
+  const hooksPath = existsSync12(codexDir) ? join20(realpathSync6(codexDir), "hooks.json") : resolve11(codexDir, "hooks.json");
+  const hooksExist = existsSync12(hooksPath);
   const mine = hooksExist ? ourHookTrustEntries(hooksPath) : [];
   let moved = [];
   const unwire = (root) => {
@@ -21414,8 +22872,8 @@ function uninstallCodex({ codexDir }) {
   };
   const planned = hooksExist ? structuredClone(readHooksRoot(hooksPath)) : {};
   if (hooksExist) unwire(planned);
-  const configPath2 = join19(codexDir, "config.toml");
-  const current = existsSync11(configPath2) ? readFileSync16(configPath2, "utf8") : void 0;
+  const configPath2 = join20(codexDir, "config.toml");
+  const current = existsSync12(configPath2) ? readFileSync18(configPath2, "utf8") : void 0;
   let next = current;
   if (current !== void 0) {
     const trustKeys = mine.map((entry) => entry.key);
@@ -21424,9 +22882,8 @@ function uninstallCodex({ codexDir }) {
     const carried = moveHookTrust(removed.content, moves);
     const stale = staleTrust(carried.content, hooksPath, mine, []);
     const pruned = removeHookTrust(carried.content, stale);
-    const remaining = planned.hooks;
-    const foreignHooks = remaining !== void 0 && Object.keys(remaining).length > 0;
-    next = foreignHooks || configUsesHooksFeature(pruned.content) ? pruned.content : disableHooksFeature(pruned.content).content;
+    if (hasHandlers(planned.hooks) || configDefinesHooks(pruned.content)) next = pruned.content;
+    else next = disableHooksFeature(pruned.content, { markedOnly: configHasPlugins(pruned.content) }).content;
     assertSafeTomlEdit(current, next, [...trustKeys, ...moves.keys(), ...moves.values(), ...stale]);
   }
   const hooksReport = hooksExist ? editJsonFile(hooksPath, unwire, { within }) : { path: hooksPath, changed: false };
@@ -21438,23 +22895,23 @@ function uninstallCodex({ codexDir }) {
 // src/install/opencode.ts
 init_main();
 init_fs_atomic();
-import { copyFileSync as copyFileSync4, existsSync as existsSync12, mkdirSync as mkdirSync14, readFileSync as readFileSync17, rmSync as rmSync9 } from "fs";
+import { copyFileSync as copyFileSync4, existsSync as existsSync13, mkdirSync as mkdirSync14, readFileSync as readFileSync19, rmSync as rmSync11 } from "fs";
 import { homedir as homedir11 } from "os";
-import { dirname as dirname15, join as join20 } from "path";
+import { dirname as dirname15, join as join21 } from "path";
 var OWNERSHIP_MARKER = "SecretgatePlugin";
 function opencodeConfigDir() {
   const custom = process.env.OPENCODE_CONFIG_DIR;
   if (custom && custom !== "") return custom;
   const xdg = process.env.XDG_CONFIG_HOME;
-  return join20(xdg && xdg !== "" ? xdg : join20(homedir11(), ".config"), "opencode");
+  return join21(xdg && xdg !== "" ? xdg : join21(homedir11(), ".config"), "opencode");
 }
 function opencodePluginFile(configDir) {
-  return join20(configDir, "plugins", "secretgate.js");
+  return join21(configDir, "plugins", "secretgate.js");
 }
 function removeStalePlugin(configDir) {
-  const stale = join20(configDir, "plugin", "secretgate.js");
-  if (!existsSync12(stale) || !readFileSync17(stale, "utf8").includes(OWNERSHIP_MARKER)) return false;
-  rmSync9(stale);
+  const stale = join21(configDir, "plugin", "secretgate.js");
+  if (!existsSync13(stale) || !readFileSync19(stale, "utf8").includes(OWNERSHIP_MARKER)) return false;
+  rmSync11(stale);
   return true;
 }
 var INVOCATION_SLOT = '"@@SECRETGATE_INVOCATION@@"';
@@ -21465,9 +22922,9 @@ function bakeInvocation(content, invocation) {
 function installOpencode(options) {
   const { configDir } = options;
   const target = opencodePluginFile(configDir);
-  const content = bakeInvocation("pluginContent" in options ? options.pluginContent : readFileSync17(options.pluginSource, "utf8"), options.invocation);
-  if (existsSync12(target)) {
-    const existing = readFileSync17(target, "utf8");
+  const content = bakeInvocation("pluginContent" in options ? options.pluginContent : readFileSync19(options.pluginSource, "utf8"), options.invocation);
+  if (existsSync13(target)) {
+    const existing = readFileSync19(target, "utf8");
     if (!existing.includes(OWNERSHIP_MARKER)) {
       throw new Error(`refusing to overwrite ${target}: the existing file is not ours (foreign plugin?). Remove it manually first.`);
     }
@@ -21479,7 +22936,7 @@ function installOpencode(options) {
   return { path: target, changed: true };
 }
 function withoutNpmPin(path) {
-  const text = readFileSync17(path, "utf8");
+  const text = readFileSync19(path, "utf8");
   if (text.trim() === "") return void 0;
   const errors = [];
   const cfg = parse2(text, errors, { allowTrailingComma: true, disallowComments: false });
@@ -21496,15 +22953,15 @@ function uninstallOpencode({ configDir }) {
   const target = opencodePluginFile(configDir);
   const edits = [];
   for (const name of ["opencode.json", "opencode.jsonc"]) {
-    const path = join20(configDir, name);
-    if (!existsSync12(path)) continue;
+    const path = join21(configDir, name);
+    if (!existsSync13(path)) continue;
     assertWithin(path, [homedir11(), dirname15(configDir)]);
     const text = withoutNpmPin(path);
     if (text !== void 0) edits.push({ path, text });
   }
   let changed = false;
-  if (existsSync12(target) && readFileSync17(target, "utf8").includes(OWNERSHIP_MARKER)) {
-    rmSync9(target);
+  if (existsSync13(target) && readFileSync19(target, "utf8").includes(OWNERSHIP_MARKER)) {
+    rmSync11(target);
     changed = true;
   }
   if (removeStalePlugin(configDir)) changed = true;
@@ -21516,36 +22973,696 @@ function uninstallOpencode({ configDir }) {
   return { path: target, changed };
 }
 
+// src/install/purge.ts
+init_fs_atomic();
+import { execFileSync } from "child_process";
+import {
+  closeSync as closeSync8,
+  existsSync as existsSync14,
+  constants as fsConstants3,
+  lstatSync as lstatSync7,
+  openSync as openSync8,
+  readdirSync as readdirSync6,
+  readFileSync as readFileSync20,
+  readlinkSync as readlinkSync2,
+  realpathSync as realpathSync7,
+  rmSync as rmSync12,
+  unlinkSync as unlinkSync7,
+  writeSync as writeSync5
+} from "fs";
+import { homedir as homedir12, hostname as hostname2, tmpdir as tmpdir3 } from "os";
+import { basename as basename10, dirname as dirname16, isAbsolute as isAbsolute7, join as join22, parse as parsePath, relative as relative7, resolve as resolve12, sep as sep6 } from "path";
+import { createInterface } from "readline/promises";
+init_paths();
+init_self();
+init_vault();
+var SKILL_DIRS = [
+  ".agents/skills",
+  ".claude/skills",
+  ".codex/skills",
+  ".config/agents/skills",
+  ".config/opencode/skills",
+  ".config/opencode/skill",
+  ".opencode/skills",
+  ".opencode/skill",
+  ".config/goose/skills",
+  ".config/devin/skills",
+  ".config/crush/skills",
+  ".config/kimchi/harness/skills",
+  ".adal/skills",
+  ".aider-desk/skills",
+  ".astrbot/data/skills",
+  ".augment/skills",
+  ".autohand/skills",
+  ".bob/skills",
+  ".clawdbot/skills",
+  ".codeartsdoer/skills",
+  ".codebuddy/skills",
+  ".codeium/windsurf/skills",
+  ".codemaker/skills",
+  ".codestudio/skills",
+  ".commandcode/skills",
+  ".continue/skills",
+  ".copilot/skills",
+  ".cortex/skills",
+  ".crush/skills",
+  ".cursor/skills",
+  ".deepagents/agent/skills",
+  ".devin/skills",
+  ".factory/skills",
+  ".firebender/skills",
+  ".forge/skills",
+  ".gemini/config/skills",
+  ".gemini/skills",
+  ".goose/skills",
+  ".grok/skills",
+  ".hermes/skills",
+  ".iflow/skills",
+  ".inferencesh/skills",
+  ".jazz/skills",
+  ".junie/skills",
+  ".kilo/skills",
+  ".kimchi/skills",
+  ".kiro/skills",
+  ".kode/skills",
+  ".lingma/skills",
+  ".mcpjam/skills",
+  ".minimax/skills",
+  ".moltbot/skills",
+  ".moxby/skills",
+  ".mux/skills",
+  ".neovate/skills",
+  ".ona/skills",
+  ".openclaw/skills",
+  ".openhands/skills",
+  ".pochi/skills",
+  ".posit/assistant/skills",
+  ".qoder-cn/skills",
+  ".qoder/skills",
+  ".qwen/skills",
+  ".reasonix/skills",
+  ".roo/skills",
+  ".rovodev/skills",
+  ".snowflake/cortex/skills",
+  ".tabnine/agent/skills",
+  ".terramind/skills",
+  ".tinycloud/skills",
+  ".trae-cn/skills",
+  ".trae/skills",
+  ".vibe/skills",
+  ".windsurf/skills",
+  ".zcode/skills",
+  ".zencoder/skills"
+];
+var SKILL_ENV_DIRS = [
+  ["CLAUDE_CONFIG_DIR", "skills"],
+  ["CODEX_HOME", "skills"],
+  ["VIBE_HOME", "skills"],
+  ["GROK_HOME", "skills"],
+  ["HERMES_HOME", "skills"],
+  ["AUTOHAND_HOME", "skills"],
+  ["REASONIX_HOME", "skills"],
+  ["XDG_CONFIG_HOME", "agents/skills"],
+  ["XDG_CONFIG_HOME", "opencode/skills"],
+  ["XDG_CONFIG_HOME", "opencode/skill"],
+  ["XDG_CONFIG_HOME", "goose/skills"],
+  ["XDG_CONFIG_HOME", "devin/skills"],
+  ["OPENCODE_CONFIG_DIR", "skills"],
+  ["OPENCODE_CONFIG_DIR", "skill"]
+];
+var HOME_ENTRIES = /* @__PURE__ */ new Set([
+  "allowlist.json",
+  "bin",
+  "config.json",
+  "decisions",
+  "disabled.json",
+  "pending",
+  "run",
+  "salt",
+  "scrub",
+  "scrub-state.json",
+  "sessions.json",
+  "shell-rc.json",
+  "stopped-sessions",
+  "trusted.json",
+  "vault.json",
+  "vault.key",
+  "verifier",
+  "verifier-batch"
+]);
+var ourHomeEntry = (name) => HOME_ENTRIES.has(name) || [...HOME_ENTRIES].some((known) => name.startsWith(`${known}.`));
+var OS_LITTER = /* @__PURE__ */ new Set([".DS_Store", "Thumbs.db", "desktop.ini", "._.DS_Store"]);
+var BACKUP = /\.secretgate-backup-\d{4}-\d{2}-\d{2}T[\d-]+Z$/;
+var env = (name) => {
+  const value = process.env[name]?.trim();
+  return value && isAbsolute7(value) ? value : void 0;
+};
+var lexists = (path) => lstatSync7(path, { throwIfNoEntry: false }) !== void 0;
+function inside2(place) {
+  const root = resolve12(place.root);
+  const path = resolve12(place.path);
+  const rel = relative7(root, path);
+  if (!rel || rel.startsWith("..") || isAbsolute7(rel)) return false;
+  for (let dir = dirname16(path); dir !== root && dir.startsWith(root + sep6); dir = dirname16(dir)) {
+    if (lstatSync7(dir, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+  }
+  return true;
+}
+function places(opts, home, cwd) {
+  const user = homedir12();
+  const project = canonical(cwd) !== canonical(user);
+  const claudeSettings = [{ path: join22(user, ".claude", "settings.json"), root: user }];
+  const claudeDir = env("CLAUDE_CONFIG_DIR");
+  if (claudeDir) claudeSettings.push({ path: join22(claudeDir, "settings.json"), root: dirname16(claudeDir) });
+  if (project) claudeSettings.push({ path: join22(cwd, ".claude", "settings.json"), root: cwd });
+  const skills = SKILL_DIRS.map((dir) => ({ path: join22(user, dir, "secretgate"), root: user }));
+  for (const [name, sub] of SKILL_ENV_DIRS) {
+    const base2 = env(name);
+    if (base2) skills.push({ path: join22(base2, sub, "secretgate"), root: base2 });
+  }
+  if (project) for (const dir of SKILL_DIRS) skills.push({ path: join22(cwd, dir, "secretgate"), root: cwd });
+  const skillLocks = [{ path: join22(user, ".agents", ".skill-lock.json"), root: user }];
+  const state = env("XDG_STATE_HOME");
+  if (state) skillLocks.push({ path: join22(state, "skills", ".skill-lock.json"), root: state });
+  const codexDir = codexHome();
+  const opencodeDir = opencodeConfigDir();
+  const rcs = [opts.rc, rcPath("zsh"), rcPath("bash"), ...installedRcPaths()].filter((p) => typeof p === "string" && p !== "");
+  const edited = [
+    ...claudeSettings,
+    { path: join22(codexDir, "hooks.json"), root: codexDir },
+    { path: join22(codexDir, "config.toml"), root: codexDir },
+    { path: join22(opencodeDir, "opencode.json"), root: opencodeDir },
+    { path: join22(opencodeDir, "opencode.jsonc"), root: opencodeDir },
+    ...rcs.map((rc) => ({ path: rc, root: dirname16(rc) }))
+  ];
+  return {
+    home,
+    claudeSettings: uniquePlaces(claudeSettings),
+    codexDir,
+    opencodeDir,
+    rcs: unique(rcs.map((rc) => resolve12(rc))),
+    skills: uniquePlaces(skills),
+    skillLocks,
+    edited: uniquePlaces(edited)
+  };
+}
+var unique = (paths) => [...new Set(paths)];
+function uniquePlaces(list) {
+  const seen = /* @__PURE__ */ new Set();
+  return list.filter((p) => {
+    const key = resolve12(p.path);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+function isSecretgateSkill(dir) {
+  try {
+    const skill = join22(dir, "SKILL.md");
+    const st = lstatSync7(skill);
+    if (!st.isFile() || st.size > 1024 * 1024) return false;
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readFileSync20(skill, "utf8"));
+    return front !== null && /^name:[ \t]*(["']?)secretgate\1[ \t]*$/m.test(front[1]);
+  } catch {
+    return false;
+  }
+}
+function skillAt(path) {
+  const st = lstatSync7(path, { throwIfNoEntry: false });
+  if (!st) return void 0;
+  if (st.isSymbolicLink()) {
+    try {
+      return isSecretgateSkill(realpathSync7(path)) ? "link" : void 0;
+    } catch {
+      const target = readlinkSync2(path);
+      return basename10(target) === "secretgate" && basename10(dirname16(target)) === "skills" ? "link" : void 0;
+    }
+  }
+  return st.isDirectory() && isSecretgateSkill(path) ? "directory" : void 0;
+}
+function backupsOf(place) {
+  const dir = dirname16(place.path);
+  const name = basename10(place.path);
+  let names;
+  try {
+    names = readdirSync6(dir);
+  } catch {
+    return [];
+  }
+  return names.filter((n) => n.startsWith(`${name}.`) && BACKUP.test(n)).map((n) => ({ path: join22(dir, n), root: place.root })).filter((p) => lstatSync7(p.path, { throwIfNoEntry: false })?.isFile());
+}
+function readJson2(path) {
+  try {
+    return JSON.parse(readFileSync20(path, "utf8"));
+  } catch {
+    return void 0;
+  }
+}
+function secretgateHooks(path) {
+  const hooks = readJson2(path)?.hooks;
+  if (!hooks || typeof hooks !== "object") return [];
+  const found = [];
+  for (const groups of Object.values(hooks)) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      const handlers = group?.hooks;
+      if (!Array.isArray(handlers)) continue;
+      for (const h of handlers) {
+        const command = h?.command;
+        if (typeof command === "string" && /secretgate/i.test(command)) found.push(command);
+      }
+    }
+  }
+  return found;
+}
+var SCRATCH = /^secretgate-verify-[\w-]*$/;
+var tempRoots2 = () => {
+  const roots = [tmpdir3(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"];
+  try {
+    roots.push(realpathSync7(tmpdir3()));
+  } catch {
+  }
+  return roots.map((r) => resolve12(r));
+};
+function certainlyGone(path) {
+  try {
+    lstatSync7(path);
+    return false;
+  } catch (err) {
+    return err.code === "ENOENT";
+  }
+}
+function goneProject(path) {
+  if (!isAbsolute7(path)) return false;
+  const abs = resolve12(path);
+  const root = tempRoots2().find((r) => abs.startsWith(r + sep6));
+  if (!root) return false;
+  if (!abs.slice(root.length + 1).split(sep6).some((part) => SCRATCH.test(part)))
+    return false;
+  return certainlyGone(abs);
+}
+function survey(p, opts = {}) {
+  const found = [];
+  for (const { path } of p.claudeSettings) {
+    const hooks = secretgateHooks(path);
+    if (hooks.length > 0) found.push(`${path}: ${hooks.length} hook(s) naming secretgate`);
+    if (lexists(`${path}.secretgate-ownership.json`)) found.push(`${path}.secretgate-ownership.json`);
+  }
+  const hooksJson = join22(p.codexDir, "hooks.json");
+  const codexHooks = secretgateHooks(hooksJson);
+  if (codexHooks.length > 0) found.push(`${hooksJson}: ${codexHooks.length} hook(s) naming secretgate`);
+  const config = join22(p.codexDir, "config.toml");
+  if (existsSync14(config)) {
+    try {
+      const text = readFileSync20(config, "utf8");
+      text.split("\n").forEach((line, n) => {
+        if (/#\s*secretgate\b|secretgate managed/.test(line)) found.push(`${config}:${n + 1}: ${line.trim()}`);
+      });
+      for (const path of removeProjectTables(text, goneProject).removed) found.push(`${config}: [projects.${JSON.stringify(path)}] (gone)`);
+    } catch {
+    }
+  }
+  for (const plugin of [opencodePluginFile(p.opencodeDir), join22(p.opencodeDir, "plugin", "secretgate.js")]) if (lexists(plugin)) found.push(plugin);
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const path = join22(p.opencodeDir, name);
+    try {
+      if (/"secretgate@/.test(readFileSync20(path, "utf8"))) found.push(`${path}: plugin "secretgate@\u2026"`);
+    } catch {
+    }
+  }
+  for (const rc of p.rcs) {
+    try {
+      if (existsSync14(rc) && shellWired(rc)) found.push(`${rc}: shell wrapper`);
+    } catch {
+      found.push(`${rc}: secretgate shell markers it cannot read`);
+    }
+  }
+  for (const skill of p.skills) if (skillAt(skill.path)) found.push(skill.path);
+  for (const lock of p.skillLocks) if (skillLockEntry(lock.path) !== void 0) found.push(`${lock.path}: skills.secretgate`);
+  for (const file of p.edited) for (const backup of backupsOf(file)) found.push(backup.path);
+  if (lexists(p.home)) found.push(p.home);
+  if (opts.tombstone && lexists(opts.tombstone)) found.push(opts.tombstone);
+  return found;
+}
+function processInfo(pid) {
+  if (process.platform === "win32") return void 0;
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "stat=", "-o", "command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5e3
+    });
+    const m = /^\s*(\S+)\s+([\s\S]*)$/.exec(out.trim());
+    return m ? { state: m[1], command: m[2].trim() } : void 0;
+  } catch {
+    return void 0;
+  }
+}
+var running = (pid) => pidAlive(pid) && !processInfo(pid)?.state.startsWith("Z");
+var sleep2 = (ms) => new Promise((done) => setTimeout(done, ms));
+async function waitGone(pid, ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (!running(pid)) return true;
+    await sleep2(50);
+  }
+  return !running(pid);
+}
+var SCRUBBER = /(?:^|\s)scrub-history(?:\s+\S+)*?\s+--(?:background|sweeper|sweep|auto)(?:\s|$)/;
+async function stopScrubbers(home, dryRun, graceMs, say, errors) {
+  const stopped = [];
+  const left = [];
+  for (const lock of [join22(scrubLockDir(home), "lock"), sweeperLockPath(home)]) {
+    if (!scrubLockFresh(lock)) continue;
+    const holder = scrubLockHolder(lock);
+    if (!holder || holder.host !== hostname2() || holder.pid === process.pid || holder.pid <= 1 || !running(holder.pid)) continue;
+    const info = processInfo(holder.pid);
+    if (!info || !SCRUBBER.test(info.command)) {
+      errors.push(`pid ${holder.pid} holds ${lock} but cannot be told for a secretgate scrubber: left running (if it is OpenCode, quit it and run this again)`);
+      left.push(holder.pid);
+      continue;
+    }
+    if (dryRun) {
+      say(`would stop the background scrubber (pid ${holder.pid})`);
+      stopped.push(holder.pid);
+      continue;
+    }
+    try {
+      process.kill(holder.pid, "SIGTERM");
+      if (!await waitGone(holder.pid, graceMs)) {
+        process.kill(holder.pid, "SIGKILL");
+        await waitGone(holder.pid, 1e3);
+      }
+    } catch (err) {
+      if (err.code !== "ESRCH") {
+        errors.push(`could not stop pid ${holder.pid}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+    }
+    if (running(holder.pid)) {
+      errors.push(`pid ${holder.pid} (a background scrubber) did not exit`);
+      left.push(holder.pid);
+      continue;
+    }
+    if (lstatSync7(lock, { throwIfNoEntry: false })?.isFile() && scrubLockHolder(lock)?.pid === holder.pid) rmSync12(lock, { force: true });
+    say(`stopped the background scrubber (pid ${holder.pid})`);
+    stopped.push(holder.pid);
+  }
+  return { stopped, left };
+}
+function writeTombstone(path) {
+  const st = lstatSync7(path, { throwIfNoEntry: false });
+  if (st?.isDirectory()) throw new Error(`${path} is a directory`);
+  if (st) unlinkSync7(path);
+  const fd = openSync8(path, fsConstants3.O_WRONLY | fsConstants3.O_CREAT | fsConstants3.O_EXCL | (fsConstants3.O_NOFOLLOW ?? 0), 384);
+  try {
+    writeSync5(fd, `${process.pid} ${hostname2()} ${(/* @__PURE__ */ new Date()).toISOString()}
+`);
+  } finally {
+    closeSync8(fd);
+  }
+}
+function removeTombstone(path) {
+  const st = lstatSync7(path, { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) unlinkSync7(path);
+}
+function skillLockEntry(path) {
+  if (!lstatSync7(path, { throwIfNoEntry: false })?.isFile()) return void 0;
+  const lock = readJson2(path);
+  const entry = lock?.skills?.secretgate;
+  if (!entry || typeof entry !== "object") return void 0;
+  return /secretgate/i.test(String(entry.source ?? "")) || /secretgate/i.test(String(entry.sourceUrl ?? "")) ? entry : void 0;
+}
+function removeSkillLockEntry(path) {
+  const text = readFileSync20(path, "utf8");
+  const lock = JSON.parse(text);
+  delete lock.skills.secretgate;
+  rewriteFileAtomic(path, `${JSON.stringify(lock, null, 2)}${text.endsWith("\n") ? "\n" : ""}`);
+}
+var BREW_PREFIXES = ["/opt/homebrew", "/usr/local/Cellar", "/home/linuxbrew/.linuxbrew"];
+function underHomebrew(file) {
+  if (!file) return false;
+  let real = file;
+  try {
+    real = realpathSync7(file);
+  } catch {
+  }
+  if (/[\\/]Cellar[\\/]secretgate[\\/]/.test(real)) return true;
+  const prefixes = [process.env.HOMEBREW_PREFIX, process.env.HOMEBREW_CELLAR, ...BREW_PREFIXES].filter((p) => !!p && isAbsolute7(p));
+  return prefixes.some((prefix2) => covers(prefix2, real));
+}
+function homebrewInstall() {
+  const ctx = currentContext();
+  const running2 = selfForm(ctx.modulePath) === "binary" ? ctx.execPath : ctx.modulePath;
+  return underHomebrew(running2) || underHomebrew(findTrustedExecutable("secretgate"));
+}
+async function confirmOnTerminal(prompt) {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return (await rl.question(prompt)).trim() === "purge";
+  } finally {
+    rl.close();
+  }
+}
+function homeRefusal(home) {
+  if (!isAbsolute7(home)) return "it is not an absolute path";
+  if (parsePath(resolve12(home)).root === resolve12(home)) return "it is a filesystem root";
+  if (covers(home, homedir12())) return "it holds your home directory";
+  return void 0;
+}
+async function purge(opts) {
+  const home = resolve12(opts.home ?? defaultVaultHome());
+  const cwd = resolve12(opts.cwd ?? process.cwd());
+  const dryRun = opts.dryRun === true;
+  const say = opts.out;
+  const report = { removed: [], stopped: [], remaining: [], errors: [], homeKept: false, brew: homebrewInstall() };
+  const did = (what) => {
+    report.removed.push(what);
+    say(`${dryRun ? "would remove" : "removed"}: ${what}`);
+  };
+  const attempt = (what, fn) => {
+    try {
+      fn();
+    } catch (err) {
+      report.errors.push(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const p = places(opts, home, cwd);
+  const tombstone = uninstallTombstone(home);
+  if (dryRun) {
+    report.stopped = (await stopScrubbers(home, true, 0, say, report.errors)).stopped;
+    for (const line of survey(p)) did(line);
+    say("dry run: nothing was changed.");
+    return report;
+  }
+  if (existsSync14(dirname16(home))) attempt(`tombstone ${tombstone}`, () => writeTombstone(tombstone));
+  const first = await stopScrubbers(home, false, opts.graceMs ?? 2e3, say, report.errors);
+  report.stopped = first.stopped;
+  const left = new Set(first.left);
+  for (const { path, root } of p.claudeSettings) {
+    if (!lexists(path) && !lexists(`${path}.secretgate-ownership.json`)) continue;
+    attempt(`claude-code ${path}`, () => {
+      if (uninstallClaudeCode({ settingsPath: path, root }).changed) did(`claude-code hooks and deny rules (${path})`);
+    });
+  }
+  if (lexists(p.codexDir)) {
+    attempt(`codex ${p.codexDir}`, () => {
+      const r = uninstallCodex({ codexDir: p.codexDir });
+      if (r.hooks.changed || r.configChanged) did(`codex hooks and their trust (${p.codexDir})`);
+      const hooksJson = r.hooks.path;
+      const left2 = readJson2(hooksJson);
+      if (lstatSync7(hooksJson, { throwIfNoEntry: false })?.isFile() && left2 && typeof left2 === "object" && Object.keys(left2).length === 0) {
+        unlinkSync7(hooksJson);
+        did(hooksJson);
+      }
+    });
+  }
+  if (lexists(p.opencodeDir)) {
+    attempt(`opencode ${p.opencodeDir}`, () => {
+      if (uninstallOpencode({ configDir: p.opencodeDir }).changed) did(`opencode plugin (${opencodePluginFile(p.opencodeDir)})`);
+    });
+  }
+  for (const rc of p.rcs) {
+    if (!existsSync14(rc)) continue;
+    attempt(`shell ${rc}`, () => {
+      if (uninstallShell(rc)) did(`shell wrapper (${rc})`);
+    });
+  }
+  const config = join22(p.codexDir, "config.toml");
+  if (lstatSync7(config, { throwIfNoEntry: false })) {
+    attempt(`codex ${config}`, () => {
+      assertWithin(config, [homedir12(), dirname16(resolve12(p.codexDir))]);
+      const edit = removeProjectTables(readFileSync20(config, "utf8"), goneProject);
+      if (!edit.changed) return;
+      rewriteFileAtomic(config, edit.content);
+      for (const path of edit.removed) did(`${config}: [projects.${JSON.stringify(path)}]`);
+    });
+  }
+  const skills = p.skills.map((place) => ({ place, kind: skillAt(place.path) })).filter((s) => s.kind !== void 0);
+  skills.sort((a, b) => a.kind === b.kind ? 0 : a.kind === "link" ? -1 : 1);
+  for (const { place, kind } of skills) {
+    attempt(`skill ${place.path}`, () => {
+      if (!inside2(place)) throw new Error(`its directory resolves outside ${place.root}: left alone`);
+      if (kind === "link") unlinkSync7(place.path);
+      else rmSync12(place.path, { recursive: true });
+      did(place.path);
+    });
+  }
+  for (const lock of p.skillLocks) {
+    if (skillLockEntry(lock.path) === void 0) continue;
+    attempt(`skills lock ${lock.path}`, () => {
+      if (!inside2(lock)) throw new Error(`it resolves outside ${lock.root}: left alone`);
+      removeSkillLockEntry(lock.path);
+      did(`${lock.path}: skills.secretgate`);
+    });
+  }
+  for (const file of p.edited) {
+    for (const backup of backupsOf(file)) {
+      attempt(`backup ${backup.path}`, () => {
+        if (!inside2(backup)) throw new Error(`its directory resolves outside ${backup.root}: left alone`);
+        unlinkSync7(backup.path);
+        did(backup.path);
+      });
+    }
+  }
+  const st = lstatSync7(home, { throwIfNoEntry: false });
+  if (st) {
+    const refusal = homeRefusal(home);
+    if (refusal) report.errors.push(`${home} was left alone: ${refusal}`);
+    else if (st.isSymbolicLink()) report.errors.push(`${home} is a link: it was left alone (remove it, and what it leads to, yourself)`);
+    else if (!st.isDirectory()) report.errors.push(`${home} is not a directory: it was left alone`);
+    else if (left.size > 0) {
+      report.homeKept = true;
+      say(`kept: ${home} (pid ${[...left].join(", ")} still works in it: stop it, then run this again)`);
+    } else {
+      const entries = readdirSync6(home).filter((name) => !OS_LITTER.has(name));
+      const foreign = entries.filter((name) => !ourHomeEntry(name));
+      let confirmed = !entries.includes("vault.json");
+      if (!confirmed && foreign.length === 0 && opts.confirm) {
+        confirmed = await opts.confirm(
+          `The vault (${join22(home, "vault.json")}) maps placeholders to the real values: once it is deleted, placeholders already written can never be restored.
+Type "purge" to delete the vault and ${home}: `
+        );
+      }
+      if (foreign.length > 0) {
+        report.homeKept = true;
+        report.errors.push(`${home} was left whole: it holds files that are not secretgate's (${foreign.join(", ")}); remove what is secretgate's yourself`);
+      } else if (!confirmed) {
+        report.homeKept = true;
+        say(`kept: ${home} (the vault was not deleted: run again with --yes, or answer "purge", to delete it)`);
+      } else {
+        const again = await stopScrubbers(home, false, opts.graceMs ?? 2e3, say, report.errors);
+        report.stopped.push(...again.stopped);
+        for (const pid of again.left) left.add(pid);
+        if (left.size > 0) {
+          report.homeKept = true;
+          say(`kept: ${home} (pid ${[...left].join(", ")} still works in it: stop it, then run this again)`);
+        } else
+          attempt(`home ${home}`, () => {
+            rmSync12(home, { recursive: true });
+            did(home);
+          });
+      }
+    }
+  }
+  if (lexists(home) && left.size === 0) {
+    const last = await stopScrubbers(home, false, opts.graceMs ?? 2e3, say, report.errors);
+    report.stopped.push(...last.stopped);
+    for (const pid of last.left) left.add(pid);
+  }
+  if (left.size === 0) attempt(`tombstone ${tombstone}`, () => removeTombstone(tombstone));
+  else say(`kept: ${tombstone} (until pid ${[...left].join(", ")} is stopped)`);
+  report.remaining = survey(p, { tombstone }).filter((line) => !(report.homeKept && line === home) && !(left.size > 0 && line === tombstone));
+  say("Restart any running OpenCode, Claude Code or Codex session: a plugin or hook it already loaded outlives the uninstall.");
+  return report;
+}
+
 // src/run/run.ts
 init_config2();
 import { randomBytes as randomBytes4 } from "crypto";
 import { spawn as spawn4 } from "child_process";
 import { constants as constants2 } from "os";
+import { StringDecoder } from "string_decoder";
+init_scan_budget();
+init_redact();
 init_vault();
 
 // src/run/codex.ts
-import { execFileSync } from "child_process";
-import { basename as basename10 } from "path";
-function supportsNoDaemon(command, env) {
+import { execFileSync as execFileSync2 } from "child_process";
+import { basename as basename11 } from "path";
+function supportsNoDaemon(command, env2) {
   try {
     return /(?:^|\s)--no-daemon(?:\s|$)/m.test(
-      execFileSync(command, ["--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3e3, env })
+      execFileSync2(command, ["--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3e3, env: env2 })
     );
   } catch {
     return false;
   }
 }
-function privateCodexArgv(argv, supports, env = process.env) {
+function privateCodexArgv(argv, supports, env2 = process.env) {
   const [command, ...args] = argv;
-  if (!command || !/^codex(?:\.exe)?$/i.test(basename10(command))) return argv;
+  if (!command || !/^codex(?:\.exe)?$/i.test(basename11(command))) return argv;
   if (args.includes("--no-daemon") || args.some((arg) => arg === "--remote" || arg.startsWith("--remote="))) return argv;
-  return (supports ? supports(command) : supportsNoDaemon(command, env)) ? [command, "--no-daemon", ...args] : argv;
+  return (supports ? supports(command) : supportsNoDaemon(command, env2)) ? [command, "--no-daemon", ...args] : argv;
+}
+
+// src/run/windows.ts
+var MASK_WINDOW = 4 * 1024 * 1024;
+var TOKEN_CHAR = /[A-Za-z0-9+/=_.~%-]/;
+function lastIndexWhere(text, before, test) {
+  for (let i = before - 1; i >= 0; i--) if (test(text[i])) return i;
+  return -1;
+}
+function windowCut(text, size) {
+  let cut = size;
+  const nl = text.lastIndexOf("\n", size - 1);
+  if (nl >= size / 2) cut = nl + 1;
+  else {
+    const space = lastIndexWhere(text, size, (c2) => c2 === " " || c2 === "	" || c2 === "\n" || c2 === "\r");
+    const other = space >= 0 ? space : lastIndexWhere(text, size, (c2) => !TOKEN_CHAR.test(c2));
+    if (other >= 0) cut = other + 1;
+  }
+  const c = text.charCodeAt(cut - 1);
+  if (cut > 1 && c >= 55296 && c <= 56319) cut--;
+  const begin = text.lastIndexOf("-----BEGIN ", cut - 1);
+  if (begin >= 0) {
+    const end = text.indexOf("-----END ", begin);
+    const close = end < 0 ? -1 : text.indexOf("-----", end + 9);
+    if (close < 0 || close + 5 > cut) {
+      const line = text.lastIndexOf("\n", begin - 1) + 1;
+      if (line > 0) cut = line;
+    }
+  }
+  return cut;
+}
+function createWindowMasker(mask, size = MASK_WINDOW) {
+  let carry = "";
+  return {
+    push(text) {
+      carry += text;
+      let out = "";
+      while (carry.length > size) {
+        const cut = windowCut(carry, size);
+        out += mask(carry.slice(0, cut));
+        carry = carry.slice(cut);
+      }
+      return out;
+    },
+    end() {
+      const rest = carry;
+      carry = "";
+      return rest ? mask(rest) : "";
+    },
+    /** Characters held for the next window. */
+    get held() {
+      return carry.length;
+    }
+  };
 }
 
 // src/run/paste-filter.ts
 var START2 = "\x1B[200~";
 var END2 = "\x1B[201~";
-var MAX_PASTE = 4 * 1024 * 1024;
 var PASTE_IDLE_MS = 3e3;
 function partialMarker(text, marker) {
   for (let n = Math.min(text.length, marker.length - 1); n > 0; n--) {
@@ -21553,41 +23670,62 @@ function partialMarker(text, marker) {
   }
   return 0;
 }
-function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
+function createPasteFilter({ redact, window = MASK_WINDOW }) {
   let pending = "";
   let mode = "normal";
-  let size = 0;
-  let pieces = [];
+  let buffer = "";
+  let opened = false;
+  let failed = false;
   let userEnter = false;
   let depth = 0;
   let released = "";
   let releasedStart = 0;
+  function open2() {
+    if (opened) return "";
+    opened = true;
+    return START2.slice(releasedStart);
+  }
+  function mask(text) {
+    try {
+      return redact(text);
+    } catch {
+      failed = true;
+      return "";
+    }
+  }
   function drop2() {
+    const out = (opened ? END2 : "") + "\x07";
     mode = "discard";
-    pieces = [];
-    size = 0;
-    return "\x07";
+    buffer = "";
+    opened = false;
+    return out;
   }
   function append(text) {
     if (mode === "discard") return "";
-    size += Buffer.byteLength(text, "utf8");
-    if (size > maxPaste) return drop2();
-    if (text) pieces.push(text);
-    return "";
+    buffer += text;
+    let out = "";
+    while (buffer.length > window) {
+      const cut = windowCut(buffer, window);
+      const masked = mask(buffer.slice(0, cut));
+      out += open2() + masked;
+      buffer = buffer.slice(cut);
+    }
+    return out;
   }
   function reset() {
     mode = "normal";
     depth = 0;
     releasedStart = 0;
-    size = 0;
-    pieces = [];
+    buffer = "";
+    opened = false;
+    failed = false;
   }
   function finish2() {
     try {
-      const text = pieces.join("");
-      return mode === "discard" ? "" : START2.slice(releasedStart) + (text.includes("[allow-secret]") ? text : redact(text)) + END2;
-    } catch {
-      return "\x07";
+      if (mode === "discard") return "";
+      const body = !opened && buffer.includes("[allow-secret]") ? buffer : mask(buffer);
+      if (failed && !opened) return "\x07";
+      return open2() + body + END2 + (failed ? "\x07" : "");
     } finally {
       reset();
     }
@@ -21676,7 +23814,7 @@ function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
       return mode === "paste" ? drop2() : "";
     },
     flush() {
-      const out = mode === "paste" ? "\x07" : mode === "normal" ? pending : "";
+      const out = mode === "paste" ? (opened ? END2 : "") + "\x07" : mode === "normal" ? pending : "";
       pending = "";
       reset();
       released = "";
@@ -21687,8 +23825,8 @@ function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
 
 // src/run/run.ts
 init_self();
-var SCAN_CAP2 = 4 * 1024 * 1024;
 var SHUTDOWN_MS = 2e3;
+var WINDOWED_DEADLINE_MS = 2e4;
 function exitStatus(code, signal) {
   return signal ? 128 + (constants2.signals[signal] ?? 0) : code ?? 1;
 }
@@ -21697,13 +23835,13 @@ function spawnFailure(err, io) {
   io.stderr(code === "ENOENT" ? "secretgate run: command not found\n" : "secretgate run: could not run command\n");
   return code === "ENOENT" ? 127 : 1;
 }
-function plain(cmd, args, io, env, input) {
-  return new Promise((resolve13) => {
+function plain(cmd, args, io, env2, input) {
+  return new Promise((resolve14) => {
     let child;
     try {
-      child = spawn4(cmd, args, { env, stdio: [input === void 0 ? "inherit" : "pipe", "inherit", "inherit"] });
+      child = spawn4(cmd, args, { env: env2, stdio: [input === void 0 ? "inherit" : "pipe", "inherit", "inherit"] });
     } catch (err) {
-      resolve13(spawnFailure(err, io));
+      resolve14(spawnFailure(err, io));
       return;
     }
     const signals = ["SIGTERM", "SIGHUP", ...!process.stdin.isTTY ? ["SIGINT"] : []];
@@ -21723,11 +23861,11 @@ function plain(cmd, args, io, env, input) {
     };
     child.on("error", (err) => {
       cleanup();
-      resolve13(spawnFailure(err, io));
+      resolve14(spawnFailure(err, io));
     });
     child.on("close", (code, signal) => {
       cleanup();
-      resolve13(exitStatus(code, signal));
+      resolve14(exitStatus(code, signal));
     });
     if (input !== void 0) {
       child.stdin?.on("error", () => {
@@ -21771,26 +23909,28 @@ function machineProtocol(_cmd, args) {
   }
   return false;
 }
-async function readInput(io) {
-  if (io.stdin) {
-    const text = await io.stdin();
-    if (Buffer.byteLength(text) > SCAN_CAP2) throw new Error("stdin too large");
-    return text;
+async function maskStdin(io, mask) {
+  const masker = createWindowMasker(mask);
+  const out = [];
+  let complete = true;
+  try {
+    if (io.stdin) out.push(masker.push(await io.stdin()));
+    else {
+      const decoder = new StringDecoder("utf8");
+      for await (const chunk of process.stdin) out.push(masker.push(decoder.write(Buffer.from(chunk))));
+      out.push(masker.push(decoder.end()));
+    }
+  } catch {
+    complete = false;
   }
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of process.stdin) {
-    const bytes = Buffer.from(chunk);
-    size += bytes.length;
-    if (size > SCAN_CAP2) throw new Error("stdin too large");
-    chunks.push(bytes);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+  out.push(masker.end());
+  return { text: out.join(""), complete };
 }
-async function runPty(argv, cwd, env, redact) {
+async function runPty(argv, cwd, env2, redact) {
   const { stdin, stdout } = process;
   const filter = createPasteFilter({ redact });
   const id = randomBytes4(16).toString("hex");
+  const erase = agentsOfCommand(argv[0]).includes("claude-code");
   const wasRaw = stdin.isRaw;
   let fail;
   const failed = new Promise((_resolve, reject) => {
@@ -21804,12 +23944,12 @@ async function runPty(argv, cwd, env, redact) {
     }
   };
   let terminal;
-  const watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)));
+  const watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)), void 0, void 0, void 0, { erase });
   let proc;
   try {
-    proc = Bun.spawn(privateCodexArgv(argv, void 0, env), {
+    proc = Bun.spawn(privateCodexArgv(argv, void 0, env2), {
       cwd,
-      env: { ...env, SECRETGATE_RUN: "1", SECRETGATE_RUN_ID: id },
+      env: { ...env2, SECRETGATE_RUN: "1", SECRETGATE_RUN_ID: id },
       terminal: {
         cols: stdout.columns || 80,
         rows: stdout.rows || 24,
@@ -21856,8 +23996,8 @@ async function runPty(argv, cwd, env, redact) {
   const resize = () => guard(() => terminal.resize(stdout.columns || 80, stdout.rows || 24));
   let shutdown;
   let disconnected;
-  const closed = new Promise((resolve13) => {
-    disconnected = () => resolve13(137);
+  const closed = new Promise((resolve14) => {
+    disconnected = () => resolve14(137);
   });
   const stop = (signal) => {
     if (shutdown) return;
@@ -21923,14 +24063,14 @@ async function runPty(argv, cwd, env, redact) {
   }
 }
 var EXIT_SCRUB_BUDGET_MS = 2e3;
-function scrubAfterExit(cmd, cwd, env) {
+function scrubAfterExit(cmd, cwd, env2) {
   try {
-    if (!disableState({ cwd }).disabled && !historyScrubDisabled(env)) scrubHistory(agentsOfCommand(cmd), { budgetMs: EXIT_SCRUB_BUDGET_MS }, env);
+    if (!disableState({ cwd }).disabled && !historyScrubDisabled(env2)) scrubHistory(agentsOfCommand(cmd), { budgetMs: EXIT_SCRUB_BUDGET_MS }, env2);
   } catch {
   }
 }
 async function runWrapped(argv, io) {
-  const env = { ...process.env };
+  const env2 = { ...process.env };
   let i = 0;
   while (argv[i] === "--env") {
     const assignment = argv[i + 1];
@@ -21944,7 +24084,7 @@ async function runWrapped(argv, io) {
       io.stderr("secretgate run: --env cannot set reserved SECRETGATE_* names\n");
       return 2;
     }
-    env[name] = assignment.slice(eq + 1);
+    env2[name] = assignment.slice(eq + 1);
     i += 2;
   }
   if (argv[i] === "--") i++;
@@ -21955,7 +24095,7 @@ async function runWrapped(argv, io) {
   }
   const cwd = process.cwd();
   const exited = (code) => {
-    scrubAfterExit(cmd, cwd, env);
+    scrubAfterExit(cmd, cwd, env2);
     return code;
   };
   const tty = !io.stdin && process.stdin.isTTY && process.stdout.isTTY;
@@ -21966,6 +24106,22 @@ async function runWrapped(argv, io) {
   }
   const vault = new Vault();
   const redact = (text, source) => disableState({ cwd }).disabled ? { text, replaced: [], findings: [] } : (source === "run:paste" ? redactTextSafely : redactText)(text, vault, source, { allowlist: loadConfig(cwd).allowlist, deadlineMs: SCAN_DEADLINE_MS });
+  let leftOut = false;
+  const mask = (text, source) => {
+    try {
+      return redact(text, source).text;
+    } catch {
+    }
+    try {
+      const r = redactTextWindowed(text, vault, source, { allowlist: loadConfig(cwd).allowlist }, performance.now() + WINDOWED_DEADLINE_MS);
+      if (!r.withheld) return r.text;
+      leftOut = true;
+      return r.text + "\n[secretgate: the rest of this input could not be scanned in time and was left out]\n";
+    } catch {
+      leftOut = true;
+      return `[secretgate: ${text.length} characters that could not be masked were left out]`;
+    }
+  };
   let masked;
   try {
     masked = args;
@@ -22017,18 +24173,16 @@ async function runWrapped(argv, io) {
   if (!tty) {
     let input;
     if ((io.stdin || !process.stdin.isTTY) && !machineProtocol(cmd, args)) {
-      try {
-        input = redact(await readInput(io), "run:stdin").text;
-      } catch {
-        io.stderr("secretgate run: dropped unscannable stdin\n");
-        input = "";
-      }
+      const read = await maskStdin(io, (text) => mask(text, "run:stdin"));
+      input = read.text;
+      if (!read.complete) io.stderr("secretgate run: stdin could not be read to its end; forwarding what was read\n");
+      if (leftOut) io.stderr("secretgate run: part of stdin could not be scanned and was left out\n");
     }
-    return exited(await plain(cmd, masked, io, env, input));
+    return exited(await plain(cmd, masked, io, env2, input));
   }
   if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
     try {
-      return exited(await runPty([cmd, ...masked], cwd, env, (text) => redact(text, "run:paste").text));
+      return exited(await runPty([cmd, ...masked], cwd, env2, (text) => mask(text, "run:paste")));
     } catch (err) {
       return spawnFailure(err, io);
     }
@@ -22037,21 +24191,24 @@ async function runWrapped(argv, io) {
     io.stderr("secretgate run: paste masking needs the secretgate binary or bun; install it or run the agent directly\n");
     return 1;
   }
-  return exited(await plain(cmd, masked, io, env));
+  return exited(await plain(cmd, masked, io, env2));
 }
+
+// src/cli.ts
+init_redact();
 
 // src/secret-prompt.ts
 function readHiddenLine(prompt, input, write) {
   if (!input.isTTY || typeof input.setRawMode !== "function") return Promise.resolve(void 0);
   const setRawMode = input.setRawMode.bind(input);
-  return new Promise((resolve13) => {
+  return new Promise((resolve14) => {
     let value = "";
     const finish2 = (result) => {
       input.off("data", onData);
       setRawMode(false);
       input.pause();
       write("\n");
-      resolve13(result);
+      resolve14(result);
     };
     const onData = (chunk) => {
       for (const ch of String(chunk)) {
@@ -22092,14 +24249,15 @@ var USAGE2 = `secretgate ${VERSION} \u2014 local secrets firewall for coding age
 Usage: secretgate <command> [options]
 
 Commands:
-  init        One-shot: install for the agents on this machine and verify the firewall fires (--shell: wire shell wrappers)
-  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell)
-  uninstall   Remove exactly what install added (--shell removes the shell wrapper)
+  init        One-shot: install for the agents on this machine, wire the shell wrappers (--no-shell: skip them) and verify the firewall fires
+  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell; --all wires the shell too unless --no-shell)
+  uninstall   Remove exactly what install added (--shell removes the shell wrapper; --purge removes every trace, the vault included [--yes] [--dry-run])
   run         Run a command with arguments, stdin and terminal pastes masked
-  shell-init  Print shell wrapper functions (zsh | bash; init --shell wires them)
+  shell-init  Print shell wrapper functions (zsh | bash; init wires them)
   status      Doctor: what is wired, versions, vault health, known limitations
   scan        Scan a file, directory or stdin (-) for secrets; exit 1 on findings (--no-gitleaks: JS engine only)
   pipe        Read stdin, write it back with secrets redacted to placeholders
+  mask-stream Like pipe, as the text comes (--sensitive: every value; --withhold: nothing). The Bash hook pipes a call's output through it
   allow       Allowlist a value (hashed; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_\u2026\` takes it from the vault), a rule id (--rule) or a path glob (--path)
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path\u2026>\` exits 1 if a path is outside it
@@ -22164,9 +24322,9 @@ var SKIP_DIRS = /* @__PURE__ */ new Set([
 ]);
 var MAX_FILE_BYTES = 2 * 1024 * 1024;
 function* walkFiles(root) {
-  for (const entry of readdirSync5(root, { withFileTypes: true })) {
+  for (const entry of readdirSync7(root, { withFileTypes: true })) {
     if (entry.isSymbolicLink()) continue;
-    const full = join23(root, entry.name);
+    const full = join26(root, entry.name);
     if (entry.isDirectory()) {
       if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(full);
     } else if (entry.isFile()) {
@@ -22175,10 +24333,10 @@ function* walkFiles(root) {
   }
 }
 function readTextFile(path) {
-  const stats = statSync9(path);
+  const stats = statSync11(path);
   if (stats.size === 0) return { skipped: "empty" };
   if (stats.size > MAX_FILE_BYTES) return { skipped: "too-large" };
-  const buf = readFileSync20(path);
+  const buf = readFileSync23(path);
   const probe = buf.subarray(0, 8192);
   if (probe.includes(0)) return { skipped: "binary" };
   return { text: buf.toString("utf8") };
@@ -22265,8 +24423,8 @@ async function cmdScan(args, io) {
   if (target === "-") {
     scanText(await readIoStdin(io), void 0, "stdin");
   } else {
-    const root = resolve12(target);
-    const stats = statSync9(root, { throwIfNoEntry: false });
+    const root = resolve13(target);
+    const stats = statSync11(root, { throwIfNoEntry: false });
     if (!stats) {
       io.stderr(`scan: no such file or directory: ${target}
 `);
@@ -22274,8 +24432,8 @@ async function cmdScan(args, io) {
     }
     const files = stats.isDirectory() ? [...walkFiles(root)] : [root];
     for (const file of files) {
-      const rel = stats.isDirectory() ? relative7(root, file) : file;
-      const fromCwd = relative7(process.cwd(), file);
+      const rel = stats.isDirectory() ? relative8(root, file) : file;
+      const fromCwd = relative8(process.cwd(), file);
       if (excludes.some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g))) continue;
       if (allowlist.paths?.some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g))) continue;
       const nameRule = sensitiveFileNameRule(rel);
@@ -22613,6 +24771,26 @@ async function cmdEnable(args, io) {
   return 0;
 }
 var HARD_READ_CAP = 64 * 1024 * 1024;
+function truncatedJsonString(text, key) {
+  const m = new RegExp(`"${key}"\\s*:\\s*"`).exec(text);
+  if (!m) return void 0;
+  const start = m.index + m[0].length;
+  let i = start;
+  let lastEscape = -1;
+  while (i < text.length && text[i] !== '"') {
+    if (text[i] === "\\") {
+      lastEscape = i;
+      i += 2;
+    } else i++;
+  }
+  let end = Math.min(i, text.length);
+  if (lastEscape >= 0 && (lastEscape + 2 > end || text[lastEscape + 1] === "u" && lastEscape + 6 > end)) end = lastEscape;
+  try {
+    return JSON.parse(`"${text.slice(start, end)}"`);
+  } catch {
+    return void 0;
+  }
+}
 async function cmdHook(args, io) {
   const [agent, event] = args;
   if (!agent || !event) {
@@ -22624,10 +24802,20 @@ async function cmdHook(args, io) {
     const read = await readIoStdinCapped(io, HARD_READ_CAP);
     if (read.truncated) {
       const envelope = { __secretgate_unscannable: true };
-      const prefix2 = read.text.slice(0, Math.max(0, read.text.indexOf('"tool_response"')));
-      for (const key of ["tool_name", "session_id", "cwd"]) {
+      const cuts = ['"tool_response"', '"prompt"'].map((k) => read.text.indexOf(k)).filter((i) => i >= 0);
+      const prefix2 = read.text.slice(0, cuts.length > 0 ? Math.min(...cuts) : Math.min(read.text.length, 64 * 1024));
+      for (const key of ["tool_name", "session_id", "cwd", "transcript_path"]) {
         const match = new RegExp(`"${key}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`).exec(prefix2);
         if (match) envelope[key] = JSON.parse(match[1]);
+      }
+      if (/"prompt"\s*:\s*"(?:\s|\\[nrt])*<task-notification>\\n<task-id>/.test(read.text.slice(0, 64 * 1024))) envelope.__secretgate_host_prompt = true;
+      if (event === "user-prompt-submit") {
+        const prompt = truncatedJsonString(read.text, "prompt");
+        if (prompt !== void 0) {
+          delete envelope.__secretgate_unscannable;
+          envelope.prompt = prompt;
+          envelope.__secretgate_prompt_truncated = true;
+        }
       }
       raw = JSON.stringify(envelope);
     } else raw = read.text;
@@ -22654,8 +24842,10 @@ function installedCliCommand() {
   return commandLine(pinSelf());
 }
 var embeddedOpencodePlugin;
-function parseAgentFlags(args, io, uninstall = false, requireTarget = true) {
+function parseAgentFlags(args, io, uninstall = false, requireTarget = true, shellByDefault = false) {
   const flags = { claudeCode: false, codex: false, opencode: false, project: false };
+  let all = false;
+  let noShell = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--claude-code") flags.claudeCode = true;
@@ -22663,8 +24853,9 @@ function parseAgentFlags(args, io, uninstall = false, requireTarget = true) {
     else if (a === "--opencode") flags.opencode = true;
     else if (a === "--all") {
       flags.claudeCode = flags.codex = flags.opencode = true;
-      if (uninstall) flags.shell = true;
+      all = true;
     } else if (a === "--shell") flags.shell = true;
+    else if (a === "--no-shell") noShell = true;
     else if (a === "--rc" && args[i + 1] && !args[i + 1].startsWith("--")) flags.rc = args[++i];
     else if (a === "--project") flags.project = true;
     else {
@@ -22672,6 +24863,14 @@ function parseAgentFlags(args, io, uninstall = false, requireTarget = true) {
 `);
       return void 0;
     }
+  }
+  if (noShell && flags.shell) {
+    io.stderr("--shell and --no-shell cannot be used together\n");
+    return void 0;
+  }
+  if (!noShell && !flags.shell && (uninstall ? all : shellByDefault || all)) {
+    flags.shell = true;
+    if (!uninstall) flags.shellByDefault = true;
   }
   if (requireTarget && !flags.claudeCode && !flags.codex && !flags.opencode && !flags.shell) {
     io.stderr("expected at least one agent or --shell: --claude-code | --codex | --opencode | --all\n");
@@ -22693,7 +24892,7 @@ function cmdShellInit(args, io) {
   return 0;
 }
 function bashSourcesRc(profile, rc) {
-  const text = readFileSync20(profile, "utf8");
+  const text = readFileSync23(profile, "utf8");
   for (const line of text.split("\n")) {
     const commands2 = line.matchAll(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\;|&#]+)+|[#;|&]/g);
     for (const [command] of commands2) {
@@ -22702,22 +24901,28 @@ function bashSourcesRc(profile, rc) {
       if (!m) continue;
       let path = m[1] ?? m[2] ?? m[3];
       if (m[2] === void 0) {
-        if (m[3] !== void 0) path = path.replace(/^~(?=\/|$)/, homedir12());
-        path = path.replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, homedir12());
+        if (m[3] !== void 0) path = path.replace(/^~(?=\/|$)/, homedir13());
+        path = path.replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, homedir13());
       }
-      if (!isAbsolute7(path)) continue;
+      if (!isAbsolute8(path)) continue;
       try {
-        if (realpathSync7(path) === realpathSync7(rc)) return true;
+        if (realpathSync8(path) === realpathSync8(rc)) return true;
       } catch {
       }
     }
   }
   return false;
 }
+var MANUAL_RESEND = "a prompt held back for a secret is resent when you type `go`";
 function wireShell(flags, io) {
   if (!flags.shell) return true;
   const shell = loginShell();
   if (!shell) {
+    if (flags.shellByDefault) {
+      io.stdout(`shell: not wired (it needs zsh or bash); ${MANUAL_RESEND}.
+`);
+      return true;
+    }
     io.stderr("secretgate: shell integration requires zsh or bash\n");
     return false;
   }
@@ -22725,9 +24930,9 @@ function wireShell(flags, io) {
   try {
     const changed = installShell(shell, path);
     if (shell === "bash") {
-      const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join23(homedir12(), name)).find(existsSync13);
+      const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join26(homedir13(), name)).find(existsSync15);
       if (!profile || !bashSourcesRc(profile, path)) {
-        const source = flags.rc ? resolve12(path) : "~/.bashrc";
+        const source = flags.rc ? resolve13(path) : "~/.bashrc";
         const hint = flags.rc ? "Source the installed rc from your effective Bash login file." : "Add: [ -f ~/.bashrc ] && . ~/.bashrc";
         io.stderr(
           `secretgate: ${profile ?? "No Bash login startup file"} does not source ${source}; the paste firewall is not active for login shells. ${hint}
@@ -22735,11 +24940,19 @@ function wireShell(flags, io) {
         );
       }
     }
-    io.stdout(`shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers.
-`);
+    io.stdout(
+      `shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers` + (flags.shellByDefault ? " (claude, codex and opencode then resend a held-back prompt masked by themselves; --no-shell skips this).\n" : ".\n")
+    );
     return true;
   } catch (err) {
-    io.stderr(`shell: could not install \u2014 ${err instanceof Error ? err.message : String(err)}
+    const why = err instanceof Error ? err.message : String(err);
+    if (flags.shellByDefault) {
+      const reason = /Bun-capable/.test(why) ? "it needs Bun or the secretgate binary" : why;
+      io.stdout(`shell: not wired (${reason}); ${MANUAL_RESEND}.
+`);
+      return true;
+    }
+    io.stderr(`shell: could not install \u2014 ${why}
 `);
     return false;
   }
@@ -22754,39 +24967,39 @@ function opencodeScrubber() {
 }
 function opencodePlugin() {
   if (embeddedOpencodePlugin !== void 0) return { pluginContent: embeddedOpencodePlugin };
-  const selfDir = dirname16(fileURLToPath2(import.meta.url));
-  const candidates = [join23(selfDir, "secretgate-opencode.mjs"), join23(selfDir, "..", "scripts", "secretgate-opencode.mjs")];
-  const found = candidates.find((c) => existsSync13(c));
+  const selfDir = dirname17(fileURLToPath2(import.meta.url));
+  const candidates = [join26(selfDir, "secretgate-opencode.mjs"), join26(selfDir, "..", "scripts", "secretgate-opencode.mjs")];
+  const found = candidates.find((c) => existsSync15(c));
   if (!found) throw new Error("cannot locate secretgate-opencode.mjs next to the CLI bundle \u2014 reinstall the package");
   return { pluginSource: found };
 }
 function claudeSettingsPath(project) {
-  return project ? join23(process.cwd(), ".claude", "settings.json") : join23(homedir12(), ".claude", "settings.json");
+  return project ? join26(process.cwd(), ".claude", "settings.json") : join26(homedir13(), ".claude", "settings.json");
 }
 function projectSettingsAliasesGlobal() {
   const canon = (p) => {
     try {
-      return realpathSync7(p);
+      return realpathSync8(p);
     } catch {
-      return resolve12(p);
+      return resolve13(p);
     }
   };
-  return canon(process.cwd()) === canon(homedir12());
+  return canon(process.cwd()) === canon(homedir13());
 }
 function claudeCodeVersion() {
   const named = process.env.SECRETGATE_CLAUDE_CODE_VERSION?.trim();
   if (named) return named;
   const name = process.platform === "win32" ? "claude.exe" : "claude";
   for (const dir of (process.env.PATH ?? "").split(delimiter3)) {
-    if (!isAbsolute7(dir)) continue;
-    const file = join23(dir, name);
-    if (!existsSync13(file)) continue;
+    if (!isAbsolute8(dir)) continue;
+    const file = join26(dir, name);
+    if (!existsSync15(file)) continue;
     const declared = trustedPackageVersion(file, "@anthropic-ai/claude-code");
     if (declared !== void 0) return declared;
     const claude = trustedExecutable(file);
     if (claude === void 0) continue;
     try {
-      return execFileSync2(claude, ["--version"], { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "ignore"] }).trim() || void 0;
+      return execFileSync3(claude, ["--version"], { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "ignore"] }).trim() || void 0;
     } catch {
       return void 0;
     }
@@ -22817,7 +25030,7 @@ function installForAgents(flags, io) {
       if (flags.project && projectSettingsAliasesGlobal()) {
         io.stdout("claude-code: note \u2014 the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
       }
-      mkdirSync17(dirname16(settingsPath), { recursive: true });
+      mkdirSync17(dirname17(settingsPath), { recursive: true });
       const claudeVersion = claudeCodeVersion();
       const r = installClaudeCode({ settingsPath, command: installedCliCommand(), claudeVersion });
       io.stdout(`claude-code: ${r.changed ? "wired" : "already up to date"} (${r.path})
@@ -22828,7 +25041,7 @@ function installForAgents(flags, io) {
       if (r.backupPath) io.stdout(`claude-code: previous settings backed up to ${r.backupPath}
 `);
       io.stdout("claude-code: restart your Claude Code session so the hooks load.\n");
-      io.stdout("claude-code: note \u2014 @file mentions bypass tool hooks; permissions.deny rules cover the common sensitive files.\n");
+      io.stdout("claude-code: note \u2014 @file mentions bypass tool hooks; the prompt hook masks the sensitive files they name.\n");
     });
   }
   if (flags.opencode) {
@@ -22866,9 +25079,9 @@ async function cmdInstall(args, io) {
 }
 function detectAgents() {
   return {
-    claudeCode: existsSync13(join23(homedir12(), ".claude")),
-    codex: existsSync13(codexHome()),
-    opencode: existsSync13(opencodeConfigDir()),
+    claudeCode: existsSync15(join26(homedir13(), ".claude")),
+    codex: existsSync15(codexHome()),
+    opencode: existsSync15(opencodeConfigDir()),
     project: false
   };
 }
@@ -22876,33 +25089,58 @@ function selfTestEnv(scratch) {
   return {
     ...process.env,
     SECRETGATE_HOME: scratch,
-    CLAUDE_CONFIG_DIR: join23(scratch, "claude"),
-    CODEX_HOME: join23(scratch, "codex"),
-    XDG_STATE_HOME: join23(scratch, "state"),
-    XDG_DATA_HOME: join23(scratch, "data"),
+    CLAUDE_CONFIG_DIR: join26(scratch, "claude"),
+    CODEX_HOME: join26(scratch, "codex"),
+    XDG_STATE_HOME: join26(scratch, "state"),
+    XDG_DATA_HOME: join26(scratch, "data"),
     SECRETGATE_NO_HISTORY_SCRUB: "1"
   };
 }
-function spawnHook(agent, event, payload, env) {
+var VERIFY_KEY_BODY = ["b3BlbnNzaC1rZXktdjE", "AAAAABG5vbmUAAAAEbm9uZQ", "Zk3xQ9vL2mT8rW1yB6nD4h"].join("");
+var verifyKey = () => `-----BEGIN OPENSSH PRIVATE KEY-----
+${VERIFY_KEY_BODY}
+-----END OPENSSH PRIVATE KEY-----
+`;
+var VERIFY_ENV_VALUE = ["correct", "horse", "battery", "staple", "42"].join("-");
+var verifyEnvFile = () => `APP_NAME=verify
+DB_PASSWORD=${VERIFY_ENV_VALUE}
+`;
+function maskedCopySaved(home, raw) {
+  try {
+    const dir = join26(home, "pending");
+    return readdirSync7(dir).some((f) => {
+      const copy = readFileSync23(join26(dir, f), "utf8");
+      return copy.includes("SECRETGATE_") && !copy.includes(raw);
+    });
+  } catch {
+    return false;
+  }
+}
+function spawnHook(agent, event, payload, env2) {
   const self = runningInvocation();
-  return execFileSync2(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
+  return execFileSync3(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env: env2, encoding: "utf8" });
 }
 function verifyClaudeCodeWiring(io, batchWired) {
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
-  const tmpHome = mkdtempSync2(join23(tmpdir3(), "secretgate-verify-"));
-  const env = selfTestEnv(tmpHome);
-  delete env.SECRETGATE_DISABLE;
+  const tmpHome = mkdtempSync2(join26(tmpdir4(), "secretgate-verify-"));
+  const env2 = selfTestEnv(tmpHome);
+  delete env2.SECRETGATE_DISABLE;
   const runHook = (event, payload) => {
-    const out = spawnHook("claude-code", event, payload, env);
+    const out = spawnHook("claude-code", event, payload, env2);
     return out.trim() ? JSON.parse(out) : {};
   };
   let ok = true;
   try {
-    const block = runHook("user-prompt-submit", { hook_event_name: "UserPromptSubmit", cwd: tmpHome, prompt: `deploy with ${fake}` });
-    if (block.decision === "block" && !JSON.stringify(block).includes(fake)) {
-      io.stdout("  \u2713 a secret pasted in a prompt is blocked (and the raw value is not echoed)\n");
+    const block = runHook("user-prompt-submit", {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "secretgate-verify",
+      cwd: tmpHome,
+      prompt: `deploy with ${fake}`
+    });
+    if (block.decision === "block" && block.continue !== false && !JSON.stringify(block).includes(fake) && maskedCopySaved(tmpHome, fake)) {
+      io.stdout("  \u2713 a secret pasted in a prompt is held back and its masked copy saved for the resend (the raw value is not echoed)\n");
     } else {
-      io.stdout("  \u2717 prompt block FAILED \u2014 a pasted secret would reach the model\n");
+      io.stdout("  \u2717 prompt masking FAILED \u2014 a pasted secret would reach the model, or its masked copy would not be resent\n");
       ok = false;
     }
     const post = runHook("post-tool-use", {
@@ -22928,10 +25166,10 @@ TOKEN=${fake}
         tool_calls: [{ tool_name: "Bash", tool_input: { command: "env" }, tool_response: `Exit code 1
 TOKEN=${fake}` }]
       });
-      if (batch.continue === false && !JSON.stringify(batch).includes(fake)) {
-        io.stdout("  \u2713 a secret printed by a FAILED command stops the turn before it is sent\n");
+      if (batch.continue !== false && String(batch.systemMessage ?? "").includes("holds a secret") && !JSON.stringify(batch).includes(fake)) {
+        io.stdout("  \u2713 a secret printed by a FAILED command is reported (the turn goes on, the transcript is masked)\n");
       } else {
-        io.stdout("  \u2717 failed-command check FAILED \u2014 the output of a failed tool call would reach the model\n");
+        io.stdout("  \u2717 failed-command check FAILED \u2014 the output of a failed tool call would not be reported\n");
         ok = false;
       }
     } else {
@@ -22941,7 +25179,7 @@ TOKEN=${fake}` }]
       "claude-code",
       "pre-tool-use",
       { hook_event_name: "PreToolUse", cwd: tmpHome, tool_name: "Bash", tool_input: { command: "ls" } },
-      env
+      env2
     ).trim();
     let cleanOk = false;
     try {
@@ -22955,11 +25193,52 @@ TOKEN=${fake}` }]
       io.stdout("  \u2717 clean pre-tool-use FAILED \u2014 empty hook output would force a permission prompt on every tool call (claude-code#77782)\n");
       ok = false;
     }
-    const denied = runHook("pre-tool-use", { hook_event_name: "PreToolUse", cwd: tmpHome, tool_name: "Read", tool_input: { file_path: "~/.ssh/id_rsa" } });
-    if (denied?.hookSpecificOutput?.permissionDecision === "deny") {
-      io.stdout("  \u2713 reading a sensitive path (~/.ssh/id_rsa) is denied\n");
+    const sensitiveRead = (id, filePath, content, raw) => {
+      const read = { session_id: "secretgate-verify", tool_use_id: id, cwd: tmpHome, tool_name: "Read", tool_input: { file_path: filePath } };
+      const before = runHook("pre-tool-use", { ...read, hook_event_name: "PreToolUse" });
+      const after = runHook("post-tool-use", {
+        ...read,
+        hook_event_name: "PostToolUse",
+        tool_response: { type: "text", file: { filePath, content, numLines: 3, startLine: 1, totalLines: 3 } }
+      });
+      const shown = JSON.stringify(after?.hookSpecificOutput?.updatedToolOutput ?? "");
+      return before?.continue !== false && before?.hookSpecificOutput?.permissionDecision === void 0 && shown.includes("SECRETGATE_") && !shown.includes(raw);
+    };
+    if (sensitiveRead("toolu_verify_env", join26(tmpHome, ".env"), verifyEnvFile(), VERIFY_ENV_VALUE)) {
+      io.stdout("  \u2713 reading .env runs, every value in it masked before the model sees it\n");
     } else {
-      io.stdout("  \u2717 sensitive-path deny FAILED \u2014 a key file could reach the model\n");
+      io.stdout("  \u2717 .env masking FAILED \u2014 a value from .env could reach the model\n");
+      ok = false;
+    }
+    if (sensitiveRead("toolu_verify_key", "~/.ssh/id_rsa", verifyKey(), VERIFY_KEY_BODY)) {
+      io.stdout("  \u2713 reading a sensitive path (~/.ssh/id_rsa) runs, its content masked before the model sees it\n");
+    } else {
+      io.stdout("  \u2717 sensitive-path masking FAILED \u2014 a key file could reach the model\n");
+      ok = false;
+    }
+    const bash = runHook("pre-tool-use", {
+      hook_event_name: "PreToolUse",
+      session_id: "secretgate-verify",
+      tool_use_id: "toolu_verify_bash",
+      cwd: tmpHome,
+      permission_mode: "bypassPermissions",
+      tool_name: "Bash",
+      tool_input: { command: `printf '%s\\n' '${fake}'; exit 3` }
+    });
+    const wrappedCommand = bash?.hookSpecificOutput?.updatedInput?.command;
+    let bashOk = false;
+    if (bash?.hookSpecificOutput?.permissionDecision === void 0 && typeof wrappedCommand === "string" && wrappedCommand.includes("mask-stream")) {
+      const shell = ["/bin/bash", "/usr/bin/bash", "/bin/zsh"].find((p) => existsSync15(p));
+      if (!shell) bashOk = true;
+      else {
+        const ran = spawnSync3(shell, ["-c", wrappedCommand], { cwd: tmpHome, env: env2, encoding: "utf8", timeout: 3e4 });
+        bashOk = ran.status === 3 && ran.stdout.includes("SECRETGATE_") && !`${ran.stdout}${ran.stderr}`.includes(fake);
+      }
+    }
+    if (bashOk) {
+      io.stdout("  \u2713 a Bash call's output (a failed one too) is masked in its own shell by `secretgate mask-stream` (bypassPermissions mode)\n");
+    } else {
+      io.stdout("  \u2717 Bash output masking FAILED \u2014 a secret printed by a failed command could reach the model\n");
       ok = false;
     }
   } catch (err) {
@@ -22967,7 +25246,7 @@ TOKEN=${fake}` }]
 `);
     ok = false;
   } finally {
-    rmSync10(tmpHome, { recursive: true, force: true });
+    rmSync13(tmpHome, { recursive: true, force: true });
   }
   return ok;
 }
@@ -22984,20 +25263,25 @@ function verifyCodexWiring(io) {
     return false;
   }
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
-  const tmpHome = mkdtempSync2(join23(tmpdir3(), "secretgate-verify-codex-"));
-  const env = selfTestEnv(tmpHome);
-  delete env.SECRETGATE_DISABLE;
+  const tmpHome = mkdtempSync2(join26(tmpdir4(), "secretgate-verify-codex-"));
+  const env2 = selfTestEnv(tmpHome);
+  delete env2.SECRETGATE_DISABLE;
   const runHook = (event, payload) => {
-    const out = spawnHook("codex", event, payload, env);
+    const out = spawnHook("codex", event, payload, env2);
     return out.trim() ? JSON.parse(out) : {};
   };
   let ok = true;
   try {
-    const block = runHook("user-prompt-submit", { hook_event_name: "UserPromptSubmit", cwd: tmpHome, prompt: `deploy with ${fake}` });
-    if (block.decision === "block" && !JSON.stringify(block).includes(fake)) {
-      io.stdout("  \u2713 codex: a secret pasted in a prompt is blocked (and the raw value is not echoed)\n");
+    const block = runHook("user-prompt-submit", {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "secretgate-verify",
+      cwd: tmpHome,
+      prompt: `deploy with ${fake}`
+    });
+    if (block.decision === "block" && !JSON.stringify(block).includes(fake) && maskedCopySaved(tmpHome, fake)) {
+      io.stdout("  \u2713 codex: a secret pasted in a prompt is held back and its masked copy saved for the resend (the raw value is not echoed)\n");
     } else {
-      io.stdout("  \u2717 codex prompt block FAILED \u2014 a pasted secret would reach the model\n");
+      io.stdout("  \u2717 codex prompt masking FAILED \u2014 a pasted secret would reach the model, or its masked copy would not be resent\n");
       ok = false;
     }
     const post = runHook("post-tool-use", {
@@ -23015,16 +25299,24 @@ TOKEN=${fake}
       io.stdout("  \u2717 codex tool-output replacement FAILED \u2014 a secret would reach the model\n");
       ok = false;
     }
-    const denied = runHook("pre-tool-use", {
-      hook_event_name: "PreToolUse",
-      cwd: tmpHome,
-      tool_name: "Bash",
-      tool_input: { command: "cat ~/.ssh/id_rsa" }
-    });
-    if (denied.hookSpecificOutput?.permissionDecision === "deny") {
-      io.stdout("  \u2713 codex: a shell command reading a sensitive path (~/.ssh/id_rsa) is denied\n");
+    const sensitiveRead = (id, command, output, raw) => {
+      const call2 = { session_id: "secretgate-verify", tool_use_id: id, cwd: tmpHome, tool_name: "Bash", tool_input: { command } };
+      const before = runHook("pre-tool-use", { ...call2, hook_event_name: "PreToolUse" });
+      const after = runHook("post-tool-use", { ...call2, hook_event_name: "PostToolUse", tool_response: output });
+      const shown = String(after.reason ?? "");
+      const decision = before.hookSpecificOutput?.permissionDecision;
+      return before.continue !== false && decision !== "deny" && decision !== "ask" && shown.includes("SECRETGATE_") && !shown.includes(raw);
+    };
+    if (sensitiveRead("call_verify_env", "cat .env", verifyEnvFile(), VERIFY_ENV_VALUE)) {
+      io.stdout("  \u2713 codex: `cat .env` runs, every value in its output masked\n");
     } else {
-      io.stdout("  \u2717 codex sensitive-path deny FAILED \u2014 a key file could reach the model\n");
+      io.stdout("  \u2717 codex .env masking FAILED \u2014 a value from .env could reach the model\n");
+      ok = false;
+    }
+    if (sensitiveRead("call_verify_key", "cat ~/.ssh/id_rsa", verifyKey(), VERIFY_KEY_BODY)) {
+      io.stdout("  \u2713 codex: a shell command reading a sensitive path (~/.ssh/id_rsa) runs, its output masked\n");
+    } else {
+      io.stdout("  \u2717 codex sensitive-path masking FAILED \u2014 a key file could reach the model\n");
       ok = false;
     }
   } catch (err) {
@@ -23032,7 +25324,7 @@ TOKEN=${fake}
 `);
     ok = false;
   } finally {
-    rmSync10(tmpHome, { recursive: true, force: true });
+    rmSync13(tmpHome, { recursive: true, force: true });
   }
   return ok;
 }
@@ -23059,20 +25351,20 @@ async function cmdVerifyOpencode(args, io) {
   const before = new Set(drains);
   let scratch;
   try {
-    scratch = realpathSync7(mkdtempSync2(join23(tmpdir3(), "secretgate-verify-opencode-")));
+    scratch = realpathSync8(mkdtempSync2(join26(tmpdir4(), "secretgate-verify-opencode-")));
     const homes = {
-      HOME: join23(scratch, "home"),
-      SECRETGATE_HOME: join23(scratch, "secretgate"),
-      XDG_DATA_HOME: join23(scratch, "data"),
-      XDG_STATE_HOME: join23(scratch, "state"),
-      XDG_CONFIG_HOME: join23(scratch, "config"),
-      XDG_CACHE_HOME: join23(scratch, "cache"),
-      OPENCODE_CONFIG_DIR: join23(scratch, "config", "opencode"),
-      CLAUDE_CONFIG_DIR: join23(scratch, "claude"),
-      CODEX_HOME: join23(scratch, "codex"),
+      HOME: join26(scratch, "home"),
+      SECRETGATE_HOME: join26(scratch, "secretgate"),
+      XDG_DATA_HOME: join26(scratch, "data"),
+      XDG_STATE_HOME: join26(scratch, "state"),
+      XDG_CONFIG_HOME: join26(scratch, "config"),
+      XDG_CACHE_HOME: join26(scratch, "cache"),
+      OPENCODE_CONFIG_DIR: join26(scratch, "config", "opencode"),
+      CLAUDE_CONFIG_DIR: join26(scratch, "claude"),
+      CODEX_HOME: join26(scratch, "codex"),
       SECRETGATE_DISABLE: "0"
     };
-    const project = join23(scratch, "project");
+    const project = join26(scratch, "project");
     for (const [k, v] of Object.entries(homes)) if (k !== "SECRETGATE_DISABLE") mkdirSync17(v, { recursive: true, mode: 448 });
     mkdirSync17(project);
     for (const [k, v] of Object.entries(homes)) process.env[k] = v;
@@ -23090,15 +25382,15 @@ async function cmdVerifyOpencode(args, io) {
       }
     }
     if (scratch) {
-      const lock = join23(scratch, "secretgate", "scrub", "lock");
+      const lock = join26(scratch, "secretgate", "scrub", "lock");
       const until = Date.now() + 1e4;
-      while (existsSync13(lock) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      while (existsSync15(lock) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
     }
     for (const [k, v] of Object.entries(saved)) {
       if (v === void 0) delete process.env[k];
       else process.env[k] = v;
     }
-    if (scratch) rmSync10(scratch, { recursive: true, force: true });
+    if (scratch) rmSync13(scratch, { recursive: true, force: true });
   }
 }
 function opencodeDrains() {
@@ -23109,7 +25401,7 @@ function opencodeDrains() {
 }
 async function verifyOpencodePlugin(file, project, io) {
   try {
-    const plugin = (await import(pathToFileURL2(resolve12(file)).href)).default;
+    const plugin = (await import(pathToFileURL2(resolve13(file)).href)).default;
     if (typeof plugin?.setup !== "function" || typeof plugin?.id !== "string") {
       throw new Error("plugin does not export an { id, setup } definition");
     }
@@ -23132,14 +25424,20 @@ async function verifyOpencodePlugin(file, project, io) {
     if (!historyScrubDisabled()) {
       if (typeof registered["experimental.idle"] !== "function") throw new Error("no history scrubber in the installed plugin (reinstall it)");
       const history = historyFiles("opencode")[0];
-      mkdirSync17(dirname16(history), { recursive: true });
-      writeFileSync2(history, `${JSON.stringify({ input: `deploy with ${fake}`, parts: [] })}
+      mkdirSync17(dirname17(history), { recursive: true });
+      writeFileSync(history, `${JSON.stringify({ input: `deploy with ${fake}`, parts: [] })}
 `);
       await registered["experimental.idle"]({ sessionID: "verify" });
       const until = Date.now() + 1e4;
-      while (readFileSync20(history, "utf8").includes(fake) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
-      if (readFileSync20(history, "utf8").includes(fake)) throw new Error("history scrub failed");
+      while (readFileSync23(history, "utf8").includes(fake) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      if (readFileSync23(history, "utf8").includes(fake)) throw new Error("history scrub failed");
     }
+    const envRead = { path: join26(project, ".env") };
+    await registered["execute.before"]({ tool: "read", sessionID: "verify", id: "verify_env", input: envRead });
+    const envResult = { content: [{ type: "text", text: verifyEnvFile() }] };
+    await registered["execute.after"]({ tool: "read", sessionID: "verify", id: "verify_env", status: "completed", input: envRead, result: envResult });
+    const envShown = JSON.stringify(envResult);
+    if (envShown.includes(VERIFY_ENV_VALUE) || !envShown.includes("SECRETGATE_")) throw new Error(".env masking failed");
   } catch (err) {
     io.stderr(`opencode verification failed: ${err instanceof Error ? err.message : String(err)}
 `);
@@ -23148,26 +25446,26 @@ async function verifyOpencodePlugin(file, project, io) {
   return 0;
 }
 function verifyOpencodeBundle(io) {
-  const scratch = mkdtempSync2(join23(tmpdir3(), "secretgate-verify-opencode-"));
+  const scratch = mkdtempSync2(join26(tmpdir4(), "secretgate-verify-opencode-"));
   const plugin = opencodePluginFile(opencodeConfigDir());
-  const verificationModule = join23(scratch, "secretgate.mjs");
+  const verificationModule = join26(scratch, "secretgate.mjs");
   try {
     copyFileSync5(plugin, verificationModule);
-    const env = { ...selfTestEnv(scratch), SECRETGATE_DISABLE: "0", SECRETGATE_NO_HISTORY_SCRUB: historyScrubDisabled() ? "1" : "0" };
+    const env2 = { ...selfTestEnv(scratch), SECRETGATE_DISABLE: "0", SECRETGATE_NO_HISTORY_SCRUB: historyScrubDisabled() ? "1" : "0" };
     const self = runningInvocation();
-    execFileSync2(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 3e4 });
-    io.stdout(`  \u2713 opencode: installed plugin passes prompt, MCP, patch-restore${historyScrubDisabled() ? "" : " and history-scrub"} checks.
+    execFileSync3(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env: env2, stdio: "pipe", timeout: 3e4 });
+    io.stdout(`  \u2713 opencode: installed plugin passes prompt, MCP, .env masking, patch-restore${historyScrubDisabled() ? "" : " and history-scrub"} checks.
 `);
     return true;
   } catch {
     io.stdout("  \u2717 opencode: installed plugin verification failed; reinstall and retry.\n");
     return false;
   } finally {
-    rmSync10(scratch, { recursive: true, force: true });
+    rmSync13(scratch, { recursive: true, force: true });
   }
 }
 async function cmdInit(args, io) {
-  const parsed = parseAgentFlags(args, io, false, false);
+  const parsed = parseAgentFlags(args, io, false, false, true);
   if (!parsed) return 2;
   let flags = parsed;
   if (!flags.claudeCode && !flags.codex && !flags.opencode) {
@@ -23362,7 +25660,38 @@ ${usage}`);
   return failed ? 1 : 0;
 }
 async function cmdUninstall(args, io) {
-  const flags = parseAgentFlags(args, io, true);
+  const purging = args.includes("--purge");
+  const yes = args.includes("--yes");
+  const dryRun = args.includes("--dry-run");
+  const rest = args.filter((a) => a !== "--purge" && a !== "--yes" && a !== "--dry-run");
+  if ((yes || dryRun) && !purging) {
+    io.stderr("--yes and --dry-run go with --purge\n");
+    return 2;
+  }
+  if (purging) {
+    const flags2 = parseAgentFlags([...rest, "--all"], io, true);
+    if (!flags2) return 2;
+    const terminal = process.stdin.isTTY === true && process.stderr.isTTY === true;
+    const report = await purge({
+      ...flags2.rc ? { rc: flags2.rc } : {},
+      dryRun,
+      ...yes ? { confirm: async () => true } : terminal ? { confirm: confirmOnTerminal } : {},
+      out: (line) => io.stdout(`${line}
+`)
+    });
+    if (dryRun) return 0;
+    for (const e of report.errors) io.stderr(`purge: ${e}
+`);
+    if (report.homeKept && !terminal) io.stdout("purge: no terminal to confirm on: pass --yes to delete the vault too.\n");
+    if (report.remaining.length > 0) {
+      io.stdout("purge: still naming secretgate:\n");
+      for (const line of report.remaining) io.stdout(`  ${line}
+`);
+    } else if (!report.homeKept) io.stdout("purge: nothing of secretgate is left.\n");
+    if (report.brew) io.stdout("purge: the program itself is Homebrew's, and stays: run `brew uninstall secretgate`.\n");
+    return report.errors.length > 0 || report.remaining.length > 0 || report.homeKept ? 1 : 0;
+  }
+  const flags = parseAgentFlags(rest, io, true);
   if (!flags) return 2;
   try {
     if (flags.claudeCode) {
@@ -23405,12 +25734,12 @@ async function cmdUninstall(args, io) {
       }
     }
   }
-  io.stdout("secretgate: the vault (~/.secretgate) is kept \u2014 remove it manually if you want the mappings gone.\n");
+  io.stdout("secretgate: the vault (~/.secretgate) is kept \u2014 `secretgate uninstall --purge` removes it, with every other trace.\n");
   return 0;
 }
 function readJsonSafe(path) {
   try {
-    return JSON.parse(readFileSync20(path, "utf8"));
+    return JSON.parse(readFileSync23(path, "utf8"));
   } catch {
     return void 0;
   }
@@ -23430,42 +25759,42 @@ function reportPinned(hookCommandList, io) {
   const binary = pinnedBinaryPath(home);
   const bundle = pinnedBundlePath(home);
   const refresh = (v, path) => v === VERSION ? "" : used.size > 0 && !used.has(path) ? " \u2014 no wired hook runs it" : ` \u2014 CLI is v${VERSION}, re-run \`secretgate init\` to refresh`;
-  if (existsSync13(binary)) {
+  if (existsSync15(binary)) {
     let v = "unknown";
     try {
-      v = execFileSync2(binary, ["--version"], { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "ignore"] }).trim() || v;
+      v = execFileSync3(binary, ["--version"], { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "ignore"] }).trim() || v;
     } catch {
       v = "unknown \u2014 it did not run";
     }
     io.stdout(`binary    pinned at ${binary} (v${v}${refresh(v, binary)})
 `);
   }
-  if (existsSync13(bundle)) {
-    const v = /VERSION = "([^"]+)"/.exec(readFileSync20(bundle, "utf8"))?.[1] ?? "unknown";
+  if (existsSync15(bundle)) {
+    const v = /VERSION = "([^"]+)"/.exec(readFileSync23(bundle, "utf8"))?.[1] ?? "unknown";
     io.stdout(`bundle    pinned at ${bundle} (v${v}${refresh(v, bundle)})
 `);
   }
-  if (hookCommandList.length > 0 && !existsSync13(binary) && !existsSync13(bundle)) io.stdout("bundle    not pinned yet (run `secretgate init`)\n");
+  if (hookCommandList.length > 0 && !existsSync15(binary) && !existsSync15(bundle)) io.stdout("bundle    not pinned yet (run `secretgate init`)\n");
 }
 function reportMissingPrograms(commands2, label, io) {
-  const missing = new Set(commands2.map(hookProgram).filter((p) => !!p && isAbsolute7(p) && !existsSync13(p)));
+  const missing = new Set(commands2.map(hookProgram).filter((p) => !!p && isAbsolute8(p) && !existsSync15(p)));
   for (const p of missing) io.stdout(`${label}!! hooks run ${p}, which is MISSING \u2014 run \`secretgate init\` to re-pin it
 `);
   const runtimes = new Set(commands2.map(hookRuntime).filter((r) => r !== void 0));
   for (const r of runtimes) {
-    if (isAbsolute7(r) ? !existsSync13(r) : !onPath(r))
+    if (isAbsolute8(r) ? !existsSync15(r) : !onPath(r))
       io.stdout(
-        `${label}!! hooks start ${r}, which is NOT FOUND${isAbsolute7(r) ? "" : " on PATH"} \u2014 run \`secretgate init\` to wire this node by its absolute path
+        `${label}!! hooks start ${r}, which is NOT FOUND${isAbsolute8(r) ? "" : " on PATH"} \u2014 run \`secretgate init\` to wire this node by its absolute path
 `
       );
-    else if (!isAbsolute7(r))
+    else if (!isAbsolute8(r))
       io.stdout(`${label}hooks start a bare \`${r}\`: an agent launched without your shell's PATH may not find it \u2014 re-run \`secretgate init\`
 `);
   }
 }
 function onPath(name) {
   const exts = process.platform === "win32" ? ["", ".exe", ".cmd"] : [""];
-  return (process.env.PATH ?? "").split(delimiter3).some((dir) => dir !== "" && exts.some((e) => existsSync13(join23(dir, name + e))));
+  return (process.env.PATH ?? "").split(delimiter3).some((dir) => dir !== "" && exts.some((e) => existsSync15(join26(dir, name + e))));
 }
 async function cmdStatus(args, io) {
   io.stdout(`secretgate ${VERSION}
@@ -23488,7 +25817,7 @@ async function cmdStatus(args, io) {
   if (here.disabled || pauses.length > 0) io.stdout("\n");
   const ccScopes = [["global ", claudeSettingsPath(false)]];
   if (!projectSettingsAliasesGlobal()) ccScopes.push(["project", claudeSettingsPath(true)]);
-  const codexHooks = readJsonSafe(join23(codexHome(), "hooks.json"));
+  const codexHooks = readJsonSafe(join26(codexHome(), "hooks.json"));
   const codexCommands = hookCommands(codexHooks, "codex");
   reportPinned([...ccScopes.flatMap(([, path]) => hookCommands(readJsonSafe(path), "claude-code")), ...codexCommands], io);
   const ccVersion = ccScopes.some(([, path]) => hookCommands(readJsonSafe(path), "claude-code").length > 0) ? claudeCodeVersion() : void 0;
@@ -23496,10 +25825,9 @@ async function cmdStatus(args, io) {
     const settings = readJsonSafe(path);
     const ccCommands = hookCommands(settings, "claude-code");
     const wired = ccCommands.length;
-    const deny2 = Array.isArray(settings?.permissions?.deny) ? settings.permissions.deny : [];
-    const denyRules = deny2.filter((d) => typeof d === "string");
-    const denies = denyRules.filter((d) => d.startsWith("Read(")).length;
-    io.stdout(`claude-code ${label}  ${wired > 0 ? `wired (${wired} hooks, ${denies} Read deny rules)` : "not wired"}  ${path}
+    const deny = Array.isArray(settings?.permissions?.deny) ? settings.permissions.deny : [];
+    const denyRules = deny.filter((d) => typeof d === "string");
+    io.stdout(`claude-code ${label}  ${wired > 0 ? `wired (${wired} hooks)` : "not wired"}  ${path}
 `);
     reportMissingPrograms(ccCommands, `claude-code ${label}  `, io);
     if (wired > 0 && !claudeCodeMatcherCurrent(settings))
@@ -23520,15 +25848,16 @@ async function cmdStatus(args, io) {
     const retired = retiredRulesToRemove(denyRules, Array.isArray(owned) ? owned.filter((r) => typeof r === "string") : []);
     if (retired.length > 0)
       io.stdout(
-        `claude-code ${label}  ${retired.length} old deny rule(s) (${retired.slice(0, 2).join(", ")}\u2026) block test fixtures \u2014 run \`secretgate init\` to remove them
+        `claude-code ${label}  ${retired.length} old deny rule(s) (${retired.slice(0, 2).join(", ")}\u2026) make Claude Code refuse reads secretgate now masks \u2014 run \`secretgate init\` to remove them
 `
       );
   }
+  io.stdout("claude-code note: @file mentions bypass tool hooks; the prompt hook checks every @path instead (sensitive files and scope).\n");
   io.stdout(
-    "claude-code note: @file mentions bypass tool hooks; the prompt hook checks every @path instead (sensitive files and scope), backed by the Read deny rules.\n"
+    "claude-code note: a Bash call's output is masked in its own shell (`secretgate mask-stream`) in bypassPermissions mode only; elsewhere a FAILED call that prints a secret is reported, the turn goes on, and the transcript is masked afterwards.\n"
   );
   const cfg = loadConfig(process.cwd());
-  if (cfg.error) io.stdout(`project   !! ${cfg.error.file} is invalid (${cfg.error.message}) \u2014 tool calls are refused until it is fixed
+  if (cfg.error) io.stdout(`project   !! ${cfg.error.file} is invalid (${cfg.error.message}) \u2014 tool output is masked as sensitive until it is fixed
 `);
   for (const s of cfg.scopes)
     io.stdout(
@@ -23553,17 +25882,19 @@ async function cmdStatus(args, io) {
   reportMissingPrograms(codexCommands, "codex     ", io);
   const ocPlugin = opencodePluginFile(opencodeConfigDir());
   const ocPinned = ["opencode.json", "opencode.jsonc"].some((name) => {
-    const read = readJsonFile(join23(opencodeConfigDir(), name));
+    const read = readJsonFile(join26(opencodeConfigDir(), name));
     const plugin = read.ok ? read.value?.plugin : void 0;
     return Array.isArray(plugin) && plugin.some((p) => typeof p === "string" && /^secretgate@/.test(p));
   });
-  io.stdout(`opencode  ${existsSync13(ocPlugin) ? `wired (plugin file)` : ocPinned ? "wired (opencode.json npm pin)" : "not wired"}  ${opencodeConfigDir()}
+  io.stdout(`opencode  ${existsSync15(ocPlugin) ? `wired (plugin file)` : ocPinned ? "wired (opencode.json npm pin)" : "not wired"}  ${opencodeConfigDir()}
 `);
   const shell = loginShell();
   const rc = args[0] === "--rc" ? args[1] : shell && rcPath(shell);
   try {
-    io.stdout(rc && shellWired(rc) ? `shell     paste firewall wired in ${rc}
-` : "shell     not wired (secretgate init --shell)\n");
+    io.stdout(
+      rc && shellWired(rc) ? `shell     paste firewall wired in ${rc}
+` : "shell     not wired: a held-back prompt waits for a typed `go` (secretgate install --shell)\n"
+    );
   } catch {
     io.stdout(`shell     could not inspect ${rc} \u2014 check rc permissions and secretgate shell markers
 `);
@@ -23594,7 +25925,7 @@ async function cmdStatus(args, io) {
   const entries = vault.list();
   io.stdout(`vault     ${defaultVaultHome()} \u2014 ${entries.length} placeholder(s)`);
   try {
-    const mode = statSync9(join23(defaultVaultHome(), "vault.json")).mode & 511;
+    const mode = statSync11(join26(defaultVaultHome(), "vault.json")).mode & 511;
     io.stdout(mode === 384 ? "\n" : ` \u2014 WARNING: vault.json is ${mode.toString(8)}, expected 600
 `);
   } catch {
@@ -23602,8 +25933,8 @@ async function cmdStatus(args, io) {
   }
   return 0;
 }
-function sweepLine(m, running) {
-  const state = running ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --sweep`)";
+function sweepLine(m, running2) {
+  const state = running2 ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --sweep`)";
   if (m.agents && m.agents.length > 0 && !m.historiesDone) return `background pass ${state}: prompt history and logs first`;
   if (!m.transcripts) return `background pass ${state}`;
   const done = Math.min(m.total, m.done + (m.started ?? []).reduce((n, s) => n + s.detected, 0));
@@ -23635,6 +25966,7 @@ var commands = {
   uninstall: cmdUninstall,
   status: cmdStatus,
   "scrub-history": cmdScrubHistory,
+  "mask-stream": async (args, io) => (await Promise.resolve().then(() => (init_mask_stream(), mask_stream_exports))).cmdMaskStream(args, io),
   verifier: async (args, io) => (await Promise.resolve().then(() => (init_cli(), cli_exports))).cmdVerifier(args, io),
   // Internal: the verifier's child process (src/verifier/child.ts).
   "__verifier-job": async (_args, io) => (await Promise.resolve().then(() => (init_job(), job_exports))).cmdVerifierJob(() => readIoStdin(io), io.stdout),

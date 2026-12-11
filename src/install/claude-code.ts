@@ -4,16 +4,14 @@ import { assertWithin, type EditReport, editJsonFile } from "./json-merge.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 
-// Deny rules complement the hooks where tool hooks don't fire — notably @file
-// mentions, which inline a file's content WITHOUT firing tool hooks. They are
-// deliberately limited to places where a match is a REAL secret: local env
-// files, credential files in the home directory, tool credential files. A
-// deny rule cannot express exceptions, so project-wide extension globs
-// (`**/*.pem`, `**/*.key`, `**/credentials.json`…) would also refuse the fake
-// keys in test fixtures that security work has to read. Those are left to the
-// hooks, which exempt fixtures: the tool hooks for reads (content still
-// redacted), the prompt hook for `@server.pem`-style mentions.
-export const CC_DENY_RULES = [
+// secretgate installs no deny rule any more. A `permissions.deny` rule makes
+// Claude Code refuse the call natively, and secretgate never stops the agent:
+// a sensitive file is read, and its output masked (every value in it) by the
+// hooks; an @file mention is checked by the prompt hook. Every rule it used to
+// install is retired, and `init` removes the ones it owns.
+
+// The rules secretgate 1.5 – 1.12 installed.
+const FORMER_DENY_RULES = [
   "Read(**/.env)",
   "Read(**/.env.local)",
   "Read(**/.env.*.local)",
@@ -35,8 +33,9 @@ export const CC_DENY_RULES = [
   "Read(~/.secretgate/vault.key)",
 ];
 
-// Rules older versions installed and `init` now removes (they blocked fixtures).
+// Rules older versions installed and `init` now removes: every one of them.
 export const RETIRED_DENY_RULES = [
+  ...FORMER_DENY_RULES,
   "Read(**/*.pem)",
   "Read(**/*.key)",
   "Read(**/id_rsa*)",
@@ -70,9 +69,9 @@ const LEGACY_DENY_RULES = [
   "Read(**/credentials.json)",
 ];
 
-// The <= 1.4 rules secretgate still ships. An upgrade leaves them in place, so
-// they never show up among the rules it adds.
-const LEGACY_KEPT_RULES = LEGACY_DENY_RULES.filter((r) => CC_DENY_RULES.includes(r));
+// The <= 1.4 rules secretgate 1.5 – 1.12 still shipped. An upgrade left them
+// in place, so they never showed up among the rules it added.
+const LEGACY_KEPT_RULES = LEGACY_DENY_RULES.filter((r) => FORMER_DENY_RULES.includes(r));
 
 /**
  * Pre-ownership (<= 1.4) rules that are secretgate's although no record names
@@ -102,7 +101,7 @@ export function retiredRulesToRemove(deny: string[], owned: string[]): string[] 
 // (matcher "*") — an allow-list would silently miss MCP tools, custom tools and
 // any future tool, letting their output reach the model unredacted. The
 // deep-walk handles whatever shape the result has. PreToolUse stays targeted:
-// its deny/scope/restore logic applies to the file, search and shell tools
+// its decisions (sensitive, scope, tamper) and restore apply to the file, search and shell tools
 // named here, plus MCP tools (whose path arguments are checked too); any
 // secret another tool pulls in is still redacted by PostToolUse.
 export const PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|mcp__.*";
@@ -111,8 +110,9 @@ export const PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|Notebook
 // PostToolUse only fires for a call that SUCCEEDED. A failed one (a shell
 // command that exits non-zero, an MCP error result) goes to PostToolUseFailure,
 // which can neither replace the output nor stop the turn. PostToolBatch is the
-// one hook that still stands between that output and the model: it receives
-// every result of the batch as the model will read it, and can stop the turn.
+// one hook that still sees that output on its way to the model: it receives
+// every result of the batch as the model will read it, and reports a secret
+// in it (it never stops the turn; the transcript is masked afterwards).
 //
 // PostToolBatch is a recent event, and Claude Code before 2.1.101 ignores the
 // WHOLE settings file when it names a hook event it does not know (its
@@ -212,8 +212,6 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion }
   const recentEvents = claudeCodeTakesBatchHook(claudeVersion);
   const { ownershipPath, within } = settingsTree(settingsPath, root);
   const previous = existsSync(ownershipPath) ? JSON.parse(readFileSync(ownershipPath, "utf8")) : {};
-  const added: string[] = [];
-  const adopted: string[] = [];
   const report = editJsonFile(
     settingsPath,
     (s) => {
@@ -229,25 +227,26 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion }
         if (matcher) group.matcher = matcher;
         placeOurs(s.hooks, event, group);
       }
-      s.permissions ??= {};
-      // Rules an older secretgate added and no longer ships (e.g. `**/*.pem`,
-      // which blocked test fixtures) are removed — only the ones it owns.
-      const current: string[] = Array.isArray(s.permissions.deny) ? s.permissions.deny : [];
+      // Rules an older secretgate added and no longer ships are removed —
+      // only the ones it owns: recorded, or part of a pre-ownership install.
+      const current: unknown[] = Array.isArray(s.permissions?.deny) ? s.permissions.deny : [];
       const owned: string[] = previous.deny ?? [];
-      const retired = new Set([...owned.filter((r) => !CC_DENY_RULES.includes(r)), ...retiredRulesToRemove(current, owned)]);
-      const deny = current.filter((r) => !retired.has(r));
-      added.push(...CC_DENY_RULES.filter((r) => !deny.includes(r)));
-      // Rules an older secretgate installed are recorded too, or uninstall would
-      // leave them behind once a record exists.
-      adopted.push(...unrecordedLegacyRules(current, previous.deny));
-      s.permissions.deny = [...deny, ...added];
+      const strings = current.filter((r): r is string => typeof r === "string");
+      const retired = new Set([...owned, ...retiredRulesToRemove(strings, owned), ...unrecordedLegacyRules(current, previous.deny)]);
+      const deny = current.filter((r) => !(typeof r === "string" && retired.has(r)));
+      if (s.permissions && typeof s.permissions === "object") {
+        if (deny.length > 0) s.permissions.deny = deny;
+        else delete s.permissions.deny;
+        if (Object.keys(s.permissions).length === 0) delete s.permissions;
+      }
     },
     { within },
   );
   editJsonFile(
     ownershipPath,
     (state) => {
-      state.deny = [...new Set([...(previous.deny ?? []), ...added, ...adopted])].filter((r) => CC_DENY_RULES.includes(r));
+      // Nothing is owned any more: the rules it recorded are retired above.
+      state.deny = [];
     },
     { latestBackupOnly: true, within },
   );

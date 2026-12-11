@@ -16,10 +16,12 @@ import {
   type HistoryTarget,
   historyScrubDisabled,
   lockHeld,
+  makeHome,
   openScrubDir,
   passOver,
   queueHasWork,
   scrubLockDir,
+  scrubMayWrite,
   scrubTargets,
   sizeOf,
   targetsOf,
@@ -60,6 +62,10 @@ import { recordScrubPass, recordSweep, runSteps } from "./scrub.js";
 // OpenCode plugin, `init`) starts the sweeper again when the marker is there
 // and no sweeper holds that lock. The sweeper removes the marker when it is
 // done, and notes the sweep in the scrub state, for `status`.
+//
+// `uninstall --purge` stops it (see agents.ts): a sweeper that finds the
+// uninstall's tombstone, or secretgate's home gone, before a unit or once it
+// holds the scrub lock, lets go and exits; it never makes the home again.
 
 /** Up to this many bytes of transcripts, `init` goes over them itself; past it, the sweep does. */
 export const SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
@@ -241,7 +247,7 @@ export function setSweepSpawner(s: SweepSpawner | undefined): void {
  */
 export function resumeSweep(env: NodeJS.ProcessEnv = process.env, home = defaultVaultHome()): boolean {
   try {
-    if (historyScrubDisabled(env) || !readSweepMarker(home) || sweeperRunning(home)) return false;
+    if (historyScrubDisabled(env) || !scrubMayWrite(home) || !readSweepMarker(home) || sweeperRunning(home)) return false;
     sweepSpawner(env);
     return true;
   } catch {
@@ -269,6 +275,8 @@ export interface SweepRequest {
 export function requestSweep(req: SweepRequest = {}): { bytes: number; pending: boolean; started: boolean } {
   const env = req.env ?? process.env;
   const home = req.home ?? defaultVaultHome();
+  // `init` and `scrub-history --sweep`: the user's own request, which may make the home.
+  makeHome(home);
   const transcripts = req.transcripts !== false;
   const claudeConfigDir = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
   const bytes = transcripts ? transcriptBytes(env) : 0;
@@ -365,8 +373,12 @@ export interface SweepOptions {
   lowPriority?: boolean;
 }
 
-/** busy: another sweeper is at work; idle: no sweep pending; cleared: the sweep was finished or called off meanwhile. */
-export type SweepOutcome = "done" | "busy" | "idle" | "cleared" | "stopped" | "unreadable-vault";
+/**
+ * busy: another sweeper is at work; idle: no sweep pending; cleared: the sweep
+ * was finished or called off meanwhile; uninstalling: secretgate is being
+ * uninstalled, or its home is gone.
+ */
+export type SweepOutcome = "done" | "busy" | "idle" | "cleared" | "stopped" | "uninstalling" | "unreadable-vault";
 
 // The lowest priority there is: nice 19 on POSIX, IDLE_PRIORITY_CLASS on Windows (what PRIORITY_LOW maps to there).
 function lowerPriority(): void {
@@ -395,9 +407,11 @@ export function runSweeper(opts: SweepOptions = {}): SweepOutcome {
   const lockPath = sweeperLockPath(home);
   if (opts.lowPriority !== false) lowerPriority();
   if (!readSweepMarker(home)) return "idle";
+  if (!scrubMayWrite(home)) return "uninstalling";
   const held = tryLock(home, lockPath);
   if (held === undefined) return "busy";
   try {
+    if (!scrubMayWrite(home)) return "uninstalling";
     return sweep(home, lockPath, opts);
   } finally {
     unlock(held, home, lockPath);
@@ -423,6 +437,7 @@ function sweep(home: string, lockPath: string, opts: SweepOptions): SweepOutcome
   // one took its time): the next one gets twice as long, up to MAX_STALL.
   let stall = 1;
   for (;;) {
+    if (!scrubMayWrite(home)) return "uninstalling";
     touchLock(home, lockPath);
     if (!readSweepMarker(home)) return "cleared";
     // What the hooks queued while this sweeper held the lock goes first.
@@ -433,10 +448,11 @@ function sweep(home: string, lockPath: string, opts: SweepOptions): SweepOutcome
     if (!unit) return finish(home, lockPath, requestedAt, first.transcripts ? { bytes: all, files: files.length } : undefined) ? "done" : "cleared";
     if (opts.maxUnits !== undefined && units >= opts.maxUnits) return "stopped";
     const fd = waitForScrubLock(home, lockPath, requestedAt);
-    if (fd === undefined) return "cleared";
+    if (fd === undefined) return scrubMayWrite(home) ? "cleared" : "uninstalling";
     const t0 = performance.now();
     let results: AgentScrubResult[];
     try {
+      if (!scrubMayWrite(home)) return "uninstalling";
       // Called off while this sweeper waited for the lock (a full `scrub-history` went over everything).
       if (readSweepMarker(home)?.requestedAt !== requestedAt) return "cleared";
       const ms = unitMs * stall;
@@ -476,9 +492,10 @@ function drainQueue(home: string, env: NodeJS.ProcessEnv, allowlist: UserAllowli
   }
 }
 
-// The scrub lock, waited for as long as the sweep is still asked for.
+// The scrub lock, waited for as long as the sweep is still asked for (and secretgate not uninstalled).
 function waitForScrubLock(home: string, lockPath: string, requestedAt: string): number | undefined {
   for (;;) {
+    if (!scrubMayWrite(home)) return undefined;
     const fd = tryLock(home);
     if (fd !== undefined) return fd;
     if (readSweepMarker(home)?.requestedAt !== requestedAt) return undefined;
@@ -569,7 +586,7 @@ function finish(home: string, lockPath: string, requestedAt: string, transcripts
   if (fd === undefined) return false;
   try {
     const m = readSweepMarker(home);
-    if (!m || m.requestedAt !== requestedAt) return false;
+    if (!m || m.requestedAt !== requestedAt || !scrubMayWrite(home)) return false;
     try {
       const statePath = join(home, "scrub-state.json");
       if (transcripts) recordSweep({ ...transcripts, secrets: m.secrets }, statePath);

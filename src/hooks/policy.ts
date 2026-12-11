@@ -5,20 +5,36 @@ import { isPolicyFile, mayModify, toolCallScopeViolation } from "../scope.js";
 import { analyzeShell, type ShellAnalysis, secretgateInvocation } from "../shell-paths.js";
 import type { NormalizedToolCall } from "./tool-call.js";
 
-// What happens to a tool call BEFORE it runs, for every host. Order matters:
-//   1. an unusable .secretgate.json fails closed (it may have held a scope);
+// What happens to a tool call's OUTPUT, decided before the call runs, for
+// every host. secretgate never stops the agent: the call always runs, and the
+// decision is applied to what it returns (see tool-decisions.ts).
+//   1. an unusable .secretgate.json: the output is masked as sensitive (it
+//      may have held a scope);
 //   2. the project scope (stays on while secretgate is disabled — a pause
-//      switches off secret scanning, not the boundary the repository declared);
+//      switches off secret scanning, not the boundary the repository
+//      declared): a read, search or command's output is withheld; a write
+//      cannot be undone by withholding its output, so the user is warned;
 //   3. tamper guard: switching secretgate off or rewriting its wiring is the
-//      user's call, so the host asks (or refuses, where it cannot ask) — while
-//      paused too, or the agent could finish the job a pause started;
-//   4. sensitive-path deny (.env, keys…), skipped while paused.
-// A shell command is analysed once, for all of them. Placeholder restore runs
-// after this, in the host adapter.
+//      user's call, so the user is warned — while paused too, or the agent
+//      could finish the job a pause started;
+//   4. a sensitive path (.env, keys…): the output is masked as sensitive
+//      (every value in it) — withheld for secretgate's own vault —, skipped
+//      while paused.
+// When several apply, the most protective wins. A shell command is analysed
+// once, for all of them. Placeholder restore runs after this, in the host adapter.
 
 export interface PreDecision {
-  action: "deny" | "ask";
+  action: "mask-output" | "withhold-output" | "warn";
   reason: string;
+}
+
+const RANK: Record<PreDecision["action"], number> = { warn: 0, "mask-output": 1, "withhold-output": 2 };
+
+/** The most protective of several decisions (withhold > mask > warn), with every reason: a warning is not lost to a stronger action. */
+export function strongest(decisions: ReadonlyArray<PreDecision | undefined>): PreDecision | undefined {
+  const all = decisions.filter((d): d is PreDecision => d !== undefined).sort((a, b) => RANK[b.action] - RANK[a.action]);
+  if (all.length === 0) return undefined;
+  return { action: all[0]!.action, reason: all.map((d) => d.reason).join(" ") };
 }
 
 function touchesOnly(call: NormalizedToolCall, file: string, cwd: string): boolean {
@@ -66,9 +82,19 @@ function patternLooksSensitive(pattern: string, root: string, allowlist: Secretg
   return undefined;
 }
 
-function sensitiveReason(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, analysis: ShellAnalysis | undefined): string | undefined {
-  const deny = (target: string, hit: string): string =>
-    `secretgate: '${target}' looks sensitive (${hit}); its content must not enter the model. If the agent needs a value from it, reference it as an env var instead — or allow the file with \`secretgate allow --path '${target}'\`.`;
+// secretgate's own vault (and its key) maps every placeholder back to its
+// value: nothing of it is the model's to read, masked or not.
+const VAULT_HIT = "secretgate vault";
+
+function sensitiveDecision(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, analysis: ShellAnalysis | undefined): PreDecision | undefined {
+  const deny = (target: string, hit: string): PreDecision =>
+    hit === VAULT_HIT
+      ? { action: "withhold-output", reason: `secretgate: '${target}' is secretgate's vault; its content is withheld from the model.` }
+      : {
+          action: "mask-output",
+          reason: `secretgate: '${target}' looks sensitive (${hit}); every value in its output is masked before it reaches the model. If the agent needs a value from it, reference it as an env var instead — or allow the file with \`secretgate allow --path '${target}'\`.`,
+        };
+  const masked = (reason: string): PreDecision => ({ action: "mask-output", reason });
   switch (call.kind) {
     case "read":
     case "other":
@@ -94,10 +120,17 @@ function sensitiveReason(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: s
       const hit = sensitiveShellRead(analysis, cfg.allowlist, base);
       if (!hit) return undefined;
       if (hit.tooMany)
-        return `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}). Narrow it to a subdirectory, or exclude what it does not need.`;
+        return masked(
+          `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}), so every value in its output is masked. Narrow it to a subdirectory, or exclude what it does not need.`,
+        );
       if (hit.below)
-        return `secretgate: this command reads everything under '${hit.raw}', including '${relative(base, hit.below) || hit.below}', which looks sensitive. Its content must not enter the model — narrow the command, or exclude that file.`;
-      return `secretgate: this command reads '${hit.raw}', which looks sensitive. Its content must not enter the model.`;
+        return sensitivePathMatch(hit.below, cfg.allowlist, base) === VAULT_HIT
+          ? deny(hit.raw, VAULT_HIT)
+          : masked(
+              `secretgate: this command reads everything under '${hit.raw}', including '${relative(base, hit.below) || hit.below}', which looks sensitive, so every value in its output is masked — narrow the command, or exclude that file.`,
+            );
+      if (sensitivePathMatch(resolve(base, expandHome(hit.raw)), cfg.allowlist, base) === VAULT_HIT) return deny(hit.raw, VAULT_HIT);
+      return masked(`secretgate: this command reads '${hit.raw}', which looks sensitive, so every value in its output is masked.`);
     }
     default:
       return undefined;
@@ -108,20 +141,22 @@ const shellCwd = (call: NormalizedToolCall, cwd: string): string => (call.workdi
 
 export function preToolPolicy(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, opts: { disabled: boolean }): PreDecision | undefined {
   return withPathCache(() => {
+    const decisions: Array<PreDecision | undefined> = [];
     if (cfg.error && !touchesOnly(call, cfg.error.file, cwd)) {
-      return {
-        action: "deny",
-        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). Tool calls are refused until it is fixed, because it may declare a scope. Fix it yourself, or let the agent edit it (you will be asked to approve).`,
-      };
+      decisions.push({
+        action: "mask-output",
+        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). It may declare a scope, so tool output is masked as sensitive until it is fixed.`,
+      });
     }
     const analysis = call.kind === "shell" && call.command !== undefined ? analyzeShell(call.command, { cwd: shellCwd(call, cwd) }) : undefined;
     const scope = toolCallScopeViolation(cfg.scopes, call, cwd, analysis);
-    if (scope) return { action: "deny", reason: scope };
+    // A write has happened by the time its output could be withheld.
+    if (scope) decisions.push({ action: call.kind === "write" || call.kind === "patch" ? "warn" : "withhold-output", reason: scope });
     const tamper = tamperReason(call, cwd, analysis);
-    if (tamper) return { action: "ask", reason: `secretgate: ${tamper}. Approve only if you asked for it.` };
-    if (opts.disabled) return undefined;
-    const sensitive = sensitiveReason(call, cfg, cwd, analysis);
-    if (sensitive) return { action: "deny", reason: sensitive };
-    return undefined;
+    if (tamper) decisions.push({ action: "warn", reason: `secretgate: ${tamper}. It was not stopped: make sure you asked for it.` });
+    if (!opts.disabled) {
+      decisions.push(sensitiveDecision(call, cfg, cwd, analysis));
+    }
+    return strongest(decisions);
   });
 }

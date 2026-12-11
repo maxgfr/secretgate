@@ -52,3 +52,17 @@ it("isolates two wrapper runs using the same session", () => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+it("tells the wrapper how long the held-back prompt is, so it can clear what the host put back", () => {
+  const home = fs.mkdtempSync(join(tmpdir(), "secretgate-pending-"));
+  vi.stubEnv("SECRETGATE_HOME", home);
+  const id = "c".repeat(32);
+  try {
+    vi.stubEnv("SECRETGATE_RUN_ID", id);
+    expect(savePendingPrompt("s1", "deploy\nsecond line", true, "deploy\nsecond line")).toBe(true);
+    expect(fs.readFileSync(join(home, "run", id), "utf8")).toMatch(/^\d{13} [a-f0-9]{64} 18$/);
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

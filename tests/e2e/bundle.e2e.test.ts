@@ -20,6 +20,8 @@ let env: NodeJS.ProcessEnv;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "secretgate-e2e-"));
   env = { ...process.env, HOME: home, SECRETGATE_HOME: join(home, ".secretgate") };
+  // `init` wires the shell wrapper by default: into this HOME's rc, never a real ZDOTDIR's.
+  delete env.ZDOTDIR;
 });
 
 afterEach(() => {
@@ -29,7 +31,8 @@ afterEach(() => {
 function runBundle(args: string[], stdin?: string, cwd?: string): Promise<{ stdout: string; stderr: string; code: number; ms: number }> {
   return new Promise((resolvePromise) => {
     const t0 = performance.now();
-    const child = execFile(process.execPath, [BUNDLE, ...args], { env, ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
+    // A hook's answer can carry a large redacted output whole.
+    const child = execFile(process.execPath, [BUNDLE, ...args], { env, maxBuffer: 256 * 1024 * 1024, ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
       resolvePromise({ stdout, stderr, code: child.exitCode ?? (err ? 1 : 0), ms: performance.now() - t0 });
     });
     if (stdin !== undefined) child.stdin!.end(stdin);
@@ -106,7 +109,8 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     const s = JSON.parse(readFileSync(settingsPath, "utf8"));
     expect(s.hooks.UserPromptSubmit[0].hooks[0].command).toContain("hook claude-code user-prompt-submit");
     expect(s.hooks.UserPromptSubmit[0].hooks[0].command).toContain(".secretgate/bin/secretgate.mjs");
-    expect(s.permissions.deny).toContain("Read(**/.env)");
+    // No deny rules: a sensitive read runs and its output is masked.
+    expect(s.permissions?.deny ?? []).not.toContain("Read(**/.env)");
     // the pinned bundle copy exists and is runnable
     const pinned = join(home, ".secretgate", "bin", "secretgate.mjs");
     expect(existsSync(pinned)).toBe(true);
@@ -164,7 +168,9 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(r.stdout).toContain("history: 1 secret occurrence(s) masked in 1 local prompt history file(s)");
     expect(readFileSync(history, "utf8")).not.toContain(FAKE.githubPat);
     expect(r.stdout).toContain("detected Claude Code");
-    expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
+    // The shell wrapper comes by default; where it cannot be wired, one note, not a failure.
+    expect(r.stdout).toMatch(/^shell: (?:wired|not wired) \(/m);
+    expect(r.stdout).toContain("a secret pasted in a prompt is held back and its masked copy saved");
     expect(r.stdout).toContain("a secret in tool output is redacted");
     expect(r.stdout).toContain("secretgate installed; local checks passed");
     // and it never printed the raw fake token
@@ -360,13 +366,14 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     delete env.OPENCODE_CONFIG_DIR;
     delete env.SECRETGATE_NO_HISTORY_SCRUB;
     const r = await runBundle(["init", "--opencode"]);
-    expect(r.stdout).toContain("installed plugin passes prompt, MCP, patch-restore and history-scrub checks");
+    expect(r.stdout).toContain("installed plugin passes prompt, MCP, .env masking, patch-restore and history-scrub checks");
     const plugin = readFileSync(join(home, ".config", "opencode", "plugins", "secretgate.js"), "utf8");
     expect(bakedInvocation(plugin)?.args).toEqual([join(home, ".secretgate", "bin", "secretgate.mjs")]);
   }, 60_000);
 
-  it("PostToolUse fails CLOSED on an oversized tool output (withholds, never leaks)", async () => {
-    // >20MB tool_response containing a token must be WITHHELD, not passed raw
+  it("PostToolUse never leaks from an oversized tool output (masks what it scans in time, withholds the rest)", async () => {
+    // A >20MB tool_response holding a token: scanned in windows under the
+    // hook's deadline; what the deadline leaves unscanned is withheld.
     const big = "x".repeat(21 * 1024 * 1024);
     const payload = JSON.stringify({
       hook_event_name: "PostToolUse",
@@ -377,9 +384,10 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     });
     const r = await runBundle(["hook", "claude-code", "post-tool-use"], payload);
     const out = JSON.parse(r.stdout);
-    expect(out.hookSpecificOutput.updatedToolOutput.stdout).toMatch(/secretgate withheld/);
+    expect(r.stdout).not.toContain('"continue":false');
+    expect(JSON.stringify(out.hookSpecificOutput.updatedToolOutput)).toMatch(/secretgate withheld|SECRETGATE_/);
     expect(r.stdout).not.toContain(FAKE.githubPat);
-  });
+  }, 30_000);
 
   it("status reports wiring per agent and vault health", async () => {
     await runBundle(["install", "--claude-code"]);
@@ -449,7 +457,7 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(r.stdout).toContain("detected Claude Code, Codex");
     expect(existsSync(join(env.CODEX_HOME, "hooks.json"))).toBe(true);
     expect(r.stdout).toContain("shell: wired");
-    expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
+    expect(r.stdout).toContain("a secret pasted in a prompt is held back and its masked copy saved");
   });
 
   it.skipIf(!bun)("init --shell respects explicit agent choices" + bunSkipReason, async () => {
@@ -461,7 +469,7 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     const r = await runBundle(["init", "--claude-code", "--shell", "--rc", join(home, "rc")]);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("shell: wired");
-    expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
+    expect(r.stdout).toContain("a secret pasted in a prompt is held back and its masked copy saved");
     expect(existsSync(join(env.CODEX_HOME, "hooks.json"))).toBe(false);
   });
 
@@ -471,7 +479,7 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     env.SECRETGATE_DISABLE = "1";
     const r = await runBundle(["init"]);
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
+    expect(r.stdout).toContain("a secret pasted in a prompt is held back and its masked copy saved");
     expect(r.stdout).toContain("secretgate installed; local checks passed");
   });
 });

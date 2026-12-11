@@ -255,3 +255,43 @@ it("does not count quoted examples as Bash login sourcing", async () => {
   expect(await run(["install", "--shell"], io)).toBe(0);
   expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("does not source ~/.bashrc"));
 });
+
+describe("the shell wrapper by default", () => {
+  const rcFile = () => join(home, ".zshrc");
+  const wired = () => existsSync(rcFile()) && readFileSync(rcFile(), "utf8").includes("# >>> secretgate shell >>>");
+
+  it("install --all wires it, unless --no-shell; a single agent does not", async () => {
+    const { io, text } = capture();
+    expect(await run(["install", "--claude-code"], io)).toBe(0);
+    expect(wired()).toBe(false);
+    expect(await run(["install", "--all", "--no-shell"], io)).toBe(0);
+    expect(wired()).toBe(false);
+    expect(await run(["install", "--all"], io)).toBe(0);
+    expect(wired()).toBe(true);
+    expect(text()).toContain("--no-shell skips this");
+  });
+
+  it("rejects --shell with --no-shell, and --rc with --no-shell", async () => {
+    const { io } = capture();
+    expect(await run(["install", "--all", "--shell", "--no-shell"], io)).toBe(2);
+    expect(await run(["init", "--no-shell", "--rc", rcFile()], io)).toBe(2);
+    expect(wired()).toBe(false);
+  });
+
+  it("without a Bun-capable program or a supported shell, installs the agents and says so in one line", async () => {
+    rmSync(pinned);
+    vi.stubEnv("PATH", home);
+    const bun = capture();
+    expect(await run(["install", "--all"], bun.io)).toBe(0);
+    expect(wired()).toBe(false);
+    expect(existsSync(join(process.env.CODEX_HOME!, "hooks.json"))).toBe(true);
+    expect(bun.text()).toContain("shell: not wired (it needs Bun or the secretgate binary); a prompt held back for a secret is resent when you type `go`.");
+    expect(bun.io.stderr).not.toHaveBeenCalledWith(expect.stringContaining("shell"));
+    // Asked for explicitly, the same failure is an error.
+    expect(await run(["install", "--shell"], capture().io)).toBe(1);
+    vi.stubEnv("SHELL", "/usr/bin/fish");
+    const fish = capture();
+    expect(await run(["install", "--all"], fish.io)).toBe(0);
+    expect(fish.text()).toContain("shell: not wired (it needs zsh or bash)");
+  });
+});

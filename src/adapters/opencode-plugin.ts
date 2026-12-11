@@ -1,27 +1,32 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
 import { AUTO_PASS_FLAG, historyScrubDisabled, scrubHistoryAsync } from "../history/agents.js";
-import { preToolPolicy } from "../hooks/policy.js";
-import { eventRedactor, isBinaryField, SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
+import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
+import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
 import { sensitivePathMatch } from "../paths.js";
-import { redactReason, restorePlaceholders } from "../redact.js";
-import { accessViolation, filterSearchOutput, promptScopeViolation } from "../scope.js";
+import { maskSensitiveText, maskSensitiveValues, redactReason, restorePlaceholders } from "../redact.js";
+import { accessViolation, filterSearchOutput, promptScopeViolations } from "../scope.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 
 // OpenCode 2 plugin — bundled standalone as scripts/secretgate-opencode.mjs and
 // installed into <config>/plugins/secretgate.js (<config> = $OPENCODE_CONFIG_DIR,
 // else ~/.config/opencode). OpenCode's hooks honor IN-PLACE mutations of the
 // objects they pass: mutate `event.prompt`, `event.input.<prop>`, the context
-// messages' parts and `event.result` — never reassign whole objects. Unlike
-// Claude Code, OpenCode lets us REWRITE the prompt, so secrets in prompts are
-// redacted (not blocked) here.
+// messages' parts and `event.result` — never reassign whole objects (only
+// execute.after takes `event.result` back, for a result that cannot be
+// rewritten in place). Unlike Claude Code, OpenCode lets us REWRITE the
+// prompt, so secrets in prompts are redacted (not blocked) here. No hook
+// throws: a throw would refuse the prompt or the call. A tool call always
+// runs, and what the policy decided about it is applied to its result
+// (masked, or withheld); a warning (tamper, a write outside the scope) rides
+// the result as a note, the only channel a plugin has.
 //
 // IMPORTANT: this module must export ONLY the default plugin definition
 // (`{ id, setup }`, run by OpenCode 2 with the plugin context). No other
@@ -30,7 +35,8 @@ import { defaultVaultHome, Vault } from "../vault/vault.js";
 const ALLOW_TAG = "[allow-secret]";
 
 // Mutate every string property of a container (object/array) in place.
-function mutateStringsInPlace(container: any, fn: (s: string) => string): boolean {
+// `fnValue`, when given, maps the values instead of `fn`, knowing their key.
+function mutateStringsInPlace(container: any, fn: (s: string) => string, fnValue?: (key: string, value: string) => string): boolean {
   if (container === null || typeof container !== "object") return false;
   const pending: Array<() => void> = [];
   const stack = [container];
@@ -44,7 +50,7 @@ function mutateStringsInPlace(container: any, fn: (s: string) => string): boolea
       // Preserve binary attachments; they are outside text scanning.
       if (isBinaryField(key, value, current)) continue;
       const mappedKey = fn(key);
-      const mapped = typeof value === "string" ? fn(value) : value;
+      const mapped = typeof value === "string" ? (fnValue ? fnValue(key, value) : fn(value)) : value;
       if (mapped !== value || mappedKey !== key)
         pending.push(() => {
           if (mappedKey !== key) delete current[key];
@@ -77,6 +83,34 @@ function attachedPath(part: PromptPart): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+// The sensitive files one prompt attaches are masked under ONE deadline, and
+// SCAN_CAP of them at most, together: this runs in OpenCode's own process.
+interface AttachmentBudget {
+  deadline: number;
+  left: number;
+}
+
+// A sensitive attached file's content, every value in it masked (what the
+// deadline left is withheld); undefined when it is not a readable text file
+// that fits in what the budget has left.
+function maskedAttachment(path: string, allowlist: UserAllowlist, budget: AttachmentBudget): string | undefined {
+  try {
+    const st = statSync(path);
+    if (!st.isFile() || st.size > budget.left || performance.now() >= budget.deadline) return undefined;
+    budget.left -= st.size;
+    return maskSensitiveText(readFileSync(path, "utf8"), new Vault(), "opencode:attachment", { allowlist }, budget.deadline);
+  } catch {
+    return undefined;
+  }
+}
+
+// The text with an @mention of `raw` replaced by `replacement`.
+function withholdMention(text: string, raw: string, replacement: string): string {
+  const esc = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(^|[\\s(])@(?:"${esc}"|${esc}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
+  return text.replace(re, (_m, lead: string) => lead + replacement);
 }
 
 // The plugin runs INSIDE the OpenCode process, so `SECRETGATE_DISABLE=1 opencode`
@@ -153,6 +187,35 @@ function redactionMemo() {
 }
 
 const WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
+const HISTORY_WITHHELD = "[secretgate withheld this part of the conversation: it could not be scanned safely]";
+const UNSCREENED_ATTACHMENTS = "[secretgate removed this prompt's attachments: they could not be checked]";
+const UNCHECKED_CALL = "secretgate: this call could not be checked, so every value in its output is masked.";
+const SENSITIVE_UNMASKABLE = "[secretgate withheld this part of the tool output: it comes from a sensitive file and is not text that can be masked]";
+
+// Keys that hold a part's or a result's structure, not text: a withheld one keeps them.
+const STRUCTURAL_KEYS = new Set(["type", "toolCallId", "toolName", "mime", "mimeType", "mediaType", "encoding", "status", "role", "path", "filePath"]);
+
+// Replace every string of a container in place, its structure kept.
+function withholdInPlace(container: any, notice: string): void {
+  mutateStringsInPlace(
+    container,
+    (s) => s,
+    (key, value) => (STRUCTURAL_KEYS.has(key) ? value : notice),
+  );
+}
+
+// A part of the history that could not be scanned: a tool part keeps its
+// shape with its text withheld; a user part becomes a note.
+function withholdPart(part: any): void {
+  if (!part || typeof part !== "object") return;
+  if (part.type === "tool-call" || part.type === "tool-result") {
+    withholdInPlace(part, HISTORY_WITHHELD);
+    return;
+  }
+  for (const key of Object.keys(part)) if (key !== "type") delete part[key];
+  part.type = "text";
+  part.text = HISTORY_WITHHELD;
+}
 
 // Long enough for the TUI's own append to land, short enough to beat the reply.
 const SCRUB_DELAY_MS = 100;
@@ -265,27 +328,39 @@ const SecretgatePlugin = {
     // `tool-result` content parts, mutated in place. A user message carries the
     // files @-attached to it (as text, or as a text data URL): those never went
     // through the prompt hook, which only saw their names.
+    // Never throws: what cannot be scanned is withheld part by part.
     await ctx.session.hook("context", async (event) => {
       const messages: Array<{ role?: unknown; content?: unknown }> = Array.isArray(event?.messages) ? event.messages : [];
-      if (isOff(event?.sessionID)) return;
+      let off = false;
+      try {
+        off = isOff(event?.sessionID);
+      } catch {
+        // The pause cannot be read: the history is redacted.
+      }
+      if (off) return;
       // One config, vault and budget per call.
       let redact: ((s: string) => string) | undefined;
       for (const message of messages) {
-        try {
-          for (const part of Array.isArray(message?.content) ? message.content : []) {
-            const tool = part?.type === "tool-call" || part?.type === "tool-result";
-            const user = message?.role === "user" && (part?.type === "text" || part?.type === "file");
-            if (!tool && !user) continue;
-            // Text sent with [allow-secret] stays as the user typed it.
-            if (user && bypassed.has(String(part?.text))) continue;
+        for (const part of Array.isArray(message?.content) ? (message.content as any[]) : []) {
+          const tool = part?.type === "tool-call" || part?.type === "tool-result";
+          const user = message?.role === "user" && (part?.type === "text" || part?.type === "file");
+          if (!tool && !user) continue;
+          // Text sent with [allow-secret] stays as the user typed it.
+          if (user && bypassed.has(String(part?.text))) continue;
+          try {
             if (!redact) {
               const { allowlist } = loadConfig(cwd);
               redact = remembered(allowlist, eventRedactor(new Vault(), "opencode:history", allowlist));
             }
             mutateStringsInPlace(part, redact);
+          } catch {
+            // The conversation goes on without what could not be scanned.
+            try {
+              withholdPart(part);
+            } catch {
+              // A part that cannot be rewritten either: OpenCode keeps it.
+            }
           }
-        } catch {
-          throw new Error("secretgate: tool history could not be scanned safely; start a fresh session.");
         }
       }
     });
@@ -296,7 +371,11 @@ const SecretgatePlugin = {
       // through the prompt hook): it is neither the session `secretgate
       // disable` should find, nor one allowed to switch secretgate off.
       const kind = await sessionKind(sessionID);
-      if (kind !== "sub") recordSession(typeof sessionID === "string" ? sessionID : undefined, cwd);
+      try {
+        if (kind !== "sub") recordSession(typeof sessionID === "string" ? sessionID : undefined, cwd);
+      } catch {
+        // Bookkeeping for `secretgate disable`: the prompt goes on without it.
+      }
       // `/secretgate off` typed by the user pauses this session. OpenCode
       // has no user-facing hook message, so the confirmation rides along in
       // the prompt for the model to relay.
@@ -304,12 +383,24 @@ const SecretgatePlugin = {
       if (said && kind !== "root") {
         said.text = `${said.text}\n\n[secretgate: ignored an off-switch — this session could not be confirmed as your main session (a subagent prompt is written by the model). Run \`secretgate disable --session\` in a terminal instead]`;
       } else if (said) {
-        const notice = applyPromptDirective(promptDirective(String(said.text))!, typeof sessionID === "string" ? sessionID : undefined, cwd);
+        let notice: string;
+        try {
+          notice = applyPromptDirective(promptDirective(String(said.text))!, typeof sessionID === "string" ? sessionID : undefined, cwd);
+        } catch {
+          notice = "secretgate: the off-switch could not be applied; run `secretgate disable --session` in a terminal instead";
+        }
         said.text = `${said.text}\n\n[${notice}]`;
       }
       const { off, cfg } = stateFor(sessionID);
       const promptText = parts.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n");
-      const safeReason = (reason: string) => redactReason(promptText, reason, new Vault(), SCAN_DEADLINE_MS);
+      // A note that cannot be checked for the prompt's credentials loses its details.
+      const safeReason = (reason: string, bare: string) => {
+        try {
+          return redactReason(promptText, reason, new Vault(), SCAN_DEADLINE_MS);
+        } catch {
+          return bare;
+        }
+      };
       // Scope first — it holds while secretgate is disabled. Out-of-scope
       // attachments are replaced by a note (OpenCode can rewrite the prompt).
       if (cfg.scopes.length > 0) {
@@ -320,24 +411,40 @@ const SecretgatePlugin = {
           if (why) {
             for (const key of ["url", "filename", "mime"] as const) delete part[key];
             part.type = "text";
-            part.text = safeReason(`[secretgate: an attachment was removed — ${why}]`);
+            part.text = safeReason(`[secretgate: an attachment was removed — ${why}]`, "[secretgate: an attachment outside the project scope was removed]");
             continue;
           }
           if (typeof part.text === "string") {
-            const mention = promptScopeViolation(cfg.scopes, part.text, cwd);
-            if (mention) throw new Error(safeReason(mention));
+            // A mention outside the scope is taken out of the text, with the reason.
+            let text = part.text;
+            for (const v of promptScopeViolations(cfg.scopes, part.text, cwd))
+              text = withholdMention(
+                text,
+                v.raw,
+                safeReason(`[secretgate withheld @${v.raw}: ${v.reason}]`, "[secretgate withheld a mention outside the project scope]"),
+              );
+            part.text = text;
           }
         }
       }
       if (off) return;
-      // An attached sensitive file (an @mention) is replaced by a note; test
-      // fixtures are exempt, as for the read tool.
+      // An attached sensitive file (an @mention) is replaced by its content,
+      // every value in it masked (sensitive mode), or by a note when it cannot
+      // be masked; test fixtures are exempt, as for the read tool.
+      const budget: AttachmentBudget = { deadline: performance.now() + SCAN_DEADLINE_MS, left: SCAN_CAP };
       for (const part of parts) {
         const path = part && typeof part === "object" && part.type === "file" ? attachedPath(part) : undefined;
         if (path && sensitivePathMatch(path, cfg.allowlist, cwd)) {
           for (const key of ["url", "filename", "mime"] as const) delete part[key];
           part.type = "text";
-          part.text = safeReason(`[secretgate: an attachment was removed — '${path}' looks sensitive; reference its values as env vars instead]`);
+          const masked = maskedAttachment(path, cfg.allowlist, budget);
+          part.text =
+            masked === undefined
+              ? safeReason(
+                  `[secretgate: an attachment was removed — '${path}' looks sensitive and could not be masked; reference its values as env vars instead]`,
+                  "[secretgate: a sensitive attachment was removed]",
+                )
+              : `${safeReason(`[secretgate: '${path}' looks sensitive; its content follows, every value masked]`, "[secretgate: a sensitive attachment follows, every value masked]")}\n${masked}`;
         }
       }
       // [allow-secret] exempts only what the user typed — never attached file
@@ -347,16 +454,19 @@ const SecretgatePlugin = {
         for (const p of parts) if (typedText(p)) bypassed.add(String(p.text));
         if (bypassed.size > 64) bypassed.delete(bypassed.values().next().value!);
       }
+      let mapped: Array<string | undefined>;
       try {
         const vault = new Vault();
-        const redact = eventRedactor(vault, "opencode:prompt", cfg.allowlist);
-        const mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? redact(part.text) : undefined));
-        parts.forEach((part, i) => {
-          if (mapped[i] !== undefined) part.text = mapped[i];
-        });
+        const redact = eventRedactor(vault, "opencode:prompt", cfg.allowlist, undefined, UNSCANNED_PROMPT_NOTICE);
+        mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? redact(part.text) : undefined));
       } catch {
-        throw new Error("secretgate: prompt could not be scanned safely; shorten it and retry.");
+        // Nothing could be masked (a storage error): what would have been
+        // scanned is withheld, and the prompt still goes.
+        mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? UNSCANNED_PROMPT_NOTICE : undefined));
       }
+      parts.forEach((part, i) => {
+        if (mapped[i] !== undefined) part.text = mapped[i];
+      });
     };
 
     // The TUI appends the prompt, as typed, to prompt-history.jsonl before this
@@ -473,20 +583,48 @@ const SecretgatePlugin = {
         await Promise.race([Promise.all([...children, running]), new Promise((r) => setTimeout(r, 50))]);
       }
     });
+    // OpenCode's session loop waits for its idle hooks: the pass is only
+    // scheduled here, and the hook returns at once.
     try {
-      await ctx.session.hook("experimental.idle", (event) => scrub(jobFor(event?.sessionID)));
+      await ctx.session.hook("experimental.idle", (event) => later(jobFor(event?.sessionID)));
     } catch {
       // An OpenCode without the idle hook: the prompt hook's pass remains.
     }
 
+    // Never throws: a prompt that cannot be screened goes with what could not
+    // be checked withheld.
     await ctx.session.hook("prompt", async (event) => {
       try {
         await redactPrompt(event);
+      } catch {
+        withholdPrompt(event);
       } finally {
         // Asked for once the prompt's own directive (`/secretgate off`) applies.
         later(jobFor(event?.sessionID));
       }
     });
+
+    // The prompt as it stands when screening failed: its text redacted with
+    // the user's rules only (or withheld), its attachments, unchecked, removed.
+    const withholdPrompt = (event: any): void => {
+      try {
+        const prompt = event?.prompt;
+        if (!prompt || typeof prompt !== "object") return;
+        if (typeof prompt.text === "string") {
+          let text: string;
+          try {
+            text = eventRedactor(new Vault(), "opencode:prompt", {}, undefined, UNSCANNED_PROMPT_NOTICE)(prompt.text);
+          } catch {
+            text = UNSCANNED_PROMPT_NOTICE;
+          }
+          if (Array.isArray(prompt.files) && prompt.files.length > 0) text = `${text}\n\n${UNSCREENED_ATTACHMENTS}`;
+          prompt.text = text;
+        }
+        if (Array.isArray(prompt.files)) prompt.files = [];
+      } catch {
+        // A draft that cannot be rewritten: OpenCode sends it as it is.
+      }
+    };
 
     const redactPrompt = async (event: any): Promise<void> => {
       const prompt = event && typeof event === "object" ? (event.prompt ?? {}) : {};
@@ -519,52 +657,148 @@ const SecretgatePlugin = {
       }
     };
 
+    // What execute.before decided about a call, for its execute.after: the
+    // call runs, and its result is masked or withheld. By the call's id when
+    // the event has one, else the latest call of that tool in the session.
+    const decisions = new Map<string, PreDecision>();
+    const callKey = (event: any): string => {
+      const id = event?.callID ?? event?.callId ?? event?.id;
+      return typeof id === "string" && id ? `id\0${id}` : `tool\0${String(event?.sessionID ?? "")}\0${String(event?.tool ?? "").toLowerCase()}`;
+    };
+
+    const remember = (event: any, decision: PreDecision | undefined): void => {
+      if (!decision) return;
+      decisions.set(callKey(event), decision);
+      // Bounded: a call whose result never comes is forgotten.
+      if (decisions.size > 256) decisions.delete(decisions.keys().next().value!);
+    };
+
+    // Never throws: a throw here would refuse the call. The call always runs;
+    // what the policy decided is applied to its result.
     await ctx.tool.hook("execute.before", async (event) => {
       const tool = String(event?.tool ?? "").toLowerCase();
-      const args: Record<string, any> = event?.input ?? {};
-      const { off, cfg } = stateFor(event?.sessionID);
-      // Disabled: skip the secret checks, but keep the scope and keep restoring
-      // placeholders so a disabled run never writes a dead SECRETGATE_ token.
-      const decision = preToolPolicy(extractToolCall(tool, args), cfg, cwd, { disabled: off });
-      if (decision) {
-        throw new Error(
-          decision.action === "ask"
-            ? `${decision.reason} OpenCode plugins cannot ask for approval, so this was refused: run it yourself if you meant it.`
-            : decision.reason,
-        );
+      const args: Record<string, any> = event?.input && typeof event.input === "object" ? event.input : {};
+      let restoreBash = false;
+      try {
+        const { off, cfg } = stateFor(event?.sessionID);
+        restoreBash = cfg.restoreBash === true;
+        // Disabled: skip the secret checks, but keep the scope and keep restoring
+        // placeholders so a disabled run never writes a dead SECRETGATE_ token.
+        remember(event, preToolPolicy(extractToolCall(tool, args), cfg, cwd, { disabled: off }));
+      } catch {
+        // What the call touches could not be checked: its output is masked as sensitive.
+        remember(event, { action: "mask-output", reason: UNCHECKED_CALL });
       }
       // OpenCode 2 names its shell tool `shell`; `restoreBash` applies to it.
-      const restoreThis = RESTORE_TOOLS.has(tool) || ((tool === "shell" || tool === "bash") && cfg.restoreBash);
-      if (restoreThis) {
-        const vault = new Vault();
-        mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault).text);
+      if (RESTORE_TOOLS.has(tool) || ((tool === "shell" || tool === "bash") && restoreBash)) {
+        try {
+          const vault = new Vault();
+          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault).text);
+        } catch {
+          // The vault cannot be read: the call runs with its placeholders.
+        }
       }
     });
 
-    // `content` text parts are what the model reads, `output` is structured:
-    // scope filters both; redaction reaches every nested string.
+    // Never throws. OpenCode takes `event.result` and `event.error` back once
+    // the hook returns, so whatever cannot be rewritten in place is replaced.
     await ctx.tool.hook("execute.after", async (event) => {
-      // Failed executions carry no result to redact; the error path is untouched.
-      if (event?.status !== "completed") return;
+      if (!event || typeof event !== "object") return;
+      const key = callKey(event);
+      const decision = decisions.get(key);
+      decisions.delete(key);
+      const tool = String(event.tool ?? "").toLowerCase();
+      if (event.status === "error") {
+        redactError(event, tool);
+        return;
+      }
+      if (event.status !== "completed") return;
       const result = event.result;
-      if (!result || typeof result !== "object") throw new Error(WITHHELD);
-      const tool = String(event?.tool ?? "").toLowerCase();
+      if (result === null || result === undefined) return;
+      if (typeof result === "object") {
+        screenResult(result, event, tool, decision);
+        return;
+      }
+      // Not a shape OpenCode 2 hands over: text is screened as one text part.
+      if (typeof result !== "string") return;
+      const holder: Record<string, any> = { content: [{ type: "text", text: result }] };
+      screenResult(holder, event, tool, decision);
+      const content: unknown[] = Array.isArray(holder.content) ? holder.content : [];
+      event.result = content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n");
+    });
+
+    // `content` text parts are what the model reads, `output` is structured:
+    // scope filters both; redaction reaches every nested string. A decision
+    // the result shows no trace of (a warning, a masked read) rides along as
+    // a note: a plugin has no other channel to the user or the model.
+    const screenResult = (result: Record<string, any>, event: any, tool: string, decision: PreDecision | undefined): void => {
       try {
         const { off, cfg } = stateFor(event?.sessionID);
+        const vault = new Vault();
+        const redact = off ? (s: string) => s : eventRedactor(vault, `opencode:${tool}`, cfg.allowlist);
+        if (decision?.action === "withhold-output") {
+          withholdInPlace(result, redact(`[secretgate withheld this tool output: ${decision.reason}]`));
+          return;
+        }
         const kind = extractToolCall(tool, event?.input).kind;
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
-        if (off) return;
-        mutateStringsInPlace(result, eventRedactor(new Vault(), `opencode:${tool}`, cfg.allowlist));
+        mutateStringsInPlace(result, redact);
+        // A sensitive read: every value left in the result is masked too,
+        // under its own deadline (this runs in OpenCode's process).
+        if (decision?.action === "mask-output") {
+          const deadline = performance.now() + SCAN_DEADLINE_MS;
+          mutateStringsInPlace(
+            result,
+            (s) => s,
+            (k, v) => (STRUCTURAL_KEYS.has(k) ? v : (maskSensitiveValues(v, vault, `opencode:${tool}`, deadline) ?? SENSITIVE_UNMASKABLE)),
+          );
+        }
+        if (decision) addNote(result, redact(`[${decision.reason}]`));
       } catch {
-        // Keep `output`'s type for consumers of the structured result.
-        const output = result.output;
-        for (const key of Object.keys(result)) delete result[key];
-        result.content = [{ type: "text", text: WITHHELD }];
-        result.output = Array.isArray(output) ? [] : output && typeof output === "object" ? {} : WITHHELD;
-        result.metadata = {};
+        withholdResult(event, result);
       }
-    });
+    };
+
+    // A failed call's error reaches the model too: it is redacted in place.
+    const redactError = (event: any, tool: string): void => {
+      try {
+        const error = event.error;
+        if (!error || typeof error !== "object") return;
+        const { off, cfg } = stateFor(event.sessionID);
+        if (off) return;
+        const redact = eventRedactor(new Vault(), `opencode:${tool}`, cfg.allowlist);
+        if (typeof error.message === "string") {
+          const message = redact(error.message);
+          if (message !== error.message) error.message = message;
+        }
+        if (error.metadata && typeof error.metadata === "object") mutateStringsInPlace(error.metadata, redact);
+      } catch {
+        // The error stays as OpenCode made it; the context hook redacts it
+        // before it is sent to the model.
+      }
+    };
   },
 };
+
+// A tool result's note, after what the model reads.
+function addNote(result: Record<string, any>, note: string): void {
+  if (Array.isArray(result.content)) result.content.push({ type: "text", text: note });
+  else if (typeof result.output === "string") result.output = `${result.output}\n${note}`;
+}
+
+// A result that could not be screened: only a notice is left, `output`'s
+// type kept for consumers of the structured result.
+function withholdResult(event: any, result: Record<string, any>): void {
+  try {
+    const output = result.output;
+    for (const key of Object.keys(result)) delete result[key];
+    result.content = [{ type: "text", text: WITHHELD }];
+    result.output = Array.isArray(output) ? [] : output && typeof output === "object" ? {} : WITHHELD;
+    result.metadata = {};
+  } catch {
+    // A result that cannot be rewritten in place is replaced whole.
+    if (event?.result === result) event.result = { content: [{ type: "text", text: WITHHELD }] };
+  }
+}
 
 export default SecretgatePlugin;

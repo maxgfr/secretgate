@@ -94,8 +94,9 @@ secretgate verifier off
 `on` and `off` write `"verifier": { "enabled": true, "threshold": "f1" }` into
 `~/.secretgate/config.json` (comments and other keys are kept). Only that user
 file counts: a repository's `.secretgate.json` cannot switch the verifier on or
-off. An agent that runs `secretgate verifier on`, `off` or `fetch` is asked
-first (Claude Code) or refused (Codex, OpenCode), like `secretgate disable`.
+off. An agent that runs `secretgate verifier on`, `off` or `fetch` is not stopped:
+like `secretgate disable`, the call runs and you are warned (Claude Code shows
+a warning, OpenCode adds a note to its result).
 
 `secretgate status` has one line for it:
 
@@ -134,12 +135,14 @@ allow --rule verifier:s6-secrets` switches the verifier off entirely.
 ### A failed tool call
 
 Claude Code lets no hook rewrite the output of a **failed** call (a command that
-exits non-zero, a tool error). When a **rule** finds a secret there, secretgate
-stops the turn and closes the session, as before. When only the **verifier**
-accepts something there, it cannot be redacted and the turn is **not** stopped:
-the value reaches the model as the tool printed it, and secretgate says so in a
-`systemMessage` ("It was NOT redacted. Check the value and rotate it if it is
-real"). A model's judgement does not stop a turn: only a rule finding does.
+exits non-zero, a tool error). secretgate never stops a turn for it. When a
+**rule** finds a secret there, the `systemMessage` names the tool and the rule
+and the transcript is masked in the background. When only the **verifier**
+accepts something there, the value reaches the model as the tool printed it,
+and secretgate says so in a `systemMessage` ("It was NOT redacted. Check the
+value and rotate it if it is real"). In `bypassPermissions` mode a Bash call's
+output is masked in its own shell by `secretgate mask-stream`, with the rules
+only.
 
 ## The rules stay the authority
 

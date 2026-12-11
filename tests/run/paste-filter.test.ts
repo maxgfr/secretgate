@@ -81,11 +81,57 @@ describe("paste filter", () => {
     expect(filter.push(paste(FAKE.githubPat) + "x" + paste("clean"))).toBe("\x07x" + paste("clean"));
   });
 
-  it("drops oversized pastes, including a split end marker", () => {
-    const filter = createPasteFilter({ redact: (s) => s, maxPaste: 4 });
-    expect(filter.push(START + "éé")).toBe("");
-    expect(filter.push("a" + END.slice(0, 4))).toBe("\x07");
-    expect(filter.push(END.slice(4) + "x" + paste("éé"))).toBe("x" + paste("éé"));
+  it("forwards an oversized paste masked, a window at a time, including a split end marker", () => {
+    const filter = createPasteFilter({ redact: (s) => s.toUpperCase(), window: 4 });
+    expect(filter.push(START + "ab")).toBe("");
+    // Past the window, the first one goes out at once, inside the opened paste.
+    expect(filter.push("c d e" + END.slice(0, 4))).toBe(START + "ABC ");
+    expect(filter.push(END.slice(4) + "x" + paste("éé"))).toBe("D E" + END + "x" + paste("ÉÉ"));
+  });
+
+  it("never forwards a secret of a long paste unmasked, whatever the chunks", () => {
+    const vault = new Vault(home);
+    const redact = (text: string) => redactTextSafely(text, vault, "run:paste").text;
+    const filler = (n: number) => Array.from({ length: n }, (_, i) => `line ${i} of notes`).join("\n");
+    const text = `${filler(40)}\ntoken=${FAKE.githubPat}\n${filler(40)}\n${FAKE.privateKey}\n${filler(40)}\nexport KEY=${FAKE.githubPat}`;
+    for (const step of [1, 7, 333, text.length]) {
+      const filter = createPasteFilter({ redact, window: 512 });
+      let out = filter.push(START);
+      for (let i = 0; i < text.length; i += step) out += filter.push(text.slice(i, i + step));
+      out += filter.push(END);
+      expect(out.startsWith(START) && out.endsWith(END)).toBe(true);
+      expect(out.split(START)).toHaveLength(2);
+      expect(out).not.toContain(FAKE.githubPat);
+      expect(out).not.toContain(FAKE.privateKey.split("\n")[1]!);
+      expect(out.match(/SECRETGATE_[0-9a-f]{12,16}/g)!.length).toBeGreaterThanOrEqual(3);
+      // What is not a secret goes through as it came.
+      expect(out).toContain(filler(40));
+    }
+  });
+
+  it("masks a long paste even with the one-off bypass in it, and leaves out a window it cannot mask", () => {
+    const filter = createPasteFilter({ redact: (s) => s.replace(FAKE.githubPat, "masked"), window: 64 });
+    const long = "[allow-secret] " + "x".repeat(80) + " " + FAKE.githubPat;
+    expect(filter.push(paste(long))).not.toContain(FAKE.githubPat);
+    let calls = 0;
+    const failing = createPasteFilter({
+      redact: (s) => {
+        if (calls++ === 1) throw new Error("failed");
+        return s;
+      },
+      window: 4,
+    });
+    expect(failing.push(paste("aaa bbb ccc"))).toBe(START + "aaa " + "ccc" + END + "\x07");
+    expect(failing.push(paste("next"))).toBe(paste("next"));
+  });
+
+  it("closes a partly forwarded paste it then drops", () => {
+    const filter = createPasteFilter({ redact: (s) => s, window: 4 });
+    expect(filter.push(START + "aaa bbb ")).toBe(START + "aaa ");
+    expect(filter.expire()).toBe(END + "\x07");
+    expect(filter.push("rest" + END + "next")).toBe("next");
+    expect(filter.push(START + "aaa bbb ")).toBe(START + "aaa ");
+    expect(filter.flush()).toBe(END + "\x07");
   });
 
   it("forwards a clean paste byte-identically", () => {

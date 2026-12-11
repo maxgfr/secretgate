@@ -1,17 +1,17 @@
 import type { UserAllowlist } from "../engine/allowlist.js";
-import { type Finding, scan } from "../engine/scanner.js";
-import { type RedactResult, redactText } from "../redact.js";
+import { type Finding, ScanBudgetError } from "../engine/scanner.js";
+import { detectWindows, type RedactResult, RedactionUnsettledError, redactText, redactTextWindowed, WINDOW_CHARS } from "../redact.js";
 import type { Vault } from "../vault/vault.js";
 
 export const SCAN_CAP = 2 * 1024 * 1024;
 // Wall-clock budget per hook scan. Well under a typical agent hook timeout so a
-// crafted payload can't stall the hook into a fail-open timeout; on exceed the
-// scan throws and the hook fails closed.
+// crafted payload can't stall the hook into a fail-open timeout; past it, what
+// is left unscanned is withheld (see eventRedactor).
 export const SCAN_DEADLINE_MS = 5000;
 
 // For tests only: the budget a scan of tool output is held to. An input that
 // takes the rules about as long as the budget gets either answer (the rules'
-// result, or the fail-closed one past the budget) depending on the machine's
+// result, or the withheld one past the budget) depending on the machine's
 // speed; a test that compares two runs fixes the budget so that both give the
 // same one. Never set outside tests.
 let deadlineOverride: number | undefined;
@@ -105,6 +105,19 @@ export function isAttachmentPayload(value: unknown, declared?: unknown): value i
   return hasSignature(Buffer.from(value.slice(0, 1400), "base64"), typeof declared === "string" ? declared.toLowerCase() : "");
 }
 
+/** What replaces the part of a tool output that could not be scanned before the event's deadline. */
+export const UNSCANNED_OUTPUT_NOTICE = "[secretgate withheld this part of the tool output: it could not be scanned in time]";
+/** The same, for a prompt. */
+export const UNSCANNED_PROMPT_NOTICE = "[secretgate withheld this part of the prompt: it could not be scanned in time]";
+
+// A string this short is still scanned after the deadline, out of a small
+// grace pool: it is what holds an envelope's structure (`type`, `status`…),
+// and replacing that with a notice would make the envelope one the host
+// rejects — and then ignores, letting the original through.
+const SHORT_CHARS = 1024;
+const GRACE_MS = 500;
+const SHORT_MS = 50;
+
 // One budget for the entire event, including nested MCP strings.
 // No source path is handed to the engine, although a Read names its file: a
 // path only ever switches scanning OFF (upstream exempts node_modules,
@@ -112,37 +125,63 @@ export function isAttachmentPayload(value: unknown, declared?: unknown): value i
 // and a path is what a repository or an agent arranges most easily. Those
 // allowlists are for `scan`, where the repository describes its own files.
 //
-// `seen`, when given, receives each string with what the rules made of it:
-// the experimental verifier works from there after the event's rule pass
-// (src/verifier/hook.ts), never inside it.
+// The budget never fails the event: a long string is scanned in windows (see
+// redactTextWindowed), what was scanned is redacted, and only what the deadline
+// left unscanned is replaced by `notice`. A string whose redaction cannot be
+// trusted (the scan of a short one ran out, it did not settle) is replaced by
+// the notice whole. A storage error (the vault) still throws: the caller fails
+// closed for the event.
+//
+// `seen`, when given, receives each string the rules covered whole, with what
+// they made of it: the experimental verifier works from there after the
+// event's rule pass (src/verifier/hook.ts), never inside it. A string withheld
+// in whole or in part is not handed over: what the rules did not read, the
+// verifier does not judge either.
 export function eventRedactor(
   vault: Vault,
   source: string,
   allowlist: UserAllowlist,
   seen?: (text: string, result: RedactResult, ms: number) => void,
+  notice = UNSCANNED_OUTPUT_NOTICE,
 ): (text: string) => string {
   const deadline = performance.now() + scanDeadlineMs();
-  let remaining = SCAN_CAP;
+  let grace = GRACE_MS;
   return (text) => {
-    remaining -= text.length;
-    const deadlineMs = deadline - performance.now();
-    if (remaining < 0 || deadlineMs <= 0) throw new Error("scan budget exceeded");
     const t0 = performance.now();
-    const r = redactText(text, vault, source, { allowlist, deadlineMs });
-    seen?.(text, r, performance.now() - t0);
-    return r.text;
+    let left = deadline - t0;
+    // Scanned out of the grace pool, past the event's budget: kept from the
+    // verifier, which has no budget left to judge it in either.
+    const late = left <= 0;
+    if (late && text.length <= SHORT_CHARS && grace > 0) left = Math.min(grace, SHORT_MS);
+    try {
+      if (text.length > WINDOW_CHARS) {
+        const r = redactTextWindowed(text, vault, source, { allowlist }, t0 + Math.max(0, left));
+        if (r.withheld) return `${r.text}${r.text ? "\n" : ""}${notice}`;
+        seen?.(text, r, performance.now() - t0);
+        return r.text;
+      }
+      if (left <= 0) return notice;
+      const r = redactText(text, vault, source, { allowlist, deadlineMs: left });
+      if (!late) seen?.(text, r, performance.now() - t0);
+      return r.text;
+    } catch (err) {
+      if (err instanceof ScanBudgetError) return notice;
+      if (err instanceof RedactionUnsettledError) return notice.replace(/ in time\]$/, " safely]");
+      throw err;
+    } finally {
+      if (deadline - t0 <= 0) grace -= performance.now() - t0;
+    }
   };
 }
 
-// The same budget for text that can only be refused, never rewritten: the
+// The same budget for text that can only be reported, never rewritten: the
 // findings of one result's strings, with nothing recorded in the vault. The
-// deadline is the caller's, so several results can share one.
-export function resultScanner(allowlist: UserAllowlist, deadline: number): (text: string) => Finding[] {
-  let remaining = SCAN_CAP;
+// deadline is the caller's, so several results can share one. What the
+// deadline left unscanned is reported through `unscanned`.
+export function resultScanner(allowlist: UserAllowlist, deadline: number, unscanned: () => void = () => {}): (text: string) => Finding[] {
   return (text) => {
-    remaining -= text.length;
-    const deadlineMs = deadline - performance.now();
-    if (remaining < 0 || deadlineMs <= 0) throw new Error("scan budget exceeded");
-    return scan(text, { allowlist, deadlineMs, pragmas: false });
+    const d = detectWindows(text, { allowlist }, deadline);
+    if (d.safeEnd < text.length) unscanned();
+    return d.findings;
   };
 }

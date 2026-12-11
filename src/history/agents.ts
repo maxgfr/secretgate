@@ -260,6 +260,14 @@ export const HISTORY_BASENAMES: ReadonlySet<string> = new Set(HISTORY_AGENTS.fla
 // OpenCode's log directory. Anything else goes. A path a hook was given (Claude
 // Code's `transcript_path`) is not the user's request: it is queued only as a
 // transcript, never as a prompt history (see requestBackgroundScrub).
+//
+// Uninstall: `uninstall --purge` writes a tombstone next to secretgate's home
+// (`<home>.uninstalling`) before it removes anything, then stops the lock
+// holders. A scrubber that sees it, before it takes the lock, after it took
+// it and before each pass, lets go and exits without a word. A scrubber that
+// was not asked for by the user (a hook's, the plugin's, the sweeper) never
+// makes secretgate's home either: one that finds it gone exits, so a pass
+// started just before the purge cannot bring ~/.secretgate back after it.
 const LOCK_STALE_MS = 60_000;
 const LOCK_MAX_MS = 10 * 60_000;
 const LOCK_WAIT_MS = 60_000;
@@ -324,9 +332,13 @@ function trustedDir(dir: string, what: string): void {
   checkOwned(st, what);
 }
 
-/** secretgate's scrub directory, made (0700) if missing, and checked: the current user's alone, never a link. */
+/**
+ * secretgate's scrub directory, made (0700) if missing, and checked: the
+ * current user's alone, never a link. secretgate's home itself is never made
+ * here: it must be there (see makeHome).
+ */
 export function openScrubDir(home: string): string {
-  mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (!homeExists(home)) throw new HomeGone(home);
   const dir = scrubLockDir(home);
   trustedDir(dir, "directory");
   return dir;
@@ -350,7 +362,7 @@ function openNoFollow(path: string, flags: number, what: string, mode?: number):
   return fd;
 }
 
-const pidAlive = (pid: number): boolean => {
+export const pidAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
@@ -358,6 +370,76 @@ const pidAlive = (pid: number): boolean => {
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 };
+
+/** secretgate's home is gone: a scrub that was not asked for by the user never makes it again. */
+export class HomeGone extends Error {
+  constructor(home: string) {
+    super(`secretgate's home (${home}) is gone`);
+    this.name = "HomeGone";
+  }
+}
+
+const homeExists = (home: string): boolean => {
+  try {
+    return statSync(home).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** Make secretgate's home (0700) if missing: for what the user runs (`init`, `scrub-history`), never a background pass. */
+export function makeHome(home: string): void {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+}
+
+/** How long a tombstone holds whatever it says: an uninstall that died leaves one behind. */
+const TOMBSTONE_MAX_MS = 60 * 60_000;
+
+/** The tombstone `uninstall --purge` writes next to secretgate's home while it removes it. */
+export const uninstallTombstone = (home = defaultVaultHome()): string => `${home.replace(/[\\/]+$/, "")}.uninstalling`;
+
+/**
+ * Is secretgate being uninstalled (`uninstall --purge` at work on this home)?
+ * The tombstone holds for TOMBSTONE_MAX_MS at most, and not once the process
+ * that wrote it is gone (it names it: `<pid> <host> <time>`). Never throws.
+ */
+export function uninstalling(home = defaultVaultHome()): boolean {
+  const path = uninstallTombstone(home);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return false;
+  }
+  if (Date.now() - st.mtimeMs > TOMBSTONE_MAX_MS) return false;
+  if (!st.isFile()) return true;
+  const holder = lockHolder(path);
+  return !(holder && holder.host === hostname() && !pidAlive(holder.pid));
+}
+
+/** May a scrub write in this home: secretgate is not being uninstalled, and its home is there? Never throws. */
+export function scrubMayWrite(home = defaultVaultHome()): boolean {
+  return homeExists(home) && !uninstalling(home);
+}
+
+/** Is the lock at `path` still refreshed by its holder (touched within LOCK_STALE_MS)? A stale one names a pid that may be anyone's now. Never throws. */
+export function scrubLockFresh(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    return st.isFile() && Date.now() - st.mtimeMs <= LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** The holder a scrub lock (or the sweeper's) names; undefined when there is none or it names none. Never throws. */
+export function scrubLockHolder(path: string): { pid: number; host: string | undefined } | undefined {
+  try {
+    return lockHolder(path);
+  } catch {
+    return undefined;
+  }
+}
 
 // Its holder, as the lock names it: `<pid> <host> <time>`. An older lock says `<pid> <time>`: no host.
 function lockHolder(path: string): { pid: number; host: string | undefined } | undefined {
@@ -917,6 +999,12 @@ export function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: Hist
     const results = yield* passOver(targets, opts, deadlines, sliced, home);
     return { status: vaultError(results) ? "unreadable-vault" : "done", results };
   }
+  // Being uninstalled, or uninstalled: nothing to do, and no home to make
+  // again. Only what the user runs (`wait`) makes a home that is not there yet.
+  const nothing: HistoryScrubOutcome = { status: "done", results: [] };
+  if (uninstalling(home)) return nothing;
+  if (opts.wait) makeHome(home);
+  else if (!homeExists(home)) return nothing;
   let fd = tryLock(home);
   // Waiting is for the synchronous runner, and never for a lock this process holds itself.
   if (fd === undefined && opts.wait && !sliced && !heldLocks.has(lockPath(home))) {
@@ -955,6 +1043,12 @@ export function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: Hist
         );
         own = [];
         if (batch.length === 0) break;
+        // Checked with the lock held: a purge that wrote its tombstone stops
+        // the holder it finds, and a scrubber that took the lock after that sees it here.
+        if (!scrubMayWrite(home)) {
+          stop = true;
+          break;
+        }
         opts.beforePass?.();
         const pass = yield* passOver(batch, first ? opts : { ...opts, full: false }, deadlines, sliced, home);
         first = false;
@@ -997,7 +1091,7 @@ export function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: Hist
   }
   const all = [...results.values()];
   if (unreadable) return { status: "unreadable-vault", results: all };
-  if (all.some((r) => r.status === "scanned")) {
+  if (all.some((r) => r.status === "scanned") && scrubMayWrite(home)) {
     try {
       recordScrubPass(
         all.reduce((n, r) => n + r.secrets, 0),
@@ -1045,8 +1139,9 @@ export function setScrubSpawner(s: ScrubSpawner | undefined): void {
 }
 
 /**
- * Start a background pass over every agent's history, unless disabled, and
- * queue `extra` for it first: Claude Code session transcripts, each one held
+ * Start a background pass over every agent's history, unless disabled (or
+ * secretgate is being uninstalled, or its home is gone), and queue `extra`
+ * for it first: Claude Code session transcripts, each one held
  * to transcriptTarget. They come from a hook's input, not from the user: a
  * path named like a prompt history (which queuedTarget takes wherever it is)
  * is not queued, nor anything outside <config>/projects/. Queueing is a few
@@ -1054,6 +1149,8 @@ export function setScrubSpawner(s: ScrubSpawner | undefined): void {
  */
 export function requestBackgroundScrub(cwd?: string, env: NodeJS.ProcessEnv = process.env, extra: readonly string[] = []): void {
   if (historyScrubDisabled(env)) return;
+  // Being uninstalled, or uninstalled: the pass would find nothing to do.
+  if (!scrubMayWrite(defaultVaultHome())) return;
   try {
     const targets = extra.map((path) => transcriptTarget(path, env)).filter((t): t is HistoryTarget => t !== undefined);
     if (targets.length > 0) queue(targets, defaultVaultHome(), env);
@@ -1073,7 +1170,7 @@ export function requestBackgroundScrub(cwd?: string, env: NodeJS.ProcessEnv = pr
  * only the user's own allowlist applies (see HistoryScrubOptions.allowlist).
  */
 export function backgroundScrub(): HistoryScrubOutcome {
-  if (historyScrubDisabled()) return { status: "done", results: [] };
+  if (historyScrubDisabled() || !scrubMayWrite(defaultVaultHome())) return { status: "done", results: [] };
   return scrubHistory(HISTORY_AGENTS, { budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
 }
 

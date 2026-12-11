@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
 import { handleCodex } from "../../src/hooks/codex.js";
-import { isStoppedSession } from "../../src/hooks/stopped-session.js";
 import { Vault } from "../../src/vault/vault.js";
 import { setJobRunner } from "../../src/verifier/child.js";
 import { runJob } from "../../src/verifier/job.js";
@@ -204,7 +203,6 @@ describe("the verifier at the PostToolBatch gate", () => {
     expect(out.systemMessage).toContain("Bash");
     expect(out.systemMessage).not.toContain("Read");
     expect(r.stdout).not.toContain(value);
-    expect(isStoppedSession("s1")).toBe(false);
     const next = await handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: "/tmp", prompt: "go on" }));
     expect(next).toEqual({ stdout: "", exit: 0 });
   });
@@ -216,13 +214,17 @@ describe("the verifier at the PostToolBatch gate", () => {
     expect(await handleClaudeCode("post-tool-batch", batch(failed))).toEqual({ stdout: "", exit: 0 });
   });
 
-  it("leaves the stop to the rules: a rule finding stops the turn as before", async () => {
+  it("leaves the report to the rules when one fires: a warning, never a stop", async () => {
     verifierConfig({ enabled: true });
     const r = await handleClaudeCode("post-tool-batch", batch({ tool_name: "Bash", tool_response: `Exit code 1\nT=${FAKE.githubPat}\nDB_PASS=${value}\n` }));
     const out = JSON.parse(r.stdout);
-    expect(out.continue).toBe(false);
-    expect(out.stopReason).toContain("github-pat");
-    expect(out.stopReason).not.toContain(VERIFIER_RULE_ID);
+    expect(out.continue).toBeUndefined();
+    expect(out.stopReason).toBeUndefined();
+    expect(out.systemMessage).toContain("github-pat");
+    expect(out.systemMessage).not.toContain(VERIFIER_RULE_ID);
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+    const next = await handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: "s1", cwd: "/tmp", prompt: "go on" }));
+    expect(next).toEqual({ stdout: "", exit: 0 });
   });
 
   it("does not judge again, at the batch gate, the strings PostToolUse answered with (and does judge the others)", async () => {

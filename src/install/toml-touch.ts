@@ -580,7 +580,8 @@ export function hooksFeatureEnabled(content: string): boolean {
 }
 
 // One change of disableHooksFeature, on a fresh scan; undefined when there is none left.
-function nextFeatureRemoval(doc: TomlDoc): Splice[] | undefined {
+// `markedOnly`: only what secretgate wrote whole and marked as its own (see disableHooksFeature).
+function nextFeatureRemoval(doc: TomlDoc, markedOnly: boolean): Splice[] | undefined {
   const isOurs = (st: Stmt): boolean => st.kind === "keyval" && samePath(st.path, FEATURE_HOOKS) && valueText(doc, st) === "true";
 
   // Our managed block.
@@ -593,6 +594,7 @@ function nextFeatureRemoval(doc: TomlDoc): Splice[] | undefined {
     if (inside.length === 2 && header?.kind === "header" && !header.array && samePath(header.path, FEATURES) && isOurs(inside[1]!)) {
       return [removeLines(doc, startComment.line, endComment.line, true)];
     }
+    if (markedOnly) continue;
     // A block Codex wrote more settings into: only its markers, our line,
     // and the [features] header when nothing else is left under it.
     const splices = [removeLines(doc, endComment.line, endComment.line, false)];
@@ -629,10 +631,16 @@ function nextFeatureRemoval(doc: TomlDoc): Splice[] | undefined {
   return undefined;
 }
 
-export function disableHooksFeature(content: string): TomlEdit {
+/**
+ * Take out the hooks feature gate secretgate added. With `markedOnly`, only
+ * what is unmistakably its own: its managed block when nothing else was
+ * written into it, a `hooks = true # secretgate` line, its marked addition to
+ * an inline table. A managed block Codex wrote more settings into is left whole.
+ */
+export function disableHooksFeature(content: string, { markedOnly = false }: { markedOnly?: boolean } = {}): TomlEdit {
   let out = content;
   for (let guard = 0; guard < 64; guard++) {
-    const splices = nextFeatureRemoval(scan(out));
+    const splices = nextFeatureRemoval(scan(out), markedOnly);
     if (!splices) return { content: out, changed: out !== content };
     out = apply(out, splices);
   }
@@ -837,13 +845,72 @@ export function staleHookTrustKeys(content: string, hooksPath: string, hashes: S
 
 /** Does config.toml configure hooks (other than trust state) or plugins, which the shared feature gate also enables? */
 export function configUsesHooksFeature(content: string): boolean {
+  return configDefinesHooks(content) || configHasPlugins(content);
+}
+
+/** Does config.toml define hooks of its own (inline `[hooks.<event>]`, not trust state)? Unreadable: assume so. */
+export function configDefinesHooks(content: string): boolean {
   let doc: TomlDoc;
   try {
     doc = scan(content);
   } catch {
     return true;
   }
-  return doc.all.some((st) => (st.path[0] === "hooks" && st.path.length >= 2 && st.path[1] !== "state") || st.path[0] === "plugins");
+  return doc.all.some((st) => st.path[0] === "hooks" && st.path.length >= 2 && st.path[1] !== "state");
+}
+
+/** Does config.toml configure plugins (which may carry hooks of their own)? Unreadable: assume so. */
+export function configHasPlugins(content: string): boolean {
+  let doc: TomlDoc;
+  try {
+    doc = scan(content);
+  } catch {
+    return true;
+  }
+  return doc.all.some((st) => st.path[0] === "plugins");
+}
+
+// ---------------------------------------------------------------------------
+// Project trust: projects."<path>"
+// ---------------------------------------------------------------------------
+
+/**
+ * Take out the `[projects."<path>"]` tables (Codex's per-directory trust,
+ * `trust_level = "trusted"`) whose path `drop` picks. Only a plain table is
+ * taken: one with nothing else under that path anywhere in the file (no
+ * sub-table, dotted key or inline table), its lines removed whole. The result
+ * is parsed again and must equal the original but for those entries; anything
+ * else throws, and nothing should be written.
+ */
+export function removeProjectTables(content: string, drop: (path: string) => boolean): TomlEdit & { removed: string[] } {
+  const doc = scan(content);
+  const splices: Splice[] = [];
+  const removed: string[] = [];
+  for (const header of doc.top) {
+    if (header.kind !== "header" || header.array || header.path.length !== 2 || header.path[0] !== "projects") continue;
+    const path = header.path[1]!;
+    if (removed.includes(path) || !drop(path)) continue;
+    const prefix = ["projects", path];
+    const body = tableBody(doc, header);
+    const elsewhere = doc.top.some(
+      (st) => st !== header && !body.includes(st) && (startsWith(st.path, prefix) || (st.kind === "keyval" && startsWith(prefix, st.path))),
+    );
+    if (elsewhere) continue;
+    splices.push(removeLines(doc, header.startLine, (body.at(-1) ?? header).endLine, true));
+    removed.push(path);
+  }
+  if (removed.length === 0) return { content, changed: false, removed };
+  const next = apply(content, splices);
+  const before = parseOrThrow(content, (where) => `config.toml is not valid TOML${where}: secretgate left it untouched.`);
+  const after = parseOrThrow(next, (where) => `secretgate's edit of config.toml would not be valid TOML${where}: nothing was written.`);
+  const expected = structuredClone(before);
+  const projects = expected.projects as Parsed;
+  for (const path of removed) delete projects[path];
+  if (Object.keys(projects).length === 0) delete expected.projects;
+  const none = () => false;
+  if (render(expected, [], none) !== render(after, [], none))
+    throw new TomlEditError("secretgate's edit of config.toml would change settings it does not own: nothing was written.");
+  return { content: next, changed: true, removed };
 }
 
 // ---------------------------------------------------------------------------

@@ -47,6 +47,8 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "secretgate-scrub-"));
   savedHome = process.env.SECRETGATE_HOME;
   process.env.SECRETGATE_HOME = join(dir, "state");
+  // As `init` leaves it: a background pass never makes secretgate's home.
+  mkdirSync(join(dir, "state"), { mode: 0o700 });
   vault = new Vault(join(dir, "state"));
   opts = { statePath: join(dir, "state", "scrub-state.json") };
   file = join(dir, "history.jsonl");
@@ -382,6 +384,8 @@ describe("incremental passes", () => {
     // The background pass, from scratch.
     writeFileSync(file, record);
     rmSync(join(dir, "state"), { recursive: true, force: true });
+    // An empty home: a background pass never makes one.
+    mkdirSync(join(dir, "state"), { mode: 0o700 });
     const out = scrubTargets([{ agent: "codex", path: file }], { budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
     expect(out.results[0]).toMatchObject({ partial: false, secrets: 1 });
     expect(read()).not.toContain(SECRET);

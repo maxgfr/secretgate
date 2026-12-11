@@ -31,13 +31,29 @@ describe("Codex PreToolUse", () => {
   });
 
   it.each([
-    ["Bash", { command: "cat ~/.ssh/id_rsa" }],
-    ["exec_command", { cmd: "cat ~/.ssh/id_rsa" }],
-    ["shell", { command: ["cat", "/home/u/.ssh/id_rsa"] }],
-    ["shell", { command: ["bash", "-lc", "head -1 ~/.aws/credentials"] }],
-  ])("denies a sensitive read through %s", async (tool, input) => {
+    ["Bash", { command: "cat ~/.ssh/id_rsa" }, "command"],
+    ["exec_command", { cmd: "cat ~/.ssh/id_rsa" }, "cmd"],
+    ["shell", { command: ["bash", "-lc", "head -1 ~/.aws/credentials"] }, "command"],
+  ])("lets a sensitive read through %s run, its output masked in its own shell (Codex's PostToolUse fires for a successful call only)", async (tool, input, key) => {
     const out = JSON.parse((await handleCodex("pre-tool-use", pre(tool, input))).stdout);
-    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput.permissionDecision).toBe("allow");
+    expect(JSON.stringify(out.hookSpecificOutput.updatedInput[key])).toContain("mask-stream --sensitive --wrap");
+    expect(out.systemMessage).toBeUndefined();
+  });
+
+  it("lets an argv read it cannot wrap run, silently (its output is masked by PostToolUse)", async () => {
+    expect(await handleCodex("pre-tool-use", pre("shell", { command: ["cat", "/home/u/.ssh/id_rsa"] }))).toEqual({ stdout: "", exit: 0 });
+  });
+
+  it("masks every value of the sensitive read's output in its replacement", async () => {
+    const call = { tool_name: "exec_command", tool_use_id: "call_1", tool_input: { cmd: "cat .env" } };
+    expect(JSON.parse((await handleCodex("pre-tool-use", ev("PreToolUse", call))).stdout).hookSpecificOutput.permissionDecision).toBe("allow");
+    const r = await handleCodex("post-tool-use", ev("PostToolUse", { ...call, tool_response: "DB_PASSWORD=postgres\nPORT=5432\n" }));
+    const out = JSON.parse(r.stdout);
+    expect(out.decision).toBe("block");
+    expect(out.reason).toMatch(/DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}/);
+    expect(r.stdout).not.toContain("postgres");
+    expect(r.stdout).not.toContain("5432");
   });
 
   it("restores placeholders in apply_patch with the allow Codex requires", async () => {
@@ -48,10 +64,8 @@ describe("Codex PreToolUse", () => {
     expect(out.hookSpecificOutput.updatedInput.command).toContain(FAKE.githubPat);
   });
 
-  it("turns an `ask` into a deny that hands the decision back to the user", async () => {
-    const out = JSON.parse((await handleCodex("pre-tool-use", pre("exec_command", { cmd: "secretgate disable --forever" }))).stdout);
-    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
-    expect(out.hookSpecificOutput.permissionDecisionReason).toMatch(/Codex cannot ask/);
+  it("never refuses a guarded command: Codex has no warning channel, so it stays silent", async () => {
+    expect(await handleCodex("pre-tool-use", pre("exec_command", { cmd: "secretgate disable --forever" }))).toEqual({ stdout: "", exit: 0 });
   });
 });
 
@@ -148,8 +162,8 @@ describe("Codex UserPromptSubmit", () => {
     expect((await send(`[allow-secret] key ${FAKE.githubPat}`)).stdout).toBe("");
   });
 
-  it("fails closed with Codex-compatible output", async () => {
-    expect(JSON.parse((await submit("{broken")).stdout).decision).toBe("block");
+  it("passes an unreadable event: there is no prompt in it to hold back", async () => {
+    expect((await submit("{broken")).stdout).toBe("");
   });
 
   it("does not replay while disabled", async () => {

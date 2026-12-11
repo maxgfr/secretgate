@@ -71,12 +71,18 @@ describe("run", () => {
     expect(JSON.parse(readFileSync(output, "utf8")).args[0]).toMatch(/^SECRETGATE_/);
   });
 
-  it("drops oversized stdin", async () => {
-    const io = capture("x".repeat(4 * 1024 * 1024 + 1));
+  it("masks stdin past one window, a window at a time, and drops none of it", async () => {
+    const filler = "a line of notes\n".repeat(300_000);
+    const input = `token=${FAKE.githubPat}\n${filler}token=${FAKE.githubPat}\n${filler}`;
+    expect(input.length).toBeGreaterThan(8 * 1024 * 1024);
+    const io = capture(input);
     expect(await runWrapped(echo(output, true), io)).toBe(0);
-    expect(JSON.parse(readFileSync(output, "utf8")).input).toBe("");
-    expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("dropped"));
-  });
+    const forwarded: string = JSON.parse(readFileSync(output, "utf8")).input;
+    expect(forwarded).not.toContain(FAKE.githubPat);
+    expect(forwarded.match(/SECRETGATE_[0-9a-f]{12,16}/g)).toHaveLength(2);
+    expect(forwarded.replace(/SECRETGATE_[0-9a-f]{12,16}/g, "")).toBe(input.replaceAll(FAKE.githubPat, ""));
+    expect(io.stderr).not.toHaveBeenCalled();
+  }, 60_000);
 
   it("reports a missing command and missing usage", async () => {
     const io = capture();

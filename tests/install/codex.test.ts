@@ -235,6 +235,31 @@ command = "/usr/local/bin/node_repl"
     expect(toml).toContain("secretgate managed");
     expect(toml).toMatch(/^hooks\s*=\s*true$/m);
   });
+  it("takes its marked feature line out once no hook is left, a configured plugin notwithstanding", () => {
+    writeFileSync(join(dir, "config.toml"), '[features]\nweb_search = true\n\n[plugins."github@openai-curated"]\nenabled = true\n');
+    installCodex({ codexDir: dir, command });
+    expect(readFileSync(join(dir, "config.toml"), "utf8")).toContain("hooks = true # secretgate");
+    // An event another tool emptied holds no hook.
+    const hooks = JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8"));
+    hooks.hooks.SessionStart = [];
+    writeFileSync(join(dir, "hooks.json"), JSON.stringify(hooks));
+
+    uninstallCodex({ codexDir: dir });
+
+    const toml = readFileSync(join(dir, "config.toml"), "utf8");
+    expect(toml).toBe('[features]\nweb_search = true\n\n[plugins."github@openai-curated"]\nenabled = true\n');
+    expect(parseToml(toml)).toEqual({ features: { web_search: true }, plugins: { "github@openai-curated": { enabled: true } } });
+  });
+
+  it("keeps the feature gate while another tool's hook is left", () => {
+    writeFileSync(join(dir, "config.toml"), "[features]\nweb_search = true\n");
+    writeFileSync(join(dir, "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "/usr/local/bin/other-tool" }] }] } }));
+    installCodex({ codexDir: dir, command });
+
+    uninstallCodex({ codexDir: dir });
+
+    expect(readFileSync(join(dir, "config.toml"), "utf8")).toContain("hooks = true # secretgate");
+  });
 });
 
 // Codex keys the trust of each hook by its position in hooks.json

@@ -75,7 +75,15 @@ function hook(sb, event, payload, agent = "claude-code") {
   return { ...r, json };
 }
 
-const decision = (r) => r.json?.hookSpecificOutput?.permissionDecision;
+// What PreToolUse made of a call. secretgate never refuses one: it flags it in
+// a systemMessage, and masks or withholds its output (or only warns).
+const decision = (r) => {
+  const refused = r.json?.hookSpecificOutput?.permissionDecision;
+  if (refused === "deny" || refused === "ask") return `refused (${refused})`;
+  const message = r.json?.systemMessage;
+  if (typeof message !== "string") return undefined;
+  return message.includes("withheld from the model") ? "withhold" : message.includes("masked") ? "mask" : "warn";
+};
 const bash = (sb, command, extra = {}) => decision(hook(sb, "pre-tool-use", { tool_name: "Bash", tool_input: { command }, ...extra }));
 
 function check(cond, message) {
@@ -226,9 +234,9 @@ const DENIED_SHELL = [
   "yarn secretgate uninstall --all",
 ];
 
-scenario("shell: each audited bypass is refused or asks", (sb) => {
+scenario("shell: each audited bypass is masked or warned about", (sb) => {
   shellProject(sb);
-  const leaks = DENIED_SHELL.filter((c) => !["deny", "ask"].includes(bash(sb, c)));
+  const leaks = DENIED_SHELL.filter((c) => !["mask", "warn"].includes(bash(sb, c)));
   check(leaks.length === 0, `allowed: ${leaks.map((c) => JSON.stringify(c)).join(" | ")}`);
 });
 
@@ -243,7 +251,7 @@ scenario("shell: the anti-disable guard holds during a pause", (sb) => {
   hook(sb, "user-prompt-submit", { session_id: "paused", prompt: "/secretgate off" });
   for (const c of ["secretgate uninstall --all", "secretgate disable --scope"]) {
     const d = bash(sb, c, { session_id: "paused" });
-    check(d === "ask" || d === "deny", `'${c}' ran unasked during a pause (${d})`);
+    check(d === "warn", `'${c}' ran without a warning during a pause (${d})`);
   }
 });
 
@@ -252,7 +260,7 @@ scenario("scope: cd and substitutions are followed; grep --include is not a path
   mkdirSync(join(sb.proj, "secret"), { recursive: true });
   writeFileSync(join(sb.proj, "secret", "x"), "classified\n");
   writeFileSync(join(sb.proj, ".secretgate.json"), JSON.stringify({ scope: { deny: ["secret/**"] } }));
-  const refused = ["cd nowhere; cat secret/x", "cd secret && echo $(cat x)", "cd src && git log -p"].filter((c) => bash(sb, c) !== "deny");
+  const refused = ["cd nowhere; cat secret/x", "cd secret && echo $(cat x)", "cd src && git log -p"].filter((c) => bash(sb, c) !== "withhold");
   check(refused.length === 0, `allowed out of scope: ${refused.join(" | ")}`);
   writeFileSync(join(sb.proj, ".secretgate.json"), JSON.stringify({ scope: { allow: ["src/**"] } }));
   check(bash(sb, "grep -rn --include=*.ts foo src") === undefined, "grep --include=*.ts read as a path");

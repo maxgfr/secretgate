@@ -126,7 +126,7 @@ for (const earlySkip of [true, false])
       ] as const) {
         it(`${name}: ${event} ${make === read ? "Read" : make === bash ? "Bash" : ""} adds at most the bound, and answers as with the option off`, async () => {
           const { VERIFIER_HARD_MS } = await import("../../src/verifier/verifier.js");
-          // One home per run (a stopped session stays stopped), one salt for both.
+          // One home per run, one salt for both.
           const run = async (on: boolean) => {
             const h = join(home, on ? "on" : "off");
             mkdirSync(h, { recursive: true });
@@ -145,8 +145,9 @@ for (const earlySkip of [true, false])
           });
           // The child's time, as the hook measured it (spawn to answer or kill).
           const child = [...(existsSync(log) ? readFileSync(log, "utf8") : "").matchAll(/(?:answered in|after) (\d+) ms/g)].map((m) => Number(m[1]));
-          // (At the batch gate a rule finding stops the turn and the verifier does not run.)
-          if (!off.stdout.includes('"continue":false')) expect(child.length, "the verifier ran").toBeGreaterThan(0);
+          // (At the batch gate a rule finding is reported, and the verifier does not run.)
+          if (!off.stdout.includes("holds a secret")) expect(child.length, "the verifier ran").toBeGreaterThan(0);
+          expect(off.stdout).not.toContain('"continue":false');
           // The rules' budget is lifted: no answer is the fail-closed one.
           expect(off.stdout).not.toContain("could not scan this safely");
           for (const ms of child) expectWithinBound(ms, VERIFIER_HARD_MS);
@@ -193,7 +194,9 @@ describe("past the rules' budget, the verifier changes nothing", () => {
         delete process.env.SECRETGATE_DEBUG_FILE;
       });
       expect(off.stdout).not.toBe("");
-      expect(off.stdout).toMatch(event === "post-tool-batch" ? /"continue":false/ : /could not scan this safely .* tool output withheld/);
+      expect(off.stdout).not.toContain('"continue":false');
+      // What could not be scanned in time is withheld in place (a batch result, which no hook can rewrite, is reported).
+      expect(off.stdout).toMatch(event === "post-tool-batch" ? /could not be scanned in time on its way to the model/ : /could not be scanned in time/);
       expect(on.stdout).toBe(off.stdout);
       expect(on.exit).toBe(off.exit);
       expect(existsSync(log) ? readFileSync(log, "utf8") : "").not.toMatch(/answered in|NOTHING judged/);

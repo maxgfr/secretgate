@@ -1,6 +1,6 @@
 import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
-import { disableHooksFeature, enableHooksFeature, removeHookTrust, upsertHookTrust } from "../../src/install/toml-touch.js";
+import { disableHooksFeature, enableHooksFeature, removeHookTrust, removeProjectTables, upsertHookTrust } from "../../src/install/toml-touch.js";
 
 describe("enableHooksFeature — targeted config.toml editing without a TOML parser", () => {
   it("creates a managed block when the file is empty/missing", () => {
@@ -203,5 +203,52 @@ describe("enableHooksFeature — every way TOML can spell [features]", () => {
     expect(once.content).not.toMatch(/[^\r]\n/);
     expect(upsertHookTrust(once.content, [entry]).changed).toBe(false);
     valid(once.content);
+  });
+});
+
+describe("removeProjectTables — Codex's trust for directories that are gone", () => {
+  const config = [
+    'model = "gpt-5" # mine',
+    "",
+    '[projects."/home/u/old-secretgate"]',
+    'trust_level = "trusted"',
+    "",
+    "# my projects",
+    '[projects."/home/u/work"]',
+    'trust_level = "trusted"',
+    "",
+    "[projects.'/home/u/secretgate-literal']",
+    'trust_level = "trusted"',
+    "",
+    "[features]",
+    "web_search = true",
+    "",
+  ].join("\n");
+
+  it("takes out only the tables picked, whole, and the result parses as the original less them", () => {
+    const r = removeProjectTables(config, (path) => path.includes("secretgate"));
+
+    expect(r.removed).toEqual(["/home/u/old-secretgate", "/home/u/secretgate-literal"]);
+    expect(r.content).toBe(
+      ['model = "gpt-5" # mine', "", "# my projects", '[projects."/home/u/work"]', 'trust_level = "trusted"', "", "[features]", "web_search = true", ""].join(
+        "\n",
+      ),
+    );
+    expect(parseToml(r.content)).toEqual({ model: "gpt-5", projects: { "/home/u/work": { trust_level: "trusted" } }, features: { web_search: true } });
+  });
+
+  it("drops the projects table once it is empty, and changes nothing when nothing is picked", () => {
+    const only = '[projects."/x/secretgate"]\ntrust_level = "trusted"\n';
+    expect(parseToml(removeProjectTables(only, () => true).content)).toEqual({});
+    expect(removeProjectTables(config, () => false)).toEqual({ content: config, changed: false, removed: [] });
+  });
+
+  it("leaves an entry written in another form alone (a sub-table, dotted keys, an inline table)", () => {
+    const shapes = [
+      '[projects."/x/secretgate"]\ntrust_level = "trusted"\n\n[projects."/x/secretgate".extra]\na = 1\n',
+      '[projects]\n"/x/secretgate".trust_level = "trusted"\n',
+      'projects = { "/x/secretgate" = { trust_level = "trusted" } }\n',
+    ];
+    for (const text of shapes) expect(removeProjectTables(text, () => true).changed).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -67,6 +67,7 @@ import { CODEX_HOOK_COUNT, codexHome, codexWiringStatus, installCodex, uninstall
 import { SettingsLinkError, SettingsParseError } from "./install/json-merge.js";
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
+import { confirmOnTerminal, purge } from "./install/purge.js";
 import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
 import { runWrapped } from "./run/run.js";
 import { redactText } from "./redact.js";
@@ -103,14 +104,15 @@ const USAGE = `secretgate ${VERSION} — local secrets firewall for coding agent
 Usage: secretgate <command> [options]
 
 Commands:
-  init        One-shot: install for the agents on this machine and verify the firewall fires (--shell: wire shell wrappers)
-  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell)
-  uninstall   Remove exactly what install added (--shell removes the shell wrapper)
+  init        One-shot: install for the agents on this machine, wire the shell wrappers (--no-shell: skip them) and verify the firewall fires
+  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell; --all wires the shell too unless --no-shell)
+  uninstall   Remove exactly what install added (--shell removes the shell wrapper; --purge removes every trace, the vault included [--yes] [--dry-run])
   run         Run a command with arguments, stdin and terminal pastes masked
-  shell-init  Print shell wrapper functions (zsh | bash; init --shell wires them)
+  shell-init  Print shell wrapper functions (zsh | bash; init wires them)
   status      Doctor: what is wired, versions, vault health, known limitations
   scan        Scan a file, directory or stdin (-) for secrets; exit 1 on findings (--no-gitleaks: JS engine only)
   pipe        Read stdin, write it back with secrets redacted to placeholders
+  mask-stream Like pipe, as the text comes (--sensitive: every value; --withhold: nothing). The Bash hook pipes a call's output through it
   allow       Allowlist a value (hashed; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_…\` takes it from the vault), a rule id (--rule) or a path glob (--path)
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path…>\` exits 1 if a path is outside it
@@ -703,14 +705,37 @@ async function cmdEnable(args: string[], io: Io): Promise<number> {
 }
 
 // Hooks fire on every prompt/tool call. HARD_READ_CAP is the OOM guard (stop
-// reading past it); SCAN_CAP is the largest payload we will scan — beyond it we
-// fail CLOSED (block / deny / withhold). SCAN_CAP is deliberately small so that
-// even the slowest single rule over it stays well under the in-scan wall-clock
-// deadline (a rule's regex is atomic — the deadline is only checked between
-// rules). The deadline bounds the aggregate; the cap bounds any one rule. A
-// larger prompt/output is withheld, never leaked. Real tool outputs are far
-// under 2 MB.
+// reading past it): past it the event cannot be read whole, and the handler
+// answers as it does when it cannot decide (failClosed: output withheld in its
+// envelope, never a stopped agent). Below it, prompts and tool output are
+// scanned in windows under the event's deadline, and only what the deadline
+// leaves unscanned is withheld.
 const HARD_READ_CAP = 64 * 1024 * 1024;
+
+// The value of `"key": "…"` in JSON cut short, as far as it was read: a
+// string that runs to the end of the text, its last escape completed or
+// dropped. Undefined when the key is not there.
+export function truncatedJsonString(text: string, key: string): string | undefined {
+  const m = new RegExp(`"${key}"\\s*:\\s*"`).exec(text);
+  if (!m) return undefined;
+  const start = m.index + m[0].length;
+  let i = start;
+  let lastEscape = -1;
+  while (i < text.length && text[i] !== '"') {
+    if (text[i] === "\\") {
+      lastEscape = i;
+      i += 2;
+    } else i++;
+  }
+  let end = Math.min(i, text.length);
+  // An escape cut short (`\` alone, `\u12`) is dropped.
+  if (lastEscape >= 0 && (lastEscape + 2 > end || (text[lastEscape + 1] === "u" && lastEscape + 6 > end))) end = lastEscape;
+  try {
+    return JSON.parse(`"${text.slice(start, end)}"`) as string;
+  } catch {
+    return undefined;
+  }
+}
 
 async function cmdHook(args: string[], io: Io): Promise<number> {
   const [agent, event] = args;
@@ -721,17 +746,30 @@ async function cmdHook(args: string[], io: Io): Promise<number> {
   let raw: string;
   try {
     const read = await readIoStdinCapped(io, HARD_READ_CAP);
-    // Truncated or over the scan cap -> non-JSON sentinel -> handler fails CLOSED.
+    // Truncated -> a sentinel envelope -> the handler's fallback answer.
     // Keep complete envelopes so the handler can produce schema-valid fallbacks.
     if (read.truncated) {
       // Agent metadata normally precedes tool_response. Recover only string
-      // metadata from the prefix so a hard-cap failure can replace Bash output
-      // or prevent resuming a session whose output could not be replaced.
+      // metadata from the prefix so a hard-cap failure can still replace the
+      // output of a tool whose envelope is known by its name (Bash, MCP).
       const envelope: Record<string, unknown> = { __secretgate_unscannable: true };
-      const prefix = read.text.slice(0, Math.max(0, read.text.indexOf('"tool_response"')));
-      for (const key of ["tool_name", "session_id", "cwd"]) {
+      const cuts = ['"tool_response"', '"prompt"'].map((k) => read.text.indexOf(k)).filter((i) => i >= 0);
+      const prefix = read.text.slice(0, cuts.length > 0 ? Math.min(...cuts) : Math.min(read.text.length, 64 * 1024));
+      for (const key of ["tool_name", "session_id", "cwd", "transcript_path"]) {
         const match = new RegExp(`"${key}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`).exec(prefix);
         if (match) envelope[key] = JSON.parse(match[1]!);
+      }
+      // A prompt the host wrote (a background task's notification) is never
+      // held back, readable or not: only its start is needed to tell.
+      if (/"prompt"\s*:\s*"(?:\s|\\[nrt])*<task-notification>\\n<task-id>/.test(read.text.slice(0, 64 * 1024))) envelope.__secretgate_host_prompt = true;
+      // A prompt: what was read of it is masked and resent, the rest withheld.
+      if (event === "user-prompt-submit") {
+        const prompt = truncatedJsonString(read.text, "prompt");
+        if (prompt !== undefined) {
+          delete envelope.__secretgate_unscannable;
+          envelope.prompt = prompt;
+          envelope.__secretgate_prompt_truncated = true;
+        }
       }
       raw = JSON.stringify(envelope);
     } else raw = read.text;
@@ -744,7 +782,7 @@ async function cmdHook(args: string[], io: Io): Promise<number> {
       r = agent === "codex" ? await handleCodex(event, raw) : await handleClaudeCode(event, raw);
     } catch {
       // Last line of defence: a crash with empty stdout reads as "no objection"
-      // to the host, i.e. fail OPEN. Emit the event's fail-closed answer.
+      // to the host, i.e. fail OPEN. Emit the event's fallback answer.
       r = failClosed(event, undefined, agent === "codex");
       if (agent === "codex" && event === "post-tool-use")
         r = { stdout: JSON.stringify({ decision: "block", reason: "[secretgate withheld this tool output: it could not be scanned safely]" }), exit: 0 };
@@ -775,11 +813,17 @@ interface AgentFlags {
   opencode: boolean;
   project: boolean;
   shell?: boolean;
+  /** The shell wrapper comes by default (`init`, `install --all`): failing to wire it is a note, not an error. */
+  shellByDefault?: boolean;
   rc?: string;
 }
 
-function parseAgentFlags(args: string[], io: Io, uninstall = false, requireTarget = true): AgentFlags | undefined {
+// `shellByDefault`: the shell wrapper is wired unless --no-shell says not to
+// (`init`; `install --all` too). It resends a held-back prompt by itself.
+function parseAgentFlags(args: string[], io: Io, uninstall = false, requireTarget = true, shellByDefault = false): AgentFlags | undefined {
   const flags: AgentFlags = { claudeCode: false, codex: false, opencode: false, project: false };
+  let all = false;
+  let noShell = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--claude-code") flags.claudeCode = true;
@@ -787,14 +831,23 @@ function parseAgentFlags(args: string[], io: Io, uninstall = false, requireTarge
     else if (a === "--opencode") flags.opencode = true;
     else if (a === "--all") {
       flags.claudeCode = flags.codex = flags.opencode = true;
-      if (uninstall) flags.shell = true;
+      all = true;
     } else if (a === "--shell") flags.shell = true;
+    else if (a === "--no-shell") noShell = true;
     else if (a === "--rc" && args[i + 1] && !args[i + 1]!.startsWith("--")) flags.rc = args[++i];
     else if (a === "--project") flags.project = true;
     else {
       io.stderr(`unknown option: ${a}\n`);
       return undefined;
     }
+  }
+  if (noShell && flags.shell) {
+    io.stderr("--shell and --no-shell cannot be used together\n");
+    return undefined;
+  }
+  if (!noShell && !flags.shell && (uninstall ? all : shellByDefault || all)) {
+    flags.shell = true;
+    if (!uninstall) flags.shellByDefault = true;
   }
   if (requireTarget && !flags.claudeCode && !flags.codex && !flags.opencode && !flags.shell) {
     io.stderr("expected at least one agent or --shell: --claude-code | --codex | --opencode | --all\n");
@@ -845,10 +898,17 @@ function bashSourcesRc(profile: string, rc: string): boolean {
   return false;
 }
 
+// Without the wrapper, a prompt held back for a secret waits for a typed `go`.
+const MANUAL_RESEND = "a prompt held back for a secret is resent when you type `go`";
+
 function wireShell(flags: AgentFlags, io: Io): boolean {
   if (!flags.shell) return true;
   const shell = loginShell();
   if (!shell) {
+    if (flags.shellByDefault) {
+      io.stdout(`shell: not wired (it needs zsh or bash); ${MANUAL_RESEND}.\n`);
+      return true;
+    }
     io.stderr("secretgate: shell integration requires zsh or bash\n");
     return false;
   }
@@ -865,10 +925,19 @@ function wireShell(flags: AgentFlags, io: Io): boolean {
         );
       }
     }
-    io.stdout(`shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers.\n`);
+    io.stdout(
+      `shell: ${changed ? "wired" : "already up to date"} (${path}); open a new shell to load the wrappers` +
+        (flags.shellByDefault ? " (claude, codex and opencode then resend a held-back prompt masked by themselves; --no-shell skips this).\n" : ".\n"),
+    );
     return true;
   } catch (err) {
-    io.stderr(`shell: could not install — ${err instanceof Error ? err.message : String(err)}\n`);
+    const why = err instanceof Error ? err.message : String(err);
+    if (flags.shellByDefault) {
+      const reason = /Bun-capable/.test(why) ? "it needs Bun or the secretgate binary" : why;
+      io.stdout(`shell: not wired (${reason}); ${MANUAL_RESEND}.\n`);
+      return true;
+    }
+    io.stderr(`shell: could not install — ${why}\n`);
     return false;
   }
 }
@@ -996,7 +1065,7 @@ function installForAgents(flags: AgentFlags, io: Io): InstallOutcome {
         io.stdout(`claude-code: failed-call check NOT installed — the output of a failed tool call is not checked. ${batchHookAbsence(claudeVersion)}.\n`);
       if (r.backupPath) io.stdout(`claude-code: previous settings backed up to ${r.backupPath}\n`);
       io.stdout("claude-code: restart your Claude Code session so the hooks load.\n");
-      io.stdout("claude-code: note — @file mentions bypass tool hooks; permissions.deny rules cover the common sensitive files.\n");
+      io.stdout("claude-code: note — @file mentions bypass tool hooks; the prompt hook masks the sensitive files they name.\n");
     });
   }
   if (flags.opencode) {
@@ -1058,6 +1127,27 @@ function selfTestEnv(scratch: string): NodeJS.ProcessEnv {
   };
 }
 
+// The self-test's sensitive file: a key-shaped body, built at run time (never a literal in-repo).
+const VERIFY_KEY_BODY = ["b3BlbnNzaC1rZXktdjE", "AAAAABG5vbmUAAAAEbm9uZQ", "Zk3xQ9vL2mT8rW1yB6nD4h"].join("");
+const verifyKey = (): string => `-----BEGIN OPENSSH PRIVATE KEY-----\n${VERIFY_KEY_BODY}\n-----END OPENSSH PRIVATE KEY-----\n`;
+// The self-test's .env: a value no rule knows (only sensitive mode masks it), built at run time.
+const VERIFY_ENV_VALUE = ["correct", "horse", "battery", "staple", "42"].join("-");
+const verifyEnvFile = (): string => `APP_NAME=verify\nDB_PASSWORD=${VERIFY_ENV_VALUE}\n`;
+
+// The prompt a hook held back: its masked copy is saved for the resend
+// (`secretgate run` types `go`), with no raw value in it.
+function maskedCopySaved(home: string, raw: string): boolean {
+  try {
+    const dir = join(home, "pending");
+    return readdirSync(dir).some((f) => {
+      const copy = readFileSync(join(dir, f), "utf8");
+      return copy.includes("SECRETGATE_") && !copy.includes(raw);
+    });
+  } catch {
+    return false;
+  }
+}
+
 // Exercise the running version's hook entrypoint (binary or bundle).
 function spawnHook(agent: "claude-code" | "codex", event: string, payload: unknown, env: NodeJS.ProcessEnv): string {
   const self = runningInvocation();
@@ -1065,8 +1155,11 @@ function spawnHook(agent: "claude-code" | "codex", event: string, payload: unkno
 }
 
 // End-to-end self-test: spawn this version with a synthetic event and
-// confirm it (1) blocks a secret-bearing prompt and (2) redacts a secret in
-// tool output. Runs against a throwaway vault so the real one stays clean.
+// confirm it (1) holds back a secret-bearing prompt and saves its masked copy
+// for the resend, (2) redacts a secret in tool output, (3) never stops a turn,
+// (4) lets a sensitive read (.env, a key) run, its output masked, and (5)
+// wraps a Bash call so its output is masked in its own shell. Runs against a
+// throwaway vault so the real one stays clean.
 function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
   // high-entropy fake token, built by concatenation (never a literal in-repo)
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
@@ -1083,11 +1176,16 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
   };
   let ok = true;
   try {
-    const block = runHook("user-prompt-submit", { hook_event_name: "UserPromptSubmit", cwd: tmpHome, prompt: `deploy with ${fake}` });
-    if (block.decision === "block" && !JSON.stringify(block).includes(fake)) {
-      io.stdout("  ✓ a secret pasted in a prompt is blocked (and the raw value is not echoed)\n");
+    const block = runHook("user-prompt-submit", {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "secretgate-verify",
+      cwd: tmpHome,
+      prompt: `deploy with ${fake}`,
+    });
+    if (block.decision === "block" && block.continue !== false && !JSON.stringify(block).includes(fake) && maskedCopySaved(tmpHome, fake)) {
+      io.stdout("  ✓ a secret pasted in a prompt is held back and its masked copy saved for the resend (the raw value is not echoed)\n");
     } else {
-      io.stdout("  ✗ prompt block FAILED — a pasted secret would reach the model\n");
+      io.stdout("  ✗ prompt masking FAILED — a pasted secret would reach the model, or its masked copy would not be resent\n");
       ok = false;
     }
     const post = runHook("post-tool-use", {
@@ -1104,18 +1202,18 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
       io.stdout("  ✗ tool-output redaction FAILED — a secret would reach the model\n");
       ok = false;
     }
-    // A failed call never reaches PostToolUse: its output can only be stopped.
-    // Checked only where that hook is wired (see installForAgents).
+    // A failed call never reaches PostToolUse: its output can only be
+    // reported, never stopped. Checked only where that hook is wired (see installForAgents).
     if (batchWired) {
       const batch = runHook("post-tool-batch", {
         hook_event_name: "PostToolBatch",
         cwd: tmpHome,
         tool_calls: [{ tool_name: "Bash", tool_input: { command: "env" }, tool_response: `Exit code 1\nTOKEN=${fake}` }],
       });
-      if (batch.continue === false && !JSON.stringify(batch).includes(fake)) {
-        io.stdout("  ✓ a secret printed by a FAILED command stops the turn before it is sent\n");
+      if (batch.continue !== false && String(batch.systemMessage ?? "").includes("holds a secret") && !JSON.stringify(batch).includes(fake)) {
+        io.stdout("  ✓ a secret printed by a FAILED command is reported (the turn goes on, the transcript is masked)\n");
       } else {
-        io.stdout("  ✗ failed-command check FAILED — the output of a failed tool call would reach the model\n");
+        io.stdout("  ✗ failed-command check FAILED — the output of a failed tool call would not be reported\n");
         ok = false;
       }
     } else {
@@ -1139,11 +1237,57 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
       io.stdout("  ✗ clean pre-tool-use FAILED — empty hook output would force a permission prompt on every tool call (claude-code#77782)\n");
       ok = false;
     }
-    const denied = runHook("pre-tool-use", { hook_event_name: "PreToolUse", cwd: tmpHome, tool_name: "Read", tool_input: { file_path: "~/.ssh/id_rsa" } });
-    if (denied?.hookSpecificOutput?.permissionDecision === "deny") {
-      io.stdout("  ✓ reading a sensitive path (~/.ssh/id_rsa) is denied\n");
+    // A sensitive read runs (no deny), and every value in its output is masked.
+    const sensitiveRead = (id: string, filePath: string, content: string, raw: string): boolean => {
+      const read = { session_id: "secretgate-verify", tool_use_id: id, cwd: tmpHome, tool_name: "Read", tool_input: { file_path: filePath } };
+      const before = runHook("pre-tool-use", { ...read, hook_event_name: "PreToolUse" });
+      const after = runHook("post-tool-use", {
+        ...read,
+        hook_event_name: "PostToolUse",
+        tool_response: { type: "text", file: { filePath, content, numLines: 3, startLine: 1, totalLines: 3 } },
+      });
+      const shown = JSON.stringify(after?.hookSpecificOutput?.updatedToolOutput ?? "");
+      return (
+        before?.continue !== false && before?.hookSpecificOutput?.permissionDecision === undefined && shown.includes("SECRETGATE_") && !shown.includes(raw)
+      );
+    };
+    if (sensitiveRead("toolu_verify_env", join(tmpHome, ".env"), verifyEnvFile(), VERIFY_ENV_VALUE)) {
+      io.stdout("  ✓ reading .env runs, every value in it masked before the model sees it\n");
     } else {
-      io.stdout("  ✗ sensitive-path deny FAILED — a key file could reach the model\n");
+      io.stdout("  ✗ .env masking FAILED — a value from .env could reach the model\n");
+      ok = false;
+    }
+    if (sensitiveRead("toolu_verify_key", "~/.ssh/id_rsa", verifyKey(), VERIFY_KEY_BODY)) {
+      io.stdout("  ✓ reading a sensitive path (~/.ssh/id_rsa) runs, its content masked before the model sees it\n");
+    } else {
+      io.stdout("  ✗ sensitive-path masking FAILED — a key file could reach the model\n");
+      ok = false;
+    }
+    // In bypassPermissions mode a Bash call is rewritten so its output goes
+    // through `secretgate mask-stream` in its own shell; the rewrite is run.
+    const bash = runHook("pre-tool-use", {
+      hook_event_name: "PreToolUse",
+      session_id: "secretgate-verify",
+      tool_use_id: "toolu_verify_bash",
+      cwd: tmpHome,
+      permission_mode: "bypassPermissions",
+      tool_name: "Bash",
+      tool_input: { command: `printf '%s\\n' '${fake}'; exit 3` },
+    });
+    const wrappedCommand = bash?.hookSpecificOutput?.updatedInput?.command;
+    let bashOk = false;
+    if (bash?.hookSpecificOutput?.permissionDecision === undefined && typeof wrappedCommand === "string" && wrappedCommand.includes("mask-stream")) {
+      const shell = ["/bin/bash", "/usr/bin/bash", "/bin/zsh"].find((p) => existsSync(p));
+      if (!shell) bashOk = true;
+      else {
+        const ran = spawnSync(shell, ["-c", wrappedCommand], { cwd: tmpHome, env, encoding: "utf8", timeout: 30_000 });
+        bashOk = ran.status === 3 && ran.stdout.includes("SECRETGATE_") && !`${ran.stdout}${ran.stderr}`.includes(fake);
+      }
+    }
+    if (bashOk) {
+      io.stdout("  ✓ a Bash call's output (a failed one too) is masked in its own shell by `secretgate mask-stream` (bypassPermissions mode)\n");
+    } else {
+      io.stdout("  ✗ Bash output masking FAILED — a secret printed by a failed command could reach the model\n");
       ok = false;
     }
   } catch (err) {
@@ -1183,11 +1327,16 @@ function verifyCodexWiring(io: Io): boolean {
   };
   let ok = true;
   try {
-    const block = runHook("user-prompt-submit", { hook_event_name: "UserPromptSubmit", cwd: tmpHome, prompt: `deploy with ${fake}` });
-    if (block.decision === "block" && !JSON.stringify(block).includes(fake)) {
-      io.stdout("  ✓ codex: a secret pasted in a prompt is blocked (and the raw value is not echoed)\n");
+    const block = runHook("user-prompt-submit", {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "secretgate-verify",
+      cwd: tmpHome,
+      prompt: `deploy with ${fake}`,
+    });
+    if (block.decision === "block" && !JSON.stringify(block).includes(fake) && maskedCopySaved(tmpHome, fake)) {
+      io.stdout("  ✓ codex: a secret pasted in a prompt is held back and its masked copy saved for the resend (the raw value is not echoed)\n");
     } else {
-      io.stdout("  ✗ codex prompt block FAILED — a pasted secret would reach the model\n");
+      io.stdout("  ✗ codex prompt masking FAILED — a pasted secret would reach the model, or its masked copy would not be resent\n");
       ok = false;
     }
     const post = runHook("post-tool-use", {
@@ -1203,18 +1352,28 @@ function verifyCodexWiring(io: Io): boolean {
       io.stdout("  ✗ codex tool-output replacement FAILED — a secret would reach the model\n");
       ok = false;
     }
-    const denied = runHook("pre-tool-use", {
-      hook_event_name: "PreToolUse",
-      cwd: tmpHome,
-      tool_name: "Bash",
-      tool_input: { command: "cat ~/.ssh/id_rsa" },
-    }) as {
-      hookSpecificOutput?: { permissionDecision?: string };
+    // A shell command reading a sensitive file runs (no deny), its output masked.
+    const sensitiveRead = (id: string, command: string, output: string, raw: string): boolean => {
+      const call = { session_id: "secretgate-verify", tool_use_id: id, cwd: tmpHome, tool_name: "Bash", tool_input: { command } };
+      const before = runHook("pre-tool-use", { ...call, hook_event_name: "PreToolUse" }) as {
+        continue?: boolean;
+        hookSpecificOutput?: { permissionDecision?: string };
+      };
+      const after = runHook("post-tool-use", { ...call, hook_event_name: "PostToolUse", tool_response: output });
+      const shown = String(after.reason ?? "");
+      const decision = before.hookSpecificOutput?.permissionDecision;
+      return before.continue !== false && decision !== "deny" && decision !== "ask" && shown.includes("SECRETGATE_") && !shown.includes(raw);
     };
-    if (denied.hookSpecificOutput?.permissionDecision === "deny") {
-      io.stdout("  ✓ codex: a shell command reading a sensitive path (~/.ssh/id_rsa) is denied\n");
+    if (sensitiveRead("call_verify_env", "cat .env", verifyEnvFile(), VERIFY_ENV_VALUE)) {
+      io.stdout("  ✓ codex: `cat .env` runs, every value in its output masked\n");
     } else {
-      io.stdout("  ✗ codex sensitive-path deny FAILED — a key file could reach the model\n");
+      io.stdout("  ✗ codex .env masking FAILED — a value from .env could reach the model\n");
+      ok = false;
+    }
+    if (sensitiveRead("call_verify_key", "cat ~/.ssh/id_rsa", verifyKey(), VERIFY_KEY_BODY)) {
+      io.stdout("  ✓ codex: a shell command reading a sensitive path (~/.ssh/id_rsa) runs, its output masked\n");
+    } else {
+      io.stdout("  ✗ codex sensitive-path masking FAILED — a key file could reach the model\n");
       ok = false;
     }
   } catch (err) {
@@ -1353,6 +1512,13 @@ async function verifyOpencodePlugin(file: string, project: string, io: Io): Prom
       while (readFileSync(history, "utf8").includes(fake) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
       if (readFileSync(history, "utf8").includes(fake)) throw new Error("history scrub failed");
     }
+    // A sensitive read runs (the hook does not throw) and every value in its output is masked.
+    const envRead = { path: join(project, ".env") };
+    await registered["execute.before"]!({ tool: "read", sessionID: "verify", id: "verify_env", input: envRead });
+    const envResult = { content: [{ type: "text", text: verifyEnvFile() }] };
+    await registered["execute.after"]!({ tool: "read", sessionID: "verify", id: "verify_env", status: "completed", input: envRead, result: envResult });
+    const envShown = JSON.stringify(envResult);
+    if (envShown.includes(VERIFY_ENV_VALUE) || !envShown.includes("SECRETGATE_")) throw new Error(".env masking failed");
   } catch (err) {
     io.stderr(`opencode verification failed: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
@@ -1371,7 +1537,7 @@ function verifyOpencodeBundle(io: Io): boolean {
     const env = { ...selfTestEnv(scratch), SECRETGATE_DISABLE: "0", SECRETGATE_NO_HISTORY_SCRUB: historyScrubDisabled() ? "1" : "0" };
     const self = runningInvocation();
     execFileSync(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 30000 });
-    io.stdout(`  ✓ opencode: installed plugin passes prompt, MCP, patch-restore${historyScrubDisabled() ? "" : " and history-scrub"} checks.\n`);
+    io.stdout(`  ✓ opencode: installed plugin passes prompt, MCP, .env masking, patch-restore${historyScrubDisabled() ? "" : " and history-scrub"} checks.\n`);
     return true;
   } catch {
     io.stdout("  ✗ opencode: installed plugin verification failed; reinstall and retry.\n");
@@ -1384,7 +1550,7 @@ function verifyOpencodeBundle(io: Io): boolean {
 // `init` — the one-shot: install for the agents on this machine (or the ones
 // named), then PROVE the protection actually fires end-to-end.
 async function cmdInit(args: string[], io: Io): Promise<number> {
-  const parsed = parseAgentFlags(args, io, false, false);
+  const parsed = parseAgentFlags(args, io, false, false, true);
   if (!parsed) return 2;
   let flags = parsed;
   if (!flags.claudeCode && !flags.codex && !flags.opencode) {
@@ -1606,7 +1772,36 @@ async function cmdScrubHistory(args: string[], io: Io): Promise<number> {
 }
 
 async function cmdUninstall(args: string[], io: Io): Promise<number> {
-  const flags = parseAgentFlags(args, io, true);
+  const purging = args.includes("--purge");
+  const yes = args.includes("--yes");
+  const dryRun = args.includes("--dry-run");
+  const rest = args.filter((a) => a !== "--purge" && a !== "--yes" && a !== "--dry-run");
+  if ((yes || dryRun) && !purging) {
+    io.stderr("--yes and --dry-run go with --purge\n");
+    return 2;
+  }
+  if (purging) {
+    // Every agent, the shell, this project's settings: --rc names one more rc file.
+    const flags = parseAgentFlags([...rest, "--all"], io, true);
+    if (!flags) return 2;
+    const terminal = process.stdin.isTTY === true && process.stderr.isTTY === true;
+    const report = await purge({
+      ...(flags.rc ? { rc: flags.rc } : {}),
+      dryRun,
+      ...(yes ? { confirm: async () => true } : terminal ? { confirm: confirmOnTerminal } : {}),
+      out: (line) => io.stdout(`${line}\n`),
+    });
+    if (dryRun) return 0;
+    for (const e of report.errors) io.stderr(`purge: ${e}\n`);
+    if (report.homeKept && !terminal) io.stdout("purge: no terminal to confirm on: pass --yes to delete the vault too.\n");
+    if (report.remaining.length > 0) {
+      io.stdout("purge: still naming secretgate:\n");
+      for (const line of report.remaining) io.stdout(`  ${line}\n`);
+    } else if (!report.homeKept) io.stdout("purge: nothing of secretgate is left.\n");
+    if (report.brew) io.stdout("purge: the program itself is Homebrew's, and stays: run `brew uninstall secretgate`.\n");
+    return report.errors.length > 0 || report.remaining.length > 0 || report.homeKept ? 1 : 0;
+  }
+  const flags = parseAgentFlags(rest, io, true);
   if (!flags) return 2;
   try {
     if (flags.claudeCode) {
@@ -1643,7 +1838,7 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
       }
     }
   }
-  io.stdout("secretgate: the vault (~/.secretgate) is kept — remove it manually if you want the mappings gone.\n");
+  io.stdout("secretgate: the vault (~/.secretgate) is kept — `secretgate uninstall --purge` removes it, with every other trace.\n");
   return 0;
 }
 
@@ -1752,8 +1947,7 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
     const wired = ccCommands.length;
     const deny: unknown[] = Array.isArray(settings?.permissions?.deny) ? settings.permissions.deny : [];
     const denyRules = deny.filter((d): d is string => typeof d === "string");
-    const denies = denyRules.filter((d) => d.startsWith("Read(")).length;
-    io.stdout(`claude-code ${label}  ${wired > 0 ? `wired (${wired} hooks, ${denies} Read deny rules)` : "not wired"}  ${path}\n`);
+    io.stdout(`claude-code ${label}  ${wired > 0 ? `wired (${wired} hooks)` : "not wired"}  ${path}\n`);
     reportMissingPrograms(ccCommands, `claude-code ${label}  `, io);
     if (wired > 0 && !claudeCodeMatcherCurrent(settings))
       io.stdout(`claude-code ${label}  outdated tool matcher (Glob/LS/NotebookRead/MCP not checked) — run \`secretgate init\` to update\n`);
@@ -1771,16 +1965,17 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
     const retired = retiredRulesToRemove(denyRules, Array.isArray(owned) ? owned.filter((r): r is string => typeof r === "string") : []);
     if (retired.length > 0)
       io.stdout(
-        `claude-code ${label}  ${retired.length} old deny rule(s) (${retired.slice(0, 2).join(", ")}…) block test fixtures — run \`secretgate init\` to remove them\n`,
+        `claude-code ${label}  ${retired.length} old deny rule(s) (${retired.slice(0, 2).join(", ")}…) make Claude Code refuse reads secretgate now masks — run \`secretgate init\` to remove them\n`,
       );
   }
+  io.stdout("claude-code note: @file mentions bypass tool hooks; the prompt hook checks every @path instead (sensitive files and scope).\n");
   io.stdout(
-    "claude-code note: @file mentions bypass tool hooks; the prompt hook checks every @path instead (sensitive files and scope), backed by the Read deny rules.\n",
+    "claude-code note: a Bash call's output is masked in its own shell (`secretgate mask-stream`) in bypassPermissions mode only; elsewhere a FAILED call that prints a secret is reported, the turn goes on, and the transcript is masked afterwards.\n",
   );
 
   // project policy (one read, also used for the engines line below)
   const cfg = loadConfig(process.cwd());
-  if (cfg.error) io.stdout(`project   !! ${cfg.error.file} is invalid (${cfg.error.message}) — tool calls are refused until it is fixed\n`);
+  if (cfg.error) io.stdout(`project   !! ${cfg.error.file} is invalid (${cfg.error.message}) — tool output is masked as sensitive until it is fixed\n`);
   for (const s of cfg.scopes)
     io.stdout(
       `scope     active from ${s.file}: allow ${s.allow ? s.allow.join(", ") : "(all)"}${s.deny?.length ? `; deny ${s.deny.join(", ")}` : ""}; bash ${s.bash}${here.disabled && !here.includesScope ? " (still enforced while disabled)" : here.includesScope ? " — LIFTED by the current pause" : ""}\n`,
@@ -1813,7 +2008,11 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
   const shell = loginShell();
   const rc = args[0] === "--rc" ? args[1] : shell && rcPath(shell);
   try {
-    io.stdout(rc && shellWired(rc) ? `shell     paste firewall wired in ${rc}\n` : "shell     not wired (secretgate init --shell)\n");
+    io.stdout(
+      rc && shellWired(rc)
+        ? `shell     paste firewall wired in ${rc}\n`
+        : "shell     not wired: a held-back prompt waits for a typed `go` (secretgate install --shell)\n",
+    );
   } catch {
     io.stdout(`shell     could not inspect ${rc} — check rc permissions and secretgate shell markers\n`);
   }
@@ -1894,6 +2093,7 @@ const commands: Record<string, Command> = {
   uninstall: cmdUninstall,
   status: cmdStatus,
   "scrub-history": cmdScrubHistory,
+  "mask-stream": async (args, io) => (await import("./mask-stream.js")).cmdMaskStream(args, io),
   verifier: async (args, io) => (await import("./verifier/cli.js")).cmdVerifier(args, io),
   // Internal: the verifier's child process (src/verifier/child.ts).
   "__verifier-job": async (_args, io) => (await import("./verifier/job.js")).cmdVerifierJob(() => readIoStdin(io), io.stdout),

@@ -312,8 +312,8 @@ for (const d of diffs) {
 }
 const answered = ["claude-code", "codex", "opencode", "cli"]
   .flatMap((n) => results.base[n].steps)
-  .filter((s) => (s.stdout ?? s.event ?? "").includes("SECRETGATE_") || /"decision"|permissionDecision|continue|withheld/.test(s.stdout ?? "")).length;
-console.log(`option-off: ${answered} of the base's steps redact, block, deny, ask or stop`);
+  .filter((s) => (s.stdout ?? s.event ?? "").includes("SECRETGATE_") || /"decision"|systemMessage|withheld/.test(s.stdout ?? "")).length;
+console.log(`option-off: ${answered} of the base's steps redact, withhold, hold a prompt back or warn`);
 console.log(
   `option-off: ${steps} steps compared (Claude Code, Codex, OpenCode, CLI) against ${baseRef}: ${bad.length} unexpected difference(s), ${diffs.length - bad.length} intended`,
 );
