@@ -135,6 +135,8 @@ export interface ScrubResult {
   partial: boolean;
   /** vault entries this pass masked with */
   known: number;
+  /** bytes of the file detection has gone over from its start, this pass and the ones before */
+  detected?: number;
   /** vault: secretgate's vault could not be read (its key missing or wrong), so nothing was masked */
   error?: "vault";
 }
@@ -164,6 +166,17 @@ export interface ScrubState {
   last?: { at: string; secrets: number };
   /** occurrences masked by every pass so far */
   total?: number;
+  /** the last sweep over every Claude Code transcript that went to its end (see history/sweep.ts) */
+  sweep?: SweepRecord;
+}
+
+export interface SweepRecord {
+  at: string;
+  /** the transcripts' bytes, and how many there were */
+  bytes: number;
+  files: number;
+  /** occurrences it masked */
+  secrets: number;
 }
 
 /** Values shorter than this are not searched for: too many false hits. */
@@ -249,6 +262,13 @@ export function recordScrubPass(secrets: number, path = scrubStatePath()): void 
   writeScrubState(path, (state) => {
     state.last = { at: new Date().toISOString(), secrets };
     state.total = (state.total ?? 0) + secrets;
+  });
+}
+
+/** Note a sweep that went to its end, for `status`. */
+export function recordSweep(sweep: Omit<SweepRecord, "at">, path = scrubStatePath()): void {
+  writeScrubState(path, (state) => {
+    state.sweep = { at: new Date().toISOString(), ...sweep };
   });
 }
 
@@ -1283,6 +1303,7 @@ function* detectOpen(
   });
   out.lines = detection.units;
   out.partial = detection.partial;
+  out.detected = detection.cursor;
   return { ...file, st: { dev: st.dev, ino: st.ino }, buf, prev, verified, cursor: detection.cursor, result: out, moved: false, found };
 }
 

@@ -9524,6 +9524,7 @@ function* detectOpen(file, state, vault, opts, deadline, out) {
   });
   out.lines = detection.units;
   out.partial = detection.partial;
+  out.detected = detection.cursor;
   return { ...file, st: { dev: st.dev, ino: st.ino }, buf, prev, verified, cursor: detection.cursor, result: out, moved: false, found };
 }
 function* maskOpen(file, all, opts) {
@@ -9877,8 +9878,7 @@ function isStale(path, mtimeMs) {
   }
   return true;
 }
-function tryLock(home) {
-  const path = lockPath(home);
+function tryLock(home, path = lockPath(home)) {
   openScrubDir(home);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -9906,8 +9906,7 @@ function tryLock(home) {
   }
   return void 0;
 }
-function unlock(fd, home) {
-  const path = lockPath(home);
+function unlock(fd, home, path = lockPath(home)) {
   heldLocks.delete(path);
   const ours = stillAt(path, fd);
   closeSync4(fd);
@@ -9916,10 +9915,10 @@ function unlock(fd, home) {
   } catch {
   }
 }
-function touchLock(home) {
+function touchLock(home, path = lockPath(home)) {
   try {
     const now = /* @__PURE__ */ new Date();
-    lutimesSync(lockPath(home), now, now);
+    lutimesSync(path, now, now);
   } catch {
   }
 }
@@ -10164,25 +10163,28 @@ function* ticking(steps, tick) {
 }
 var GROUP_BYTES = 64 * 1024 * 1024;
 var GROUP_FILES = 64;
+var sizeOf = (path) => {
+  try {
+    return statSync7(path).size;
+  } catch {
+    return 0;
+  }
+};
 function groupsOf(targets) {
   const groups = [];
   let group = [];
   let bytes = 0;
   for (const t of targets) {
-    let size = 0;
-    try {
-      size = statSync7(t.path).size;
-    } catch {
-    }
+    const size = sizeOf(t.path);
     if (group.length > 0 && (group.length >= GROUP_FILES || bytes + size > GROUP_BYTES)) {
-      groups.push(group);
+      groups.push({ files: group, bytes });
       group = [];
       bytes = 0;
     }
     group.push(t);
     bytes += size;
   }
-  if (group.length > 0) groups.push(group);
+  if (group.length > 0) groups.push({ files: group, bytes });
   return groups;
 }
 function* passOver(targets, opts, deadlines, sliced, home) {
@@ -10211,10 +10213,14 @@ function* passOver(targets, opts, deadlines, sliced, home) {
   );
   const groups = groupsOf(targets);
   const byGroup = [];
+  const total = groups.reduce((n, g) => n + g.bytes, 0);
+  let done = 0;
   for (const group of groups) {
-    const results2 = yield* run(group, opts.full);
+    const results2 = yield* run(group.files, opts.full);
     byGroup.push(results2);
     if (results2.some((r) => r.error === "vault")) break;
+    done += group.bytes;
+    opts.onProgress?.(done, total);
   }
   const knownAt = (results2) => results2.reduce((n, r) => r.status === "scanned" ? Math.max(n, r.known) : n, -1);
   const last = byGroup.length > 0 ? knownAt(byGroup.at(-1)) : -1;
@@ -10222,7 +10228,7 @@ function* passOver(targets, opts, deadlines, sliced, home) {
     for (let g = 0; g < byGroup.length - 1; g++) {
       const known = knownAt(byGroup[g]);
       if (known < 0 || known >= last) continue;
-      const again = yield* run(groups[g], false);
+      const again = yield* run(groups[g].files, false);
       byGroup[g] = byGroup[g].map((r, i) => {
         const a = again[i];
         if (r.status !== "scanned") return r;
@@ -10327,6 +10333,7 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   }
   return { status: "done", results: all };
 }
+var AUTO_PASS_FLAG = "--auto";
 
 // src/hooks/policy.ts
 import { basename as basename7, relative as relative5, resolve as resolve8 } from "path";
@@ -11396,7 +11403,7 @@ var SecretgatePlugin = {
         inProcess(job);
       };
       try {
-        const child = spawn2(scrubber.file, [...scrubber.args, "scrub-history", "--background"], {
+        const child = spawn2(scrubber.file, [...scrubber.args, "scrub-history", AUTO_PASS_FLAG], {
           cwd,
           env: job.env,
           detached: true,

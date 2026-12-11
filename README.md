@@ -190,14 +190,14 @@ asked:
 | Agent | File | Pass started by |
 |---|---|---|
 | Claude Code | `history.jsonl` in `CLAUDE_CONFIG_DIR` (default `~/.claude`) | prompt hook and Stop hook (Claude Code itself never saves a blocked or masked prompt raw) |
-| Claude Code | the session transcript, `projects/<project>/<session>.jsonl` in `CLAUDE_CONFIG_DIR`: Claude Code 2.1.345 copies every prompt into it (a `queue-operation` record) **before** the prompt hook runs, even one the hook then blocks (`claude -p "<prompt>"` included) | prompt hook and Stop hook, which queue that session's transcript for the pass; `scrub-history` and `init` go over every transcript, subagents' (`<session>/subagents/agent-*.jsonl`) included |
+| Claude Code | the session transcript, `projects/<project>/<session>.jsonl` in `CLAUDE_CONFIG_DIR`: Claude Code 2.1.345 copies every prompt into it (a `queue-operation` record) **before** the prompt hook runs, even one the hook then blocks (`claude -p "<prompt>"` included) | prompt hook and Stop hook, which queue that session's transcript for the pass; `scrub-history` and `init` go over every transcript, subagents' (`<session>/subagents/agent-*.jsonl`) included (past 64 MiB of transcripts, `init` leaves them to a [background sweep](#the-transcript-sweep)) |
 | Codex | `$CODEX_HOME/history.jsonl` (default `~/.codex`) | prompt hook and Stop hook |
 | OpenCode | `prompt-history.jsonl` and `prompt-stash.jsonl` in `$XDG_STATE_HOME/opencode` (default `~/.local/state`) | plugin, just after each prompt and when the session goes idle |
 | OpenCode | its log, `*.log` in `$XDG_DATA_HOME/opencode/log` (default `~/.local/share`): OpenCode 2.5.1 logs its command line there, so `opencode run "<prompt>"` leaves the prompt as typed (non-JSON lines, masked as text) | every background pass (the newest log); `scrub-history` and `init` go over every log |
 
 The hooks never do the work themselves: once the prompt hook has decided (or
-at Stop), it starts one detached background `secretgate scrub-history
---background` and answers at once, so a prompt waits no longer than without
+at Stop), it starts one detached background pass (`secretgate scrub-history
+--auto`, an internal option) and answers at once, so a prompt waits no longer than without
 it (measured: within 1 ms of the baseline with a 3 MB history). That pass
 covers every agent's files. The OpenCode plugin starts the same pass with the
 program `init` pinned and wrote into the installed plugin; a plugin without
@@ -230,13 +230,16 @@ content blocks, which the API verifies when the session is resumed: their
 session's transcript only once its prompt hook has returned (under `-p` at
 least), so the scrubber waits for a queued transcript that does not exist yet,
 ten seconds at most. Cost, measured on synthetic transcripts (records shaped
-like 2.1.345's, tool results filled with source code): detection reads about 2
-MB/s, so `init` or `scrub-history` over 60 MB of transcripts takes about 27 s.
+like 2.1.345's, tool results filled with source code) on an Apple M-series
+machine: detection reads about 11 MB/s, twice what it read before the
+detector looked for its rules' keywords in one pass over the text (a change a
+differential test over the test fixtures and 50 MB of transcripts shows
+alters no finding); transcripts dense with code and tool output read slower.
 The background pass gives detection 10 s per run and goes on from where it
 stopped at the next prompt or Stop, while every value the vault already knows
 (what the prompt hook just masked) is masked across the whole file in that same
-first run: a 20 MB transcript took 9 s the first time, then about 0.1 s per
-pass (only what was appended is detected). The hooks themselves only write a
+first run; after that, a pass takes about 0.1 s (only what was appended is
+detected). The hooks themselves only write a
 queue entry and start the pass (40–50 ms for the whole hook process).
 
 How it masks: the file is never rewritten, renamed or truncated. Each
@@ -342,11 +345,56 @@ An explicit `scrub-history` always runs, and says so when secretgate is paused.
 secretgate scrub-history --dry-run     # what would change, per file
 secretgate scrub-history               # every agent, no time limit
 secretgate scrub-history --codex       # one agent
+secretgate scrub-history --background  # the same, in a low-priority background process
 ```
 
 `secretgate status` shows when the last pass ran and how many occurrences it
 masked. Recalling a scrubbed prompt with the up arrow brings back its masked
 form, `*` where the secret was.
+
+### The transcript sweep
+
+Claude Code transcripts add up: gigabytes, on a machine that has used it for
+a while, which would keep `init` busy for an hour. So `init` does the small,
+fast part itself (every prompt history, OpenCode's logs, and the transcripts
+when they weigh 64 MiB at most) and leaves the rest to a background sweep: it
+records a marker (`~/.secretgate/scrub/sweep.json`), starts one detached
+sweeper, says so in one line and returns:
+
+```
+history: 8.7 GB of Claude Code transcripts are being scrubbed in the background; `secretgate status` shows progress.
+```
+
+The sweeper runs at the lowest priority the system offers (`nice` 19; the idle
+priority class on Windows) and works in units of about a second: it takes the
+scrub lock for a unit, then lets go of it, and before each unit it goes over
+what the hooks queued meanwhile, so a secret typed in Codex while the sweep
+runs is still masked within a second or so. Each unit records how far it got (per
+file in `scrub-state.json`, and the last transcript done in the marker), so a
+sweeper stopped by sleep, a logout or a crash goes on from there: the next
+hook, the OpenCode plugin or `init` starts it again whenever the marker is
+there and no sweeper is at work (one at a time: it holds
+`~/.secretgate/scrub/sweeper`, a lock with the scrub lock's rules). A value a
+later transcript shows to be secret is masked in the earlier ones too, in a
+last, incremental round. Once done, the sweeper removes the marker.
+Measured on an Apple M-series machine with 1 GB of synthetic transcripts:
+`init` returned in 0.4 s, the sweep went over everything in about two minutes
+(8 MB/s, the last round included), and a secret typed in Codex meanwhile was
+masked 0.6 to 1.1 s after its prompt hook ran.
+`secretgate status` shows a sweep pending or running, how far it got, and when
+the last one completed:
+
+```
+history   transcript sweep running: 1.2 GB of 8.7 GB (14%), 3 secret occurrence(s) masked so far
+history   last full transcript sweep completed 2026-12-11T13:02:41.118Z: 4120 transcript(s), 8.7 GB, 12 secret occurrence(s) masked
+```
+
+`secretgate scrub-history --background` asks for the same pass as
+`scrub-history` (the prompt histories and logs first, then the transcripts)
+and returns at once; `scrub-history` itself still runs in the foreground, and
+over more than 64 MiB of transcripts says how far it got on stderr every ten
+seconds. A full `scrub-history` that goes to its end also ends a pending
+sweep.
 
 ## Paste firewall (`secretgate run`)
 
@@ -606,7 +654,7 @@ secretgate uninstall  (same flags — removes exactly what install added)
 secretgate status     doctor: wiring, engines, vault health, limitations
 secretgate scan       <file|dir|-> [--json] [--exclude <glob>] [--no-gitleaks]   exit 1 on findings
 secretgate pipe       stdin -> stdout, secrets redacted
-secretgate scrub-history  [--claude-code|--codex|--opencode|--all] [--dry-run]   mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs, in place
+secretgate scrub-history  [--claude-code|--codex|--opencode|--all] [--dry-run | --background]   mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs, in place (--background: in a low-priority background process; `status` shows progress)
 secretgate allow      [<value> | - | --placeholder SECRETGATE_…] | --rule <id> | --path <glob>   no value: hidden prompt
 secretgate trust      [--revoke]   let the hooks honor this repo's .secretgate.json allowlist
 secretgate scope      [check <path…>]   show the project scope / exit 1 if a path is outside it

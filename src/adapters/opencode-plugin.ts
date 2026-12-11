@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
-import { historyScrubDisabled, scrubHistoryAsync } from "../history/agents.js";
+import { AUTO_PASS_FLAG, historyScrubDisabled, scrubHistoryAsync } from "../history/agents.js";
 import { preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
@@ -429,7 +429,7 @@ const SecretgatePlugin = {
         inProcess(job);
       };
       try {
-        const child = spawn(scrubber.file, [...scrubber.args, "scrub-history", "--background"], {
+        const child = spawn(scrubber.file, [...scrubber.args, "scrub-history", AUTO_PASS_FLAG], {
           cwd,
           env: job.env,
           detached: true,

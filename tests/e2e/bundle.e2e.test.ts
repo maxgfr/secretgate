@@ -171,6 +171,34 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(r.stdout).not.toMatch(/ghp_[A-Za-z0-9]{36}/);
   });
 
+  it("init past the transcript threshold returns at once; a detached low-priority sweeper masks them, then says so in status", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const projects = join(home, ".claude", "projects", "-tmp-project");
+    mkdirSync(projects, { recursive: true });
+    env.CLAUDE_CONFIG_DIR = join(home, ".claude");
+    delete env.SECRETGATE_NO_HISTORY_SCRUB;
+    env.SECRETGATE_SWEEP_SYNC_BYTES = "1000";
+    const record = (text: string) => `${JSON.stringify({ type: "queue-operation", operation: "enqueue", sessionId: "s", content: text })}\n`;
+    const transcripts = [1, 2, 3].map((n) => {
+      const path = join(projects, `s${n}.jsonl`);
+      writeFileSync(path, record(`Token ${FAKE.githubPat} deploy`) + record("x".repeat(2000)));
+      return path;
+    });
+    const r = await runBundle(["init", "--claude-code"]);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/history: \d+ KB of Claude Code transcripts are being scrubbed in the background; `secretgate status` shows progress\./);
+    const marker = join(home, ".secretgate", "scrub", "sweep.json");
+    const until = Date.now() + 30_000;
+    while ((existsSync(marker) || transcripts.some((p) => readFileSync(p, "utf8").includes(FAKE.githubPat))) && Date.now() < until)
+      await new Promise((res) => setTimeout(res, 100));
+    for (const p of transcripts) expect(readFileSync(p, "utf8")).not.toContain(FAKE.githubPat);
+    expect(existsSync(marker)).toBe(false);
+    const status = await runBundle(["status"]);
+    expect(status.stdout).toMatch(/history {3}last full transcript sweep completed \S+: 3 transcript\(s\), \d+ KB, 3 secret occurrence\(s\) masked/);
+    // The sweeper let go of its lock as it left.
+    expect(existsSync(join(home, ".secretgate", "scrub", "sweeper"))).toBe(false);
+  }, 60_000);
+
   it.each([
     ["SECRETGATE_DISABLE=1", { SECRETGATE_DISABLE: "1" }, "secretgate is paused"],
     ["SECRETGATE_NO_HISTORY_SCRUB=1", { SECRETGATE_NO_HISTORY_SCRUB: "1" }, "SECRETGATE_NO_HISTORY_SCRUB is set"],
@@ -209,7 +237,7 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(scrub.stderr).toBe(
       "secretgate: history not scrubbed: the secretgate vault cannot be read (vault.key missing or not the one it was written with).\n",
     );
-    const background = await runBundle(["scrub-history", "--background"]);
+    const background = await runBundle(["scrub-history", "--auto"]);
     expect([background.code, background.stdout, background.stderr]).toEqual([0, "", ""]);
     for (const out of [init.stdout, init.stderr, scrub.stdout, scrub.stderr]) expect(out).not.toMatch(/^\s+at /m);
   });

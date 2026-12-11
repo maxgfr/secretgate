@@ -4427,8 +4427,8 @@ __export(hook_exports, {
   verifyStrings: () => verifyStrings
 });
 import { createHash as createHash8 } from "crypto";
-import { appendFileSync as appendFileSync2, lstatSync as lstatSync4, mkdirSync as mkdirSync11, opendirSync, readFileSync as readFileSync11, renameSync as renameSync6, rmSync as rmSync6, unlinkSync as unlinkSync4 } from "fs";
-import { basename as basename8, dirname as dirname9, join as join15 } from "path";
+import { appendFileSync as appendFileSync2, lstatSync as lstatSync5, mkdirSync as mkdirSync11, opendirSync, readFileSync as readFileSync11, renameSync as renameSync6, rmSync as rmSync6, unlinkSync as unlinkSync5 } from "fs";
+import { basename as basename8, dirname as dirname9, join as join16 } from "path";
 function setVerifierClock(c) {
   clock = c ?? realClock;
 }
@@ -4490,7 +4490,7 @@ function verifyStrings(seen, o) {
 function pruneHandled(now = Date.now()) {
   const dir = handledDir();
   try {
-    const st = lstatSync4(dir);
+    const st = lstatSync5(dir);
     if (!st.isDirectory()) return;
   } catch {
     return;
@@ -4502,12 +4502,12 @@ function pruneHandled(now = Date.now()) {
       const entry = handle.readSync();
       if (entry === null) break;
       if (!RECORD_NAME.test(entry.name)) continue;
-      const file = join15(dir, entry.name);
+      const file = join16(dir, entry.name);
       if (dirname9(file) !== dir) continue;
       try {
-        const st = lstatSync4(file);
+        const st = lstatSync5(file);
         if (!(st.isFile() || st.isSymbolicLink())) continue;
-        if (now - st.mtimeMs > HANDLED_MAX_AGE_MS) unlinkSync4(file);
+        if (now - st.mtimeMs > HANDLED_MAX_AGE_MS) unlinkSync5(file);
       } catch {
       }
     }
@@ -4570,11 +4570,11 @@ var init_hook = __esm({
     };
     isHigh = (c) => c >= 55296 && c <= 56319;
     isLow = (c) => c >= 56320 && c <= 57343;
-    handledDir = () => join15(defaultVaultHome(), "verifier-batch");
+    handledDir = () => join16(defaultVaultHome(), "verifier-batch");
     sessionFile = (session) => {
       if (typeof session !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(session)) return void 0;
       const dir = handledDir();
-      const file = join15(dir, session);
+      const file = join16(dir, session);
       return dirname9(file) === dir && basename8(file) === session ? file : void 0;
     };
     digest2 = (s) => createHash8("sha256").update(s).digest("hex");
@@ -4587,16 +4587,16 @@ var init_hook = __esm({
 // src/verifier/assets.ts
 import { createHash as createHash10 } from "crypto";
 import { mkdirSync as mkdirSync15, readFileSync as readFileSync18, statSync as statSync8 } from "fs";
-import { join as join20 } from "path";
+import { join as join21 } from "path";
 function assetDir() {
-  return join20(defaultVaultHome(), "verifier", `${MODEL_NAME}-${MODEL_COMMIT.slice(0, 12)}`);
+  return join21(defaultVaultHome(), "verifier", `${MODEL_NAME}-${MODEL_COMMIT.slice(0, 12)}`);
 }
 function matchesPin(file, bytes) {
   const pin = pinOf(file);
   return bytes.length === pin.bytes && sha2563(bytes) === pin.sha256;
 }
 function readAsset(file, dir = assetDir()) {
-  const path = join20(dir, file);
+  const path = join21(dir, file);
   const st = statSync8(path, { throwIfNoEntry: false });
   if (st === void 0 || !st.isFile()) return { state: "missing" };
   if (st.size !== pinOf(file).bytes) return { state: "mismatch" };
@@ -4626,7 +4626,7 @@ async function fetchAssets(log, fetcher = globalThis.fetch, dir = assetDir()) {
       if (bytes.length !== pin.bytes) throw new Error(`${bytes.length} bytes, expected ${pin.bytes}`);
       const got = sha2563(bytes);
       if (got !== pin.sha256) throw new Error(`sha256 ${got}, expected ${pin.sha256}`);
-      writeFileAtomic(join20(dir, pin.file), bytes, 420);
+      writeFileAtomic(join21(dir, pin.file), bytes, 420);
       log(`${pin.file}: downloaded, ${pin.bytes} bytes, sha256 verified`);
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err);
@@ -10125,7 +10125,7 @@ __export(cli_exports, {
   writeVerifierConfig: () => writeVerifierConfig
 });
 import { mkdirSync as mkdirSync16, readFileSync as readFileSync19 } from "fs";
-import { join as join21 } from "path";
+import { join as join22 } from "path";
 function statusLine(cfg) {
   if (cfg.invalid) return `verifier  !! the "verifier" entry of config.json is invalid (${cfg.invalid}) \u2014 the verifier is OFF
 `;
@@ -10152,7 +10152,7 @@ function tryLoad(preset) {
   }
 }
 function configPath() {
-  return join21(defaultVaultHome(), "config.json");
+  return join22(defaultVaultHome(), "config.json");
 }
 function writeVerifierConfig(value) {
   const path = configPath();
@@ -10340,9 +10340,9 @@ var init_job = __esm({
 // src/cli.ts
 init_config2();
 import { execFileSync as execFileSync2 } from "child_process";
-import { copyFileSync as copyFileSync5, existsSync as existsSync12, mkdirSync as mkdirSync17, mkdtempSync as mkdtempSync2, readFileSync as readFileSync20, readdirSync as readdirSync5, realpathSync as realpathSync7, rmSync as rmSync10, statSync as statSync9, writeFileSync as writeFileSync2 } from "fs";
-import { homedir as homedir11, tmpdir as tmpdir3 } from "os";
-import { delimiter as delimiter3, dirname as dirname16, isAbsolute as isAbsolute7, join as join22, relative as relative7, resolve as resolve12 } from "path";
+import { copyFileSync as copyFileSync5, existsSync as existsSync13, mkdirSync as mkdirSync17, mkdtempSync as mkdtempSync2, readFileSync as readFileSync20, readdirSync as readdirSync5, realpathSync as realpathSync7, rmSync as rmSync10, statSync as statSync9, writeFileSync as writeFileSync2 } from "fs";
+import { homedir as homedir12, tmpdir as tmpdir3 } from "os";
+import { delimiter as delimiter3, dirname as dirname16, isAbsolute as isAbsolute7, join as join23, relative as relative7, resolve as resolve12 } from "path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL as pathToFileURL2 } from "url";
 
 // src/install/shell.ts
@@ -16427,6 +16427,11 @@ function recordScrubPass(secrets, path = scrubStatePath()) {
     state.total = (state.total ?? 0) + secrets;
   });
 }
+function recordSweep(sweep2, path = scrubStatePath()) {
+  writeScrubState(path, (state) => {
+    state.sweep = { at: (/* @__PURE__ */ new Date()).toISOString(), ...sweep2 };
+  });
+}
 function readRange(fd, start, end) {
   const out = Buffer.alloc(Math.max(0, end - start));
   for (let at = 0; at < out.length; ) {
@@ -17187,6 +17192,7 @@ function* detectOpen(file, state, vault, opts, deadline, out) {
   });
   out.lines = detection.units;
   out.partial = detection.partial;
+  out.detected = detection.cursor;
   return { ...file, st: { dev: st.dev, ino: st.ino }, buf, prev, verified, cursor: detection.cursor, result: out, moved: false, found };
 }
 function* maskOpen(file, all, opts) {
@@ -17541,8 +17547,7 @@ function isStale(path, mtimeMs) {
   }
   return true;
 }
-function tryLock(home) {
-  const path = lockPath(home);
+function tryLock(home, path = lockPath(home)) {
   openScrubDir(home);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -17570,8 +17575,7 @@ function tryLock(home) {
   }
   return void 0;
 }
-function unlock(fd, home) {
-  const path = lockPath(home);
+function unlock(fd, home, path = lockPath(home)) {
   heldLocks.delete(path);
   const ours3 = stillAt(path, fd);
   closeSync5(fd);
@@ -17580,11 +17584,20 @@ function unlock(fd, home) {
   } catch {
   }
 }
-function touchLock(home) {
+function touchLock(home, path = lockPath(home)) {
   try {
     const now = /* @__PURE__ */ new Date();
-    lutimesSync(lockPath(home), now, now);
+    lutimesSync(path, now, now);
   } catch {
+  }
+}
+function lockHeld(path) {
+  try {
+    const st = lstatSync3(path);
+    if (st.isSymbolicLink()) return false;
+    return !isStale(path, st.mtimeMs);
+  } catch {
+    return false;
   }
 }
 function stillAt(path, fd) {
@@ -17828,25 +17841,28 @@ function* ticking(steps, tick) {
 }
 var GROUP_BYTES = 64 * 1024 * 1024;
 var GROUP_FILES = 64;
+var sizeOf = (path) => {
+  try {
+    return statSync7(path).size;
+  } catch {
+    return 0;
+  }
+};
 function groupsOf(targets) {
   const groups = [];
   let group = [];
   let bytes = 0;
   for (const t of targets) {
-    let size = 0;
-    try {
-      size = statSync7(t.path).size;
-    } catch {
-    }
+    const size = sizeOf(t.path);
     if (group.length > 0 && (group.length >= GROUP_FILES || bytes + size > GROUP_BYTES)) {
-      groups.push(group);
+      groups.push({ files: group, bytes });
       group = [];
       bytes = 0;
     }
     group.push(t);
     bytes += size;
   }
-  if (group.length > 0) groups.push(group);
+  if (group.length > 0) groups.push({ files: group, bytes });
   return groups;
 }
 function* passOver(targets, opts, deadlines, sliced, home) {
@@ -17875,10 +17891,14 @@ function* passOver(targets, opts, deadlines, sliced, home) {
   );
   const groups = groupsOf(targets);
   const byGroup = [];
+  const total = groups.reduce((n, g) => n + g.bytes, 0);
+  let done = 0;
   for (const group of groups) {
-    const results2 = yield* run2(group, opts.full);
+    const results2 = yield* run2(group.files, opts.full);
     byGroup.push(results2);
     if (results2.some((r) => r.error === "vault")) break;
+    done += group.bytes;
+    opts.onProgress?.(done, total);
   }
   const knownAt = (results2) => results2.reduce((n, r) => r.status === "scanned" ? Math.max(n, r.known) : n, -1);
   const last = byGroup.length > 0 ? knownAt(byGroup.at(-1)) : -1;
@@ -17886,7 +17906,7 @@ function* passOver(targets, opts, deadlines, sliced, home) {
     for (let g = 0; g < byGroup.length - 1; g++) {
       const known = knownAt(byGroup[g]);
       if (known < 0 || known >= last) continue;
-      const again = yield* run2(groups[g], false);
+      const again = yield* run2(groups[g].files, false);
       byGroup[g] = byGroup[g].map((r, i) => {
         const a = again[i];
         if (r.status !== "scanned") return r;
@@ -17994,9 +18014,10 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   }
   return { status: "done", results: all };
 }
+var AUTO_PASS_FLAG = "--auto";
 var spawnDetached = (cwd, env) => {
   const self = childInvocation();
-  const child = spawn2(self.file, [...self.args, "scrub-history", "--background"], {
+  const child = spawn2(self.file, [...self.args, "scrub-history", AUTO_PASS_FLAG], {
     ...cwd && existsSync5(cwd) ? { cwd } : {},
     env,
     detached: true,
@@ -18032,23 +18053,398 @@ function agentsOfCommand(command) {
   return [...HISTORY_AGENTS];
 }
 
+// src/history/sweep.ts
+init_config2();
+init_fs_atomic();
+init_self();
+init_vault();
+import { spawn as spawn3 } from "child_process";
+import { closeSync as closeSync6, existsSync as existsSync6, constants as fsConstants2, fstatSync as fstatSync4, lstatSync as lstatSync4, openSync as openSync6, readSync as readSync3, unlinkSync as unlinkSync3 } from "fs";
+import { homedir as homedir9, constants as osConstants, setPriority } from "os";
+import { join as join12 } from "path";
+var SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
+var SWEEP_FLAG = "--sweep";
+function sweepSyncBytes(env = process.env) {
+  const raw = (env.SECRETGATE_SWEEP_SYNC_BYTES ?? "").trim();
+  return /^\d+$/.test(raw) ? Number(raw) : SWEEP_SYNC_BYTES;
+}
+var UNIT_MS = 1e3;
+var UNIT_START_BYTES = 1024 * 1024;
+var UNIT_MIN_BYTES = 64 * 1024;
+var UNIT_MAX_BYTES = 64 * 1024 * 1024;
+var UNIT_FILES = 64;
+var MAX_STALL = 16;
+var UNIT_GAP_MS = 100;
+var LOCK_POLL_MS = 100;
+var MARKER_MAX_BYTES = 1024 * 1024;
+var NOFOLLOW2 = fsConstants2.O_NOFOLLOW ?? 0;
+var sleeper3 = new Int32Array(new SharedArrayBuffer(4));
+var sleep = (ms) => Atomics.wait(sleeper3, 0, 0, ms);
+var sweepMarkerPath = (home = defaultVaultHome()) => join12(scrubLockDir(home), "sweep.json");
+var sweeperLockPath = (home = defaultVaultHome()) => join12(scrubLockDir(home), "sweeper");
+var isAgent = (a) => a === "claude-code" || a === "codex" || a === "opencode";
+var num = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+function readSweepMarker(home = defaultVaultHome()) {
+  const path = sweepMarkerPath(home);
+  let fd;
+  try {
+    if (lstatSync4(scrubLockDir(home)).isSymbolicLink()) return void 0;
+    fd = openSync6(path, fsConstants2.O_RDONLY | NOFOLLOW2);
+  } catch {
+    return void 0;
+  }
+  try {
+    const st = fstatSync4(fd);
+    if (!st.isFile() || st.size > MARKER_MAX_BYTES) return void 0;
+    const buf = Buffer.alloc(st.size);
+    let at = 0;
+    while (at < buf.length) {
+      const n = readSync3(fd, buf, at, buf.length - at, at);
+      if (n === 0) break;
+      at += n;
+    }
+    const m = JSON.parse(buf.toString("utf8", 0, at));
+    if (m?.version !== 1 || typeof m.requestedAt !== "string" || typeof m.claudeConfigDir !== "string") return void 0;
+    const str3 = (v) => typeof v === "string" ? v : void 0;
+    const started = Array.isArray(m.started) ? m.started.filter((s) => s && typeof s.path === "string").map((s) => ({ path: s.path, detected: num(s.detected) })) : [];
+    const cursor = str3(m.cursor);
+    const behind = str3(m.behind);
+    return {
+      version: 1,
+      requestedAt: m.requestedAt,
+      claudeConfigDir: m.claudeConfigDir,
+      full: m.full !== false,
+      ...Array.isArray(m.agents) ? { agents: m.agents.filter(isAgent) } : {},
+      ...m.historiesDone ? { historiesDone: true } : {},
+      transcripts: m.transcripts !== false,
+      phase: m.phase === "catch-up" ? "catch-up" : "sweep",
+      ...cursor !== void 0 ? { cursor } : {},
+      ...started.length > 0 ? { started } : {},
+      ...behind !== void 0 ? { behind } : {},
+      ...typeof m.known === "number" ? { known: num(m.known) } : {},
+      done: num(m.done),
+      total: num(m.total),
+      files: num(m.files),
+      secrets: num(m.secrets),
+      ...typeof m.updatedAt === "string" ? { updatedAt: m.updatedAt } : {}
+    };
+  } catch {
+    return void 0;
+  } finally {
+    closeSync6(fd);
+  }
+}
+function writeSweepMarker(home, marker) {
+  openScrubDir(home);
+  writeFileAtomic(sweepMarkerPath(home), JSON.stringify({ ...marker, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }), 384);
+}
+function updateSweepMarker(home, requestedAt, update) {
+  const m = readSweepMarker(home);
+  if (!m || m.requestedAt !== requestedAt) return false;
+  update(m);
+  writeSweepMarker(home, m);
+  return true;
+}
+function clearSweepMarker(home = defaultVaultHome()) {
+  try {
+    unlinkSync3(sweepMarkerPath(home));
+  } catch {
+  }
+}
+var sweeperRunning = (home = defaultVaultHome()) => lockHeld(sweeperLockPath(home));
+var spawnSweeperProcess = (env) => {
+  const self = childInvocation();
+  const cwd = env.HOME || homedir9();
+  const child = spawn3(self.file, [...self.args, "scrub-history", SWEEP_FLAG], {
+    ...existsSync6(cwd) ? { cwd } : {},
+    env,
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true
+  });
+  child.on("error", () => {
+  });
+  child.unref();
+};
+var sweepSpawner = spawnSweeperProcess;
+function resumeSweep(env = process.env, home = defaultVaultHome()) {
+  try {
+    if (historyScrubDisabled(env) || !readSweepMarker(home) || sweeperRunning(home)) return false;
+    sweepSpawner(env);
+    return true;
+  } catch {
+    return false;
+  }
+}
+var transcriptBytes = (env = process.env) => claudeTranscripts(env).reduce((n, p) => n + sizeOf(p), 0);
+function requestSweep(req = {}) {
+  const env = req.env ?? process.env;
+  const home = req.home ?? defaultVaultHome();
+  const transcripts = req.transcripts !== false;
+  const claudeConfigDir2 = env.CLAUDE_CONFIG_DIR || join12(env.HOME || homedir9(), ".claude");
+  const bytes = transcripts ? transcriptBytes(env) : 0;
+  const pending = readSweepMarker(home);
+  if (pending) {
+    const agents = [.../* @__PURE__ */ new Set([...pending.agents ?? [], ...req.agents ?? []])];
+    const added = agents.length > (pending.agents?.length ?? 0);
+    if (added || transcripts && !pending.transcripts)
+      updateSweepMarker(home, pending.requestedAt, (m) => {
+        if (agents.length > 0) m.agents = agents;
+        if (added) delete m.historiesDone;
+        if (transcripts) m.transcripts = true;
+      });
+  } else
+    writeSweepMarker(home, {
+      version: 1,
+      requestedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      claudeConfigDir: claudeConfigDir2,
+      full: true,
+      ...req.agents && req.agents.length > 0 ? { agents: [...req.agents] } : {},
+      transcripts,
+      phase: "sweep",
+      done: 0,
+      total: bytes,
+      files: 0,
+      secrets: 0
+    });
+  let started = false;
+  if (!sweeperRunning(home))
+    try {
+      sweepSpawner(env);
+      started = true;
+    } catch {
+    }
+  return { bytes, pending: pending !== void 0, started };
+}
+function initialScrub(agents, env = process.env, onSync, home = defaultVaultHome()) {
+  const claude = agents.includes("claude-code");
+  const bytes = claude ? transcriptBytes(env) : 0;
+  const sync = bytes <= sweepSyncBytes(env);
+  if (claude && sync) onSync?.(bytes);
+  const targets = targetsOf(agents, env, "all").filter((t) => sync || t.kind !== "transcript");
+  const outcome = scrubTargets(targets, { env, full: true, wait: true });
+  if (outcome.status === "unreadable-vault") return { outcome };
+  if (!claude) {
+    resumeSweep(env, home);
+    return { outcome };
+  }
+  if (sync) {
+    const pending = readSweepMarker(home);
+    if (outcome.status === "done" && pending && (pending.agents ?? []).every((a) => agents.includes(a))) clearSweepMarker(home);
+    else resumeSweep(env, home);
+    return { outcome };
+  }
+  requestSweep({ env, home });
+  return { outcome, background: bytes };
+}
+function lowerPriority() {
+  try {
+    setPriority(osConstants.priority.PRIORITY_LOW);
+  } catch {
+  }
+}
+function runSweeper(opts = {}) {
+  const home = opts.home ?? defaultVaultHome();
+  const lockPath2 = sweeperLockPath(home);
+  if (opts.lowPriority !== false) lowerPriority();
+  if (!readSweepMarker(home)) return "idle";
+  const held = tryLock(home, lockPath2);
+  if (held === void 0) return "busy";
+  try {
+    return sweep(home, lockPath2, opts);
+  } finally {
+    unlock(held, home, lockPath2);
+  }
+}
+function sweep(home, lockPath2, opts) {
+  const first = readSweepMarker(home);
+  if (!first) return "idle";
+  const { requestedAt } = first;
+  const env = { ...opts.env ?? process.env, CLAUDE_CONFIG_DIR: first.claudeConfigDir };
+  const allowlist = loadUserAllowlist(home);
+  const files = first.transcripts ? claudeTranscripts(env) : [];
+  const sizes = new Map(files.map((f) => [f, sizeOf(f)]));
+  const all = files.reduce((n, f) => n + sizes.get(f), 0);
+  updateSweepMarker(home, requestedAt, (m) => {
+    if (m.phase === "sweep") m.total = all;
+  });
+  const unitMs = opts.unitMs ?? UNIT_MS;
+  let budget = opts.unitBytes ?? UNIT_START_BYTES;
+  let units = 0;
+  let stall = 1;
+  for (; ; ) {
+    touchLock(home, lockPath2);
+    if (!readSweepMarker(home)) return "cleared";
+    drainQueue(home, env, allowlist);
+    const marker = readSweepMarker(home);
+    if (!marker || marker.requestedAt !== requestedAt) return "cleared";
+    const unit = nextUnit(marker, files, sizes, budget, env, home);
+    if (!unit) return finish(home, lockPath2, requestedAt, first.transcripts ? { bytes: all, files: files.length } : void 0) ? "done" : "cleared";
+    if (opts.maxUnits !== void 0 && units >= opts.maxUnits) return "stopped";
+    const fd = waitForScrubLock(home, lockPath2, requestedAt);
+    if (fd === void 0) return "cleared";
+    const t0 = performance.now();
+    let results;
+    try {
+      if (readSweepMarker(home)?.requestedAt !== requestedAt) return "cleared";
+      const ms = unitMs * stall;
+      const deadlines = unit.kind === "histories" ? { detect: void 0, mask: void 0 } : { detect: t0 + ms, mask: t0 + Math.round(ms * 1.5) };
+      results = runSteps(passOver(unit.targets, { allowlist, ...unit.full ? { full: true } : {} }, deadlines, false, home));
+      if (results.some((r) => r.error === "vault")) return "unreadable-vault";
+      const progressed = results.some((r) => r.status !== "scanned" || !r.partial) || results.reduce((n, r) => n + (r.detected ?? 0), 0) > (marker.started ?? []).reduce((n, s) => n + s.detected, 0);
+      stall = progressed ? 1 : Math.min(MAX_STALL, stall * 2);
+      updateSweepMarker(home, requestedAt, (m) => advance(m, unit, results, sizes));
+    } finally {
+      unlock(fd, home);
+    }
+    units++;
+    opts.onUnit?.(unit.targets.map((t) => t.path));
+    const elapsed = Math.max(1, performance.now() - t0);
+    if (unit.kind === "transcripts" && opts.unitBytes === void 0) {
+      if (results.every((r) => r.status !== "scanned" || !r.partial)) {
+        const bytes = unit.targets.reduce((n, t) => n + (sizes.get(t.path) ?? 0), 0);
+        if (!unit.resumed) budget = Math.min(UNIT_MAX_BYTES, Math.max(UNIT_MIN_BYTES, Math.round(bytes / elapsed * unitMs * 0.8)));
+      } else if (!unit.resumed) budget = Math.max(UNIT_MIN_BYTES, Math.round(budget / 2));
+    }
+    sleep(opts.gapMs ?? UNIT_GAP_MS);
+  }
+}
+function drainQueue(home, env, allowlist) {
+  try {
+    if (queueHasWork(home, /* @__PURE__ */ new Set(), env)) scrubTargets([], { home, env, allowlist, budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
+  } catch {
+  }
+}
+function waitForScrubLock(home, lockPath2, requestedAt) {
+  for (; ; ) {
+    const fd = tryLock(home);
+    if (fd !== void 0) return fd;
+    if (readSweepMarker(home)?.requestedAt !== requestedAt) return void 0;
+    touchLock(home, lockPath2);
+    sleep(LOCK_POLL_MS);
+  }
+}
+function nextUnit(m, files, sizes, budget, env, home) {
+  if (m.agents && m.agents.length > 0 && !m.historiesDone) {
+    const targets = targetsOf(m.agents, env, "all").filter((t) => t.kind !== "transcript");
+    return { targets, full: true, kind: "histories" };
+  }
+  const transcript = (path) => ({ agent: "claude-code", path, kind: "transcript" });
+  const started = (m.started ?? []).filter((s) => sizes.has(s.path)).map((s) => transcript(s.path));
+  if (started.length > 0) return { targets: started, full: false, kind: "transcripts", resumed: true };
+  if (m.phase === "sweep") {
+    const next2 = take(files, sizes, m.cursor, void 0, budget);
+    if (next2.length > 0) return { targets: next2.map(transcript), full: m.full, kind: "transcripts" };
+    if (m.behind === void 0) return void 0;
+    const behind = m.behind;
+    const total = files.filter((f) => f <= behind).reduce((n, f) => n + sizes.get(f), 0);
+    updateSweepMarker(home, m.requestedAt, (u) => {
+      u.phase = "catch-up";
+      delete u.cursor;
+      delete u.started;
+      u.done = 0;
+      u.total = total;
+    });
+    m.phase = "catch-up";
+    delete m.cursor;
+  }
+  const next = take(files, sizes, m.cursor, m.behind, budget);
+  return next.length > 0 ? { targets: next.map(transcript), full: false, kind: "transcripts" } : void 0;
+}
+function take(files, sizes, cursor, last, budget) {
+  const out = [];
+  let bytes = 0;
+  for (const f of files) {
+    if (cursor !== void 0 && f <= cursor) continue;
+    if (last !== void 0 && f > last) break;
+    const size = sizes.get(f) ?? 0;
+    if (out.length > 0 && (bytes + size > budget || out.length >= UNIT_FILES)) break;
+    out.push(f);
+    bytes += size;
+  }
+  return out;
+}
+function advance(m, unit, results, sizes) {
+  m.secrets += results.reduce((n, r) => n + r.secrets, 0);
+  if (unit.kind === "histories") {
+    m.historiesDone = true;
+    return;
+  }
+  const finished = results.filter((r) => r.status !== "scanned" || !r.partial);
+  const unfinished = results.filter((r) => r.status === "scanned" && r.partial);
+  const before = m.cursor;
+  const last = unit.targets.at(-1).path;
+  if (m.cursor === void 0 || last > m.cursor) m.cursor = last;
+  m.done += finished.reduce((n, r) => n + (sizes.get(r.path) ?? 0), 0);
+  if (unfinished.length > 0) m.started = unfinished.map((r) => ({ path: r.path, detected: r.detected ?? 0 }));
+  else delete m.started;
+  if (m.phase !== "sweep") return;
+  m.files += finished.length;
+  const known = results.reduce((n, r) => r.status === "scanned" ? Math.max(n, r.known) : n, -1);
+  if (known < 0) return;
+  if (m.known !== void 0 && known > m.known && before !== void 0 && (m.behind === void 0 || before > m.behind)) m.behind = before;
+  m.known = Math.max(m.known ?? 0, known);
+}
+function finish(home, lockPath2, requestedAt, transcripts) {
+  const fd = waitForScrubLock(home, lockPath2, requestedAt);
+  if (fd === void 0) return false;
+  try {
+    const m = readSweepMarker(home);
+    if (!m || m.requestedAt !== requestedAt) return false;
+    try {
+      const statePath2 = join12(home, "scrub-state.json");
+      if (transcripts) recordSweep({ ...transcripts, secrets: m.secrets }, statePath2);
+      if (m.secrets > 0) recordScrubPass(m.secrets, statePath2);
+    } catch {
+    }
+    clearSweepMarker(home);
+    return true;
+  } finally {
+    unlock(fd, home);
+  }
+}
+function recordForegroundSweep(results, home = defaultVaultHome()) {
+  const transcripts = results.filter((r) => r.kind === "transcript" && r.status === "scanned");
+  try {
+    recordSweep(
+      {
+        bytes: transcripts.reduce((n, r) => n + sizeOf(r.path), 0),
+        files: transcripts.length,
+        secrets: transcripts.reduce((n, r) => n + r.secrets, 0)
+      },
+      join12(home, "scrub-state.json")
+    );
+  } catch {
+  }
+}
+function sweepStatus(home = defaultVaultHome()) {
+  const marker = readSweepMarker(home);
+  return { ...marker ? { marker } : {}, running: marker !== void 0 && sweeperRunning(home) };
+}
+function formatBytes(n) {
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${Math.round(n / 1024 ** 2)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
 // src/hooks/claude-code.ts
 init_config2();
 
 // src/pending-prompt.ts
 init_fs_atomic();
 import { createHash as createHash6, randomUUID } from "crypto";
-import { mkdirSync as mkdirSync9, readFileSync as readFileSync10, renameSync as renameSync5, rmSync as rmSync5, unlinkSync as unlinkSync3 } from "fs";
-import { join as join13 } from "path";
+import { mkdirSync as mkdirSync9, readFileSync as readFileSync10, renameSync as renameSync5, rmSync as rmSync5, unlinkSync as unlinkSync4 } from "fs";
+import { join as join14 } from "path";
 
 // src/run/signal.ts
 init_fs_atomic();
 init_vault();
 import { createHash as createHash5 } from "crypto";
-import { closeSync as closeSync6, fstatSync as fstatSync4, mkdirSync as mkdirSync8, openSync as openSync6, readFileSync as readFileSync9, rmSync as rmSync4, watch } from "fs";
-import { dirname as dirname8, join as join12 } from "path";
+import { closeSync as closeSync7, fstatSync as fstatSync5, mkdirSync as mkdirSync8, openSync as openSync7, readFileSync as readFileSync9, rmSync as rmSync4, watch } from "fs";
+import { dirname as dirname8, join as join13 } from "path";
 function signalPath(id) {
-  return id && /^[a-f0-9]{32}$/.test(id) ? join12(defaultVaultHome(), "run", id) : void 0;
+  return id && /^[a-f0-9]{32}$/.test(id) ? join13(defaultVaultHome(), "run", id) : void 0;
 }
 function signalPendingPrompt(session, id = process.env.SECRETGATE_RUN_ID) {
   const path = signalPath(id);
@@ -18087,15 +18483,15 @@ function watchPendingPrompt(id, send, debounceMs = 450, pollMs = 1e3, submitMs =
     let identity;
     let timestamp;
     try {
-      const fd = openSync6(path, "r");
+      const fd = openSync7(path, "r");
       try {
         const stamp = readFileSync9(fd, "utf8");
         const parts = /^(\d{13}) ([a-f0-9]{64})$/.exec(stamp);
         if (!parts || parts[0] !== stamp) return;
         timestamp = Number(parts[1]);
-        identity = stamp + ":" + fstatSync4(fd).ino;
+        identity = stamp + ":" + fstatSync5(fd).ino;
       } finally {
-        closeSync6(fd);
+        closeSync7(fd);
       }
     } catch {
       return;
@@ -18241,10 +18637,10 @@ var TTL_MS = 30 * 6e4;
 function pendingPath(session) {
   const id = process.env.SECRETGATE_RUN_ID;
   const key = id && /^[a-f0-9]{32}$/.test(id) ? id + "\0" + session : session;
-  return join13(defaultVaultHome(), "pending", createHash6("sha256").update(key).digest("hex") + ".json");
+  return join14(defaultVaultHome(), "pending", createHash6("sha256").update(key).digest("hex") + ".json");
 }
 function savePendingPrompt(session, prompt, automatic = true) {
-  mkdirSync9(join13(defaultVaultHome(), "pending"), { recursive: true, mode: 448 });
+  mkdirSync9(join14(defaultVaultHome(), "pending"), { recursive: true, mode: 448 });
   writeFileAtomic(
     pendingPath(session),
     JSON.stringify({ masked: redactTextSafely(prompt, new Vault(), "prompt:pending", { deadlineMs: SCAN_DEADLINE_MS }).text, createdAt: Date.now() }),
@@ -18264,7 +18660,7 @@ function takePendingPrompt(session) {
     try {
       raw = readFileSync10(claimed, "utf8");
     } finally {
-      unlinkSync3(claimed);
+      unlinkSync4(claimed);
     }
     const entry = JSON.parse(raw);
     if (typeof entry?.masked !== "string" || !Number.isFinite(entry.createdAt)) return void 0;
@@ -18406,17 +18802,17 @@ function preToolPolicy(call2, cfg, cwd, opts) {
 // src/hooks/stopped-session.ts
 init_vault();
 import { createHash as createHash7 } from "crypto";
-import { existsSync as existsSync6, mkdirSync as mkdirSync10, writeFileSync } from "fs";
-import { join as join14 } from "path";
+import { existsSync as existsSync7, mkdirSync as mkdirSync10, writeFileSync } from "fs";
+import { join as join15 } from "path";
 function stoppedPath(session) {
-  return join14(defaultVaultHome(), "stopped-sessions", createHash7("sha256").update(session).digest("hex"));
+  return join15(defaultVaultHome(), "stopped-sessions", createHash7("sha256").update(session).digest("hex"));
 }
 function isStoppedSession(session) {
-  return typeof session === "string" && existsSync6(stoppedPath(session));
+  return typeof session === "string" && existsSync7(stoppedPath(session));
 }
 function stopSession(session) {
   if (typeof session !== "string" || !session) return;
-  mkdirSync10(join14(defaultVaultHome(), "stopped-sessions"), { recursive: true, mode: 448 });
+  mkdirSync10(join15(defaultVaultHome(), "stopped-sessions"), { recursive: true, mode: 448 });
   writeFileSync(stoppedPath(session), "unscannable tool result\n", { mode: 384 });
 }
 
@@ -19126,8 +19522,8 @@ function placeOurGroup(groups, ours3, group) {
 }
 
 // src/install/hook-marker.ts
-import { existsSync as existsSync7, readFileSync as readFileSync13 } from "fs";
-import { dirname as dirname11, join as join16, resolve as resolve10 } from "path";
+import { existsSync as existsSync8, readFileSync as readFileSync13 } from "fs";
+import { dirname as dirname11, join as join17, resolve as resolve10 } from "path";
 var EVENTS = /* @__PURE__ */ new Set(["user-prompt-submit", "pre-tool-use", "post-tool-use", "post-tool-batch", "stop"]);
 var PROGRAM = /^secretgate(?:\.(?:mjs|cjs|js|exe))?$/i;
 var RUNTIME = /^(?:node|nodejs|bun|tsx)(?:\.exe)?$/i;
@@ -19137,9 +19533,9 @@ var base = (p) => p.split(/[\\/]/).pop() ?? p;
 var CHECKOUT_ENTRY = /(?:^|[\\/])src[\\/](?:main|cli)\.ts$/;
 function ourCheckout(entry) {
   const file = resolve10(entry);
-  if (!existsSync7(file)) return /secretgate/i.test(entry);
+  if (!existsSync8(file)) return /secretgate/i.test(entry);
   try {
-    const pkg = JSON.parse(readFileSync13(join16(dirname11(dirname11(file)), "package.json"), "utf8"));
+    const pkg = JSON.parse(readFileSync13(join17(dirname11(dirname11(file)), "package.json"), "utf8"));
     return pkg?.name === "secretgate";
   } catch {
     return false;
@@ -19166,8 +19562,8 @@ function isSecretgateHook(command, agent) {
 // src/install/json-merge.ts
 init_fs_atomic();
 init_paths();
-import { copyFileSync as copyFileSync2, existsSync as existsSync8, readdirSync as readdirSync4, readFileSync as readFileSync14, rmSync as rmSync7 } from "fs";
-import { basename as basename9, dirname as dirname12, join as join17 } from "path";
+import { copyFileSync as copyFileSync2, existsSync as existsSync9, readdirSync as readdirSync4, readFileSync as readFileSync14, rmSync as rmSync7 } from "fs";
+import { basename as basename9, dirname as dirname12, join as join18 } from "path";
 var SettingsParseError = class extends Error {
   constructor(path, cause) {
     super(`refusing to edit ${path}: it is not valid JSON (${cause}). Fix it manually, then re-run.`);
@@ -19208,7 +19604,7 @@ function editJsonFile(path, mutate, opts = {}) {
   assertWithin(path, opts.within ?? [dirname12(path)]);
   let original;
   let obj = {};
-  if (existsSync8(path)) {
+  if (existsSync9(path)) {
     original = readFileSync14(path, "utf8");
     if (original.trim() !== "") {
       try {
@@ -19234,7 +19630,7 @@ function editJsonFile(path, mutate, opts = {}) {
     backupPath = `${path}.secretgate-backup-${stamp}`;
     if (opts.latestBackupOnly) {
       const prefix2 = `${basename9(path)}.secretgate-backup-`;
-      for (const f of readdirSync4(dirname12(path))) if (f.startsWith(prefix2)) rmSync7(join17(dirname12(path), f), { force: true });
+      for (const f of readdirSync4(dirname12(path))) if (f.startsWith(prefix2)) rmSync7(join18(dirname12(path), f), { force: true });
     }
     copyFileSync2(path, backupPath);
   }
@@ -19243,7 +19639,7 @@ function editJsonFile(path, mutate, opts = {}) {
 }
 
 // src/install/claude-code.ts
-import { existsSync as existsSync9, readFileSync as readFileSync15, rmSync as rmSync8 } from "fs";
+import { existsSync as existsSync10, readFileSync as readFileSync15, rmSync as rmSync8 } from "fs";
 import { dirname as dirname13 } from "path";
 var CC_DENY_RULES = [
   "Read(**/.env)",
@@ -19352,7 +19748,7 @@ function settingsTree(settingsPath, root) {
 function installClaudeCode({ settingsPath, command, root, claudeVersion }) {
   const recentEvents = claudeCodeTakesBatchHook(claudeVersion);
   const { ownershipPath, within } = settingsTree(settingsPath, root);
-  const previous = existsSync9(ownershipPath) ? JSON.parse(readFileSync15(ownershipPath, "utf8")) : {};
+  const previous = existsSync10(ownershipPath) ? JSON.parse(readFileSync15(ownershipPath, "utf8")) : {};
   const added = [];
   const adopted = [];
   const report = editJsonFile(
@@ -19390,7 +19786,7 @@ function installClaudeCode({ settingsPath, command, root, claudeVersion }) {
 }
 function uninstallClaudeCode({ settingsPath, root }) {
   const { ownershipPath, within } = settingsTree(settingsPath, root);
-  const recorded = existsSync9(ownershipPath) ? JSON.parse(readFileSync15(ownershipPath, "utf8")).deny ?? [] : void 0;
+  const recorded = existsSync10(ownershipPath) ? JSON.parse(readFileSync15(ownershipPath, "utf8")).deny ?? [] : void 0;
   const report = editJsonFile(
     settingsPath,
     (s) => {
@@ -19408,16 +19804,16 @@ function uninstallClaudeCode({ settingsPath, root }) {
     },
     { within }
   );
-  if (existsSync9(ownershipPath)) rmSync8(ownershipPath);
+  if (existsSync10(ownershipPath)) rmSync8(ownershipPath);
   return report;
 }
 
 // src/install/codex.ts
 init_fs_atomic();
 import { createHash as createHash9 } from "crypto";
-import { copyFileSync as copyFileSync3, existsSync as existsSync10, mkdirSync as mkdirSync13, readFileSync as readFileSync16, realpathSync as realpathSync6 } from "fs";
-import { homedir as homedir9 } from "os";
-import { dirname as dirname14, join as join18, resolve as resolve11 } from "path";
+import { copyFileSync as copyFileSync3, existsSync as existsSync11, mkdirSync as mkdirSync13, readFileSync as readFileSync16, realpathSync as realpathSync6 } from "fs";
+import { homedir as homedir10 } from "os";
+import { dirname as dirname14, join as join19, resolve as resolve11 } from "path";
 
 // node_modules/.pnpm/smol-toml@1.9.1/node_modules/smol-toml/dist/error.js
 function getLineColFromPtr(string, ptr) {
@@ -20846,7 +21242,7 @@ function assertSafeTomlEdit(before, after, trustKeys) {
 
 // src/install/codex.ts
 function codexHome() {
-  return process.env.CODEX_HOME ?? join18(homedir9(), ".codex");
+  return process.env.CODEX_HOME ?? join19(homedir10(), ".codex");
 }
 var ours2 = (handler) => isSecretgateHook(handler?.command, "codex");
 var EVENTS3 = [
@@ -20896,8 +21292,8 @@ function ourHookTrustEntries(hooksPath, root = JSON.parse(readFileSync16(hooksPa
 }
 function codexWiringStatus(codexDir) {
   try {
-    const hooksPath = join18(realpathSync6(codexDir), "hooks.json");
-    const config = readFileSync16(join18(codexDir, "config.toml"), "utf8");
+    const hooksPath = join19(realpathSync6(codexDir), "hooks.json");
+    const config = readFileSync16(join19(codexDir, "config.toml"), "utf8");
     const entries = ourHookTrustEntries(hooksPath);
     const trust = readHookTrust(config);
     const trusted = entries.filter((entry) => {
@@ -20910,13 +21306,13 @@ function codexWiringStatus(codexDir) {
   }
 }
 function codexTree(codexDir) {
-  const within = [homedir9(), dirname14(resolve11(codexDir))];
-  assertWithin(join18(codexDir, "hooks.json"), within);
-  assertWithin(join18(codexDir, "config.toml"), within);
+  const within = [homedir10(), dirname14(resolve11(codexDir))];
+  assertWithin(join19(codexDir, "hooks.json"), within);
+  assertWithin(join19(codexDir, "config.toml"), within);
   return within;
 }
 function readHooksRoot(path) {
-  if (!existsSync10(path)) return {};
+  if (!existsSync11(path)) return {};
   const text = readFileSync16(path, "utf8");
   if (text.trim() === "") return {};
   let root;
@@ -20929,7 +21325,7 @@ function readHooksRoot(path) {
   return root;
 }
 function writeTextWithBackup(path, content) {
-  if (existsSync10(path)) {
+  if (existsSync11(path)) {
     const stamp = (/* @__PURE__ */ new Date()).toISOString().replaceAll(/[:.]/g, "-");
     copyFileSync3(path, `${path}.secretgate-backup-${stamp}`);
   }
@@ -20950,7 +21346,7 @@ function staleTrust(content, hooksPath, ours3, keep) {
 function installCodex({ codexDir, command }) {
   mkdirSync13(codexDir, { recursive: true });
   const within = codexTree(codexDir);
-  const hooksPath = join18(realpathSync6(codexDir), "hooks.json");
+  const hooksPath = join19(realpathSync6(codexDir), "hooks.json");
   let moved = [];
   const wire = (root) => {
     moved = [];
@@ -20968,8 +21364,8 @@ function installCodex({ codexDir, command }) {
   const planned = structuredClone(readHooksRoot(hooksPath));
   wire(planned);
   const mine = ourHookTrustEntries(hooksPath, planned);
-  const configPath2 = join18(codexDir, "config.toml");
-  const current = existsSync10(configPath2) ? readFileSync16(configPath2, "utf8") : "";
+  const configPath2 = join19(codexDir, "config.toml");
+  const current = existsSync11(configPath2) ? readFileSync16(configPath2, "utf8") : "";
   const featureEdit = enableHooksFeature(current);
   const legacyPath = resolve11(codexDir, "hooks.json");
   const legacyKeys = legacyPath === hooksPath ? [] : mine.map((entry) => entry.key.replace(hooksPath, legacyPath));
@@ -20999,8 +21395,8 @@ function installCodex({ codexDir, command }) {
 }
 function uninstallCodex({ codexDir }) {
   const within = codexTree(codexDir);
-  const hooksPath = existsSync10(codexDir) ? join18(realpathSync6(codexDir), "hooks.json") : resolve11(codexDir, "hooks.json");
-  const hooksExist = existsSync10(hooksPath);
+  const hooksPath = existsSync11(codexDir) ? join19(realpathSync6(codexDir), "hooks.json") : resolve11(codexDir, "hooks.json");
+  const hooksExist = existsSync11(hooksPath);
   const mine = hooksExist ? ourHookTrustEntries(hooksPath) : [];
   let moved = [];
   const unwire = (root) => {
@@ -21017,8 +21413,8 @@ function uninstallCodex({ codexDir }) {
   };
   const planned = hooksExist ? structuredClone(readHooksRoot(hooksPath)) : {};
   if (hooksExist) unwire(planned);
-  const configPath2 = join18(codexDir, "config.toml");
-  const current = existsSync10(configPath2) ? readFileSync16(configPath2, "utf8") : void 0;
+  const configPath2 = join19(codexDir, "config.toml");
+  const current = existsSync11(configPath2) ? readFileSync16(configPath2, "utf8") : void 0;
   let next = current;
   if (current !== void 0) {
     const trustKeys = mine.map((entry) => entry.key);
@@ -21041,22 +21437,22 @@ function uninstallCodex({ codexDir }) {
 // src/install/opencode.ts
 init_main();
 init_fs_atomic();
-import { copyFileSync as copyFileSync4, existsSync as existsSync11, mkdirSync as mkdirSync14, readFileSync as readFileSync17, rmSync as rmSync9 } from "fs";
-import { homedir as homedir10 } from "os";
-import { dirname as dirname15, join as join19 } from "path";
+import { copyFileSync as copyFileSync4, existsSync as existsSync12, mkdirSync as mkdirSync14, readFileSync as readFileSync17, rmSync as rmSync9 } from "fs";
+import { homedir as homedir11 } from "os";
+import { dirname as dirname15, join as join20 } from "path";
 var OWNERSHIP_MARKER = "SecretgatePlugin";
 function opencodeConfigDir() {
   const custom = process.env.OPENCODE_CONFIG_DIR;
   if (custom && custom !== "") return custom;
   const xdg = process.env.XDG_CONFIG_HOME;
-  return join19(xdg && xdg !== "" ? xdg : join19(homedir10(), ".config"), "opencode");
+  return join20(xdg && xdg !== "" ? xdg : join20(homedir11(), ".config"), "opencode");
 }
 function opencodePluginFile(configDir) {
-  return join19(configDir, "plugins", "secretgate.js");
+  return join20(configDir, "plugins", "secretgate.js");
 }
 function removeStalePlugin(configDir) {
-  const stale = join19(configDir, "plugin", "secretgate.js");
-  if (!existsSync11(stale) || !readFileSync17(stale, "utf8").includes(OWNERSHIP_MARKER)) return false;
+  const stale = join20(configDir, "plugin", "secretgate.js");
+  if (!existsSync12(stale) || !readFileSync17(stale, "utf8").includes(OWNERSHIP_MARKER)) return false;
   rmSync9(stale);
   return true;
 }
@@ -21069,7 +21465,7 @@ function installOpencode(options) {
   const { configDir } = options;
   const target = opencodePluginFile(configDir);
   const content = bakeInvocation("pluginContent" in options ? options.pluginContent : readFileSync17(options.pluginSource, "utf8"), options.invocation);
-  if (existsSync11(target)) {
+  if (existsSync12(target)) {
     const existing = readFileSync17(target, "utf8");
     if (!existing.includes(OWNERSHIP_MARKER)) {
       throw new Error(`refusing to overwrite ${target}: the existing file is not ours (foreign plugin?). Remove it manually first.`);
@@ -21099,14 +21495,14 @@ function uninstallOpencode({ configDir }) {
   const target = opencodePluginFile(configDir);
   const edits = [];
   for (const name of ["opencode.json", "opencode.jsonc"]) {
-    const path = join19(configDir, name);
-    if (!existsSync11(path)) continue;
-    assertWithin(path, [homedir10(), dirname15(configDir)]);
+    const path = join20(configDir, name);
+    if (!existsSync12(path)) continue;
+    assertWithin(path, [homedir11(), dirname15(configDir)]);
     const text = withoutNpmPin(path);
     if (text !== void 0) edits.push({ path, text });
   }
   let changed = false;
-  if (existsSync11(target) && readFileSync17(target, "utf8").includes(OWNERSHIP_MARKER)) {
+  if (existsSync12(target) && readFileSync17(target, "utf8").includes(OWNERSHIP_MARKER)) {
     rmSync9(target);
     changed = true;
   }
@@ -21122,7 +21518,7 @@ function uninstallOpencode({ configDir }) {
 // src/run/run.ts
 init_config2();
 import { randomBytes as randomBytes4 } from "crypto";
-import { spawn as spawn3 } from "child_process";
+import { spawn as spawn4 } from "child_process";
 import { constants as constants2 } from "os";
 init_vault();
 
@@ -21185,7 +21581,7 @@ function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
     size = 0;
     pieces = [];
   }
-  function finish() {
+  function finish2() {
     try {
       const text = pieces.join("");
       return mode === "discard" ? "" : START2.slice(releasedStart) + (text.includes("[allow-secret]") ? text : redact(text)) + END2;
@@ -21236,7 +21632,7 @@ function createPasteFilter({ redact, maxPaste = MAX_PASTE }) {
           break;
         }
         if (hit.marker === END2) {
-          if (--depth === 0) out += finish();
+          if (--depth === 0) out += finish2();
         } else if (mode === "normal") {
           mode = "paste";
           depth = 1;
@@ -21304,7 +21700,7 @@ function plain(cmd, args, io, env, input) {
   return new Promise((resolve13) => {
     let child;
     try {
-      child = spawn3(cmd, args, { env, stdio: [input === void 0 ? "inherit" : "pipe", "inherit", "inherit"] });
+      child = spawn4(cmd, args, { env, stdio: [input === void 0 ? "inherit" : "pipe", "inherit", "inherit"] });
     } catch (err) {
       resolve13(spawnFailure(err, io));
       return;
@@ -21649,7 +22045,7 @@ function readHiddenLine(prompt, input, write) {
   const setRawMode = input.setRawMode.bind(input);
   return new Promise((resolve13) => {
     let value = "";
-    const finish = (result) => {
+    const finish2 = (result) => {
       input.off("data", onData);
       setRawMode(false);
       input.pause();
@@ -21658,11 +22054,11 @@ function readHiddenLine(prompt, input, write) {
     };
     const onData = (chunk) => {
       for (const ch of String(chunk)) {
-        if (ch === "\r" || ch === "\n") return finish(value);
-        if (ch === "") return finish(void 0);
+        if (ch === "\r" || ch === "\n") return finish2(value);
+        if (ch === "") return finish2(void 0);
         if (ch === "\x1B") break;
         if (ch === "") {
-          if (value === "") return finish(void 0);
+          if (value === "") return finish2(void 0);
           continue;
         }
         if (ch === "\x7F" || ch === "\b") {
@@ -21707,7 +22103,7 @@ Commands:
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path\u2026>\` exits 1 if a path is outside it
   vault       Manage the placeholder vault (list | clear) \u2014 never prints secrets
-  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run)
+  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --background: in a low-priority background process)
   verifier    The experimental, opt-in ML verifier (status | fetch | on [--threshold f1|f05|f2] | off)
   disable     Turn the firewall off for this run (--minutes N | --forever | --session, --project, --session <id>; --scope also lifts the project scope)
   enable      Turn it back on (--project, --session [id], --all)
@@ -21769,7 +22165,7 @@ var MAX_FILE_BYTES = 2 * 1024 * 1024;
 function* walkFiles(root) {
   for (const entry of readdirSync5(root, { withFileTypes: true })) {
     if (entry.isSymbolicLink()) continue;
-    const full = join22(root, entry.name);
+    const full = join23(root, entry.name);
     if (entry.isDirectory()) {
       if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(full);
     } else if (entry.isFile()) {
@@ -22305,8 +22701,8 @@ function bashSourcesRc(profile, rc) {
       if (!m) continue;
       let path = m[1] ?? m[2] ?? m[3];
       if (m[2] === void 0) {
-        if (m[3] !== void 0) path = path.replace(/^~(?=\/|$)/, homedir11());
-        path = path.replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, homedir11());
+        if (m[3] !== void 0) path = path.replace(/^~(?=\/|$)/, homedir12());
+        path = path.replace(/^\$HOME(?=\/|$)|^\$\{HOME\}(?=\/|$)/, homedir12());
       }
       if (!isAbsolute7(path)) continue;
       try {
@@ -22328,7 +22724,7 @@ function wireShell(flags, io) {
   try {
     const changed = installShell(shell, path);
     if (shell === "bash") {
-      const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join22(homedir11(), name)).find(existsSync12);
+      const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join23(homedir12(), name)).find(existsSync13);
       if (!profile || !bashSourcesRc(profile, path)) {
         const source = flags.rc ? resolve12(path) : "~/.bashrc";
         const hint = flags.rc ? "Source the installed rc from your effective Bash login file." : "Add: [ -f ~/.bashrc ] && . ~/.bashrc";
@@ -22358,13 +22754,13 @@ function opencodeScrubber() {
 function opencodePlugin() {
   if (embeddedOpencodePlugin !== void 0) return { pluginContent: embeddedOpencodePlugin };
   const selfDir = dirname16(fileURLToPath2(import.meta.url));
-  const candidates = [join22(selfDir, "secretgate-opencode.mjs"), join22(selfDir, "..", "scripts", "secretgate-opencode.mjs")];
-  const found = candidates.find((c) => existsSync12(c));
+  const candidates = [join23(selfDir, "secretgate-opencode.mjs"), join23(selfDir, "..", "scripts", "secretgate-opencode.mjs")];
+  const found = candidates.find((c) => existsSync13(c));
   if (!found) throw new Error("cannot locate secretgate-opencode.mjs next to the CLI bundle \u2014 reinstall the package");
   return { pluginSource: found };
 }
 function claudeSettingsPath(project) {
-  return project ? join22(process.cwd(), ".claude", "settings.json") : join22(homedir11(), ".claude", "settings.json");
+  return project ? join23(process.cwd(), ".claude", "settings.json") : join23(homedir12(), ".claude", "settings.json");
 }
 function projectSettingsAliasesGlobal() {
   const canon = (p) => {
@@ -22374,7 +22770,7 @@ function projectSettingsAliasesGlobal() {
       return resolve12(p);
     }
   };
-  return canon(process.cwd()) === canon(homedir11());
+  return canon(process.cwd()) === canon(homedir12());
 }
 function claudeCodeVersion() {
   const named = process.env.SECRETGATE_CLAUDE_CODE_VERSION?.trim();
@@ -22382,8 +22778,8 @@ function claudeCodeVersion() {
   const name = process.platform === "win32" ? "claude.exe" : "claude";
   for (const dir of (process.env.PATH ?? "").split(delimiter3)) {
     if (!isAbsolute7(dir)) continue;
-    const file = join22(dir, name);
-    if (!existsSync12(file)) continue;
+    const file = join23(dir, name);
+    if (!existsSync13(file)) continue;
     const declared = trustedPackageVersion(file, "@anthropic-ai/claude-code");
     if (declared !== void 0) return declared;
     const claude = trustedExecutable(file);
@@ -22469,9 +22865,9 @@ async function cmdInstall(args, io) {
 }
 function detectAgents() {
   return {
-    claudeCode: existsSync12(join22(homedir11(), ".claude")),
-    codex: existsSync12(codexHome()),
-    opencode: existsSync12(opencodeConfigDir()),
+    claudeCode: existsSync13(join23(homedir12(), ".claude")),
+    codex: existsSync13(codexHome()),
+    opencode: existsSync13(opencodeConfigDir()),
     project: false
   };
 }
@@ -22479,10 +22875,10 @@ function selfTestEnv(scratch) {
   return {
     ...process.env,
     SECRETGATE_HOME: scratch,
-    CLAUDE_CONFIG_DIR: join22(scratch, "claude"),
-    CODEX_HOME: join22(scratch, "codex"),
-    XDG_STATE_HOME: join22(scratch, "state"),
-    XDG_DATA_HOME: join22(scratch, "data"),
+    CLAUDE_CONFIG_DIR: join23(scratch, "claude"),
+    CODEX_HOME: join23(scratch, "codex"),
+    XDG_STATE_HOME: join23(scratch, "state"),
+    XDG_DATA_HOME: join23(scratch, "data"),
     SECRETGATE_NO_HISTORY_SCRUB: "1"
   };
 }
@@ -22492,7 +22888,7 @@ function spawnHook(agent, event, payload, env) {
 }
 function verifyClaudeCodeWiring(io, batchWired) {
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
-  const tmpHome = mkdtempSync2(join22(tmpdir3(), "secretgate-verify-"));
+  const tmpHome = mkdtempSync2(join23(tmpdir3(), "secretgate-verify-"));
   const env = selfTestEnv(tmpHome);
   delete env.SECRETGATE_DISABLE;
   const runHook = (event, payload) => {
@@ -22587,7 +22983,7 @@ function verifyCodexWiring(io) {
     return false;
   }
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
-  const tmpHome = mkdtempSync2(join22(tmpdir3(), "secretgate-verify-codex-"));
+  const tmpHome = mkdtempSync2(join23(tmpdir3(), "secretgate-verify-codex-"));
   const env = selfTestEnv(tmpHome);
   delete env.SECRETGATE_DISABLE;
   const runHook = (event, payload) => {
@@ -22662,20 +23058,20 @@ async function cmdVerifyOpencode(args, io) {
   const before = new Set(drains);
   let scratch;
   try {
-    scratch = realpathSync7(mkdtempSync2(join22(tmpdir3(), "secretgate-verify-opencode-")));
+    scratch = realpathSync7(mkdtempSync2(join23(tmpdir3(), "secretgate-verify-opencode-")));
     const homes = {
-      HOME: join22(scratch, "home"),
-      SECRETGATE_HOME: join22(scratch, "secretgate"),
-      XDG_DATA_HOME: join22(scratch, "data"),
-      XDG_STATE_HOME: join22(scratch, "state"),
-      XDG_CONFIG_HOME: join22(scratch, "config"),
-      XDG_CACHE_HOME: join22(scratch, "cache"),
-      OPENCODE_CONFIG_DIR: join22(scratch, "config", "opencode"),
-      CLAUDE_CONFIG_DIR: join22(scratch, "claude"),
-      CODEX_HOME: join22(scratch, "codex"),
+      HOME: join23(scratch, "home"),
+      SECRETGATE_HOME: join23(scratch, "secretgate"),
+      XDG_DATA_HOME: join23(scratch, "data"),
+      XDG_STATE_HOME: join23(scratch, "state"),
+      XDG_CONFIG_HOME: join23(scratch, "config"),
+      XDG_CACHE_HOME: join23(scratch, "cache"),
+      OPENCODE_CONFIG_DIR: join23(scratch, "config", "opencode"),
+      CLAUDE_CONFIG_DIR: join23(scratch, "claude"),
+      CODEX_HOME: join23(scratch, "codex"),
       SECRETGATE_DISABLE: "0"
     };
-    const project = join22(scratch, "project");
+    const project = join23(scratch, "project");
     for (const [k, v] of Object.entries(homes)) if (k !== "SECRETGATE_DISABLE") mkdirSync17(v, { recursive: true, mode: 448 });
     mkdirSync17(project);
     for (const [k, v] of Object.entries(homes)) process.env[k] = v;
@@ -22693,9 +23089,9 @@ async function cmdVerifyOpencode(args, io) {
       }
     }
     if (scratch) {
-      const lock = join22(scratch, "secretgate", "scrub", "lock");
+      const lock = join23(scratch, "secretgate", "scrub", "lock");
       const until = Date.now() + 1e4;
-      while (existsSync12(lock) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      while (existsSync13(lock) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
     }
     for (const [k, v] of Object.entries(saved)) {
       if (v === void 0) delete process.env[k];
@@ -22751,9 +23147,9 @@ async function verifyOpencodePlugin(file, project, io) {
   return 0;
 }
 function verifyOpencodeBundle(io) {
-  const scratch = mkdtempSync2(join22(tmpdir3(), "secretgate-verify-opencode-"));
+  const scratch = mkdtempSync2(join23(tmpdir3(), "secretgate-verify-opencode-"));
   const plugin = opencodePluginFile(opencodeConfigDir());
-  const verificationModule = join22(scratch, "secretgate.mjs");
+  const verificationModule = join23(scratch, "secretgate.mjs");
   try {
     copyFileSync5(plugin, verificationModule);
     const env = { ...selfTestEnv(scratch), SECRETGATE_DISABLE: "0", SECRETGATE_NO_HISTORY_SCRUB: historyScrubDisabled() ? "1" : "0" };
@@ -22806,14 +23202,19 @@ async function cmdInit(args, io) {
 history: local prompt history not scrubbed (${off}); \`secretgate scrub-history\` does it on request.
 `);
     else {
-      const bytes = agents.includes("claude-code") ? claudeTranscripts().reduce((n, p) => n + fileSize(p), 0) : 0;
-      if (bytes > TRANSCRIPTS_NOTICE_BYTES)
-        io.stdout(`
-history: going over ${Math.round(bytes / 1048576)} MB of Claude Code transcripts (about ${Math.ceil(bytes / 2e6)} s)\u2026
+      const { outcome: outcome2, background } = initialScrub(agents, process.env, (bytes) => {
+        if (bytes > TRANSCRIPTS_NOTICE_BYTES) io.stdout(`
+history: going over ${formatBytes(bytes)} of Claude Code transcripts\u2026
 `);
+      });
       io.stdout(`
-${historySummary(scrubHistory(agents, { full: true, wait: true, scope: "all" }))}
+${historySummary(outcome2)}
 `);
+      if (background !== void 0)
+        io.stdout(
+          `history: ${formatBytes(background)} of Claude Code transcripts are being scrubbed in the background; \`secretgate status\` shows progress.
+`
+        );
     }
   }
   io.stdout("\n");
@@ -22825,14 +23226,8 @@ ${historySummary(scrubHistory(agents, { full: true, wait: true, scope: "all" }))
   return 1;
 }
 var UNREADABLE_VAULT = "the secretgate vault cannot be read (vault.key missing or not the one it was written with)";
+var PROGRESS_EVERY_MS = 1e4;
 var TRANSCRIPTS_NOTICE_BYTES = 16 * 1024 * 1024;
-var fileSize = (path) => {
-  try {
-    return statSync9(path).size;
-  } catch {
-    return 0;
-  }
-};
 function historySummary({ status: status2, results }) {
   if (status2 === "queued") return "history: another secretgate scrubber is at work; it takes these files over when it is done.";
   if (status2 === "dropped")
@@ -22852,35 +23247,77 @@ function historySummary({ status: status2, results }) {
   return `history: ${secrets > 0 ? `${secrets} secret occurrence(s) masked in ${files}` : `${files} checked, nothing to mask`}${failed > 0 ? ` (${failed} could not be finished: run \`secretgate scrub-history\`)` : ""}`;
 }
 async function cmdScrubHistory(args, io) {
-  if (args.includes("--background")) {
+  if (args.includes(AUTO_PASS_FLAG)) {
     try {
       backgroundScrub();
     } catch {
     }
+    resumeSweep();
     return 0;
   }
+  if (args.includes(SWEEP_FLAG)) {
+    try {
+      runSweeper();
+    } catch {
+    }
+    return 0;
+  }
+  const usage = "Usage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run | --background]\n";
   const agents = /* @__PURE__ */ new Set();
   let dryRun = false;
+  let background = false;
   for (const a of args) {
     if (a === "--claude-code") agents.add("claude-code");
     else if (a === "--codex") agents.add("codex");
     else if (a === "--opencode") agents.add("opencode");
     else if (a === "--all") for (const x of HISTORY_AGENTS) agents.add(x);
     else if (a === "--dry-run") dryRun = true;
+    else if (a === "--background") background = true;
     else {
       io.stderr(`unknown option: ${a}
-Usage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run]
-`);
+${usage}`);
       return 2;
     }
   }
+  if (dryRun && background) {
+    io.stderr(`--dry-run and --background do not go together
+${usage}`);
+    return 2;
+  }
+  const chosen = agents.size > 0 ? HISTORY_AGENTS.filter((a) => agents.has(a)) : [...HISTORY_AGENTS];
   if (disableState({ cwd: process.cwd() }).disabled) io.stdout("note: secretgate is paused here; scrubbing anyway, as asked.\n");
-  const outcome = scrubHistory(agents.size > 0 ? HISTORY_AGENTS.filter((a) => agents.has(a)) : HISTORY_AGENTS, {
+  if (background) {
+    const claude = chosen.includes("claude-code");
+    const r = requestSweep({ agents: chosen, transcripts: claude });
+    const what = claude ? `the prompt history, the logs and ${formatBytes(r.bytes)} of Claude Code transcripts` : "the prompt history and the logs";
+    io.stdout(
+      `history: ${r.pending ? "a background pass is already under way; it now covers" : "a low-priority background pass goes over"} ${what}; \`secretgate status\` shows progress.
+`
+    );
+    return 0;
+  }
+  const claudeBytes = chosen.includes("claude-code") ? transcriptBytes() : 0;
+  let said = performance.now();
+  const onProgress = claudeBytes > sweepSyncBytes() ? (done, total2) => {
+    if (total2 < claudeBytes || performance.now() - said < PROGRESS_EVERY_MS || done >= total2) return;
+    said = performance.now();
+    io.stderr(`scrub-history: ${formatBytes(done)} of ${formatBytes(total2)} gone over (${Math.floor(done / total2 * 100)}%)
+`);
+  } : void 0;
+  if (onProgress) io.stderr(`scrub-history: going over ${formatBytes(claudeBytes)} of Claude Code transcripts; this takes a while.
+`);
+  const outcome = scrubHistory(chosen, {
     full: true,
     dryRun,
     wait: true,
-    scope: "all"
+    scope: "all",
+    ...onProgress ? { onProgress } : {}
   });
+  if (!dryRun && outcome.status === "done" && chosen.includes("claude-code")) {
+    const pending = readSweepMarker();
+    if (pending && (pending.agents ?? []).every((a) => chosen.includes(a))) clearSweepMarker();
+    recordForegroundSweep(outcome.results);
+  }
   if (outcome.status === "queued") {
     io.stdout("another secretgate scrubber is still at work; it takes these files over when it is done.\n");
     return 0;
@@ -22992,7 +23429,7 @@ function reportPinned(hookCommandList, io) {
   const binary = pinnedBinaryPath(home);
   const bundle = pinnedBundlePath(home);
   const refresh = (v, path) => v === VERSION ? "" : used.size > 0 && !used.has(path) ? " \u2014 no wired hook runs it" : ` \u2014 CLI is v${VERSION}, re-run \`secretgate init\` to refresh`;
-  if (existsSync12(binary)) {
+  if (existsSync13(binary)) {
     let v = "unknown";
     try {
       v = execFileSync2(binary, ["--version"], { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "ignore"] }).trim() || v;
@@ -23002,20 +23439,20 @@ function reportPinned(hookCommandList, io) {
     io.stdout(`binary    pinned at ${binary} (v${v}${refresh(v, binary)})
 `);
   }
-  if (existsSync12(bundle)) {
+  if (existsSync13(bundle)) {
     const v = /VERSION = "([^"]+)"/.exec(readFileSync20(bundle, "utf8"))?.[1] ?? "unknown";
     io.stdout(`bundle    pinned at ${bundle} (v${v}${refresh(v, bundle)})
 `);
   }
-  if (hookCommandList.length > 0 && !existsSync12(binary) && !existsSync12(bundle)) io.stdout("bundle    not pinned yet (run `secretgate init`)\n");
+  if (hookCommandList.length > 0 && !existsSync13(binary) && !existsSync13(bundle)) io.stdout("bundle    not pinned yet (run `secretgate init`)\n");
 }
 function reportMissingPrograms(commands2, label, io) {
-  const missing = new Set(commands2.map(hookProgram).filter((p) => !!p && isAbsolute7(p) && !existsSync12(p)));
+  const missing = new Set(commands2.map(hookProgram).filter((p) => !!p && isAbsolute7(p) && !existsSync13(p)));
   for (const p of missing) io.stdout(`${label}!! hooks run ${p}, which is MISSING \u2014 run \`secretgate init\` to re-pin it
 `);
   const runtimes = new Set(commands2.map(hookRuntime).filter((r) => r !== void 0));
   for (const r of runtimes) {
-    if (isAbsolute7(r) ? !existsSync12(r) : !onPath(r))
+    if (isAbsolute7(r) ? !existsSync13(r) : !onPath(r))
       io.stdout(
         `${label}!! hooks start ${r}, which is NOT FOUND${isAbsolute7(r) ? "" : " on PATH"} \u2014 run \`secretgate init\` to wire this node by its absolute path
 `
@@ -23027,7 +23464,7 @@ function reportMissingPrograms(commands2, label, io) {
 }
 function onPath(name) {
   const exts = process.platform === "win32" ? ["", ".exe", ".cmd"] : [""];
-  return (process.env.PATH ?? "").split(delimiter3).some((dir) => dir !== "" && exts.some((e) => existsSync12(join22(dir, name + e))));
+  return (process.env.PATH ?? "").split(delimiter3).some((dir) => dir !== "" && exts.some((e) => existsSync13(join23(dir, name + e))));
 }
 async function cmdStatus(args, io) {
   io.stdout(`secretgate ${VERSION}
@@ -23050,7 +23487,7 @@ async function cmdStatus(args, io) {
   if (here.disabled || pauses.length > 0) io.stdout("\n");
   const ccScopes = [["global ", claudeSettingsPath(false)]];
   if (!projectSettingsAliasesGlobal()) ccScopes.push(["project", claudeSettingsPath(true)]);
-  const codexHooks = readJsonSafe(join22(codexHome(), "hooks.json"));
+  const codexHooks = readJsonSafe(join23(codexHome(), "hooks.json"));
   const codexCommands = hookCommands(codexHooks, "codex");
   reportPinned([...ccScopes.flatMap(([, path]) => hookCommands(readJsonSafe(path), "claude-code")), ...codexCommands], io);
   const ccVersion = ccScopes.some(([, path]) => hookCommands(readJsonSafe(path), "claude-code").length > 0) ? claudeCodeVersion() : void 0;
@@ -23115,11 +23552,11 @@ async function cmdStatus(args, io) {
   reportMissingPrograms(codexCommands, "codex     ", io);
   const ocPlugin = opencodePluginFile(opencodeConfigDir());
   const ocPinned = ["opencode.json", "opencode.jsonc"].some((name) => {
-    const read = readJsonFile(join22(opencodeConfigDir(), name));
+    const read = readJsonFile(join23(opencodeConfigDir(), name));
     const plugin = read.ok ? read.value?.plugin : void 0;
     return Array.isArray(plugin) && plugin.some((p) => typeof p === "string" && /^secretgate@/.test(p));
   });
-  io.stdout(`opencode  ${existsSync12(ocPlugin) ? `wired (plugin file)` : ocPinned ? "wired (opencode.json npm pin)" : "not wired"}  ${opencodeConfigDir()}
+  io.stdout(`opencode  ${existsSync13(ocPlugin) ? `wired (plugin file)` : ocPinned ? "wired (opencode.json npm pin)" : "not wired"}  ${opencodeConfigDir()}
 `);
   const shell = loginShell();
   const rc = args[0] === "--rc" ? args[1] : shell && rcPath(shell);
@@ -23144,17 +23581,34 @@ async function cmdStatus(args, io) {
     scrubbed.last ? `history   last scrub ${scrubbed.last.at}: ${scrubbed.last.secrets} secret occurrence(s) masked (${scrubbed.total ?? scrubbed.last.secrets} in total)
 ` : "history   not scrubbed yet (the hooks start a background pass on each prompt; `secretgate scrub-history` for a full pass)\n"
   );
+  const sweeping = sweepStatus();
+  if (sweeping.marker) io.stdout(`history   ${sweepLine(sweeping.marker, sweeping.running)}
+`);
+  if (scrubbed.sweep)
+    io.stdout(
+      `history   last full transcript sweep completed ${scrubbed.sweep.at}: ${scrubbed.sweep.files} transcript(s), ${formatBytes(scrubbed.sweep.bytes)}, ${scrubbed.sweep.secrets} secret occurrence(s) masked
+`
+    );
   const vault = new Vault();
   const entries = vault.list();
   io.stdout(`vault     ${defaultVaultHome()} \u2014 ${entries.length} placeholder(s)`);
   try {
-    const mode = statSync9(join22(defaultVaultHome(), "vault.json")).mode & 511;
+    const mode = statSync9(join23(defaultVaultHome(), "vault.json")).mode & 511;
     io.stdout(mode === 384 ? "\n" : ` \u2014 WARNING: vault.json is ${mode.toString(8)}, expected 600
 `);
   } catch {
     io.stdout(" (no vault file yet)\n");
   }
   return 0;
+}
+function sweepLine(m, running) {
+  const state = running ? "running" : "pending (the next prompt resumes it, or `secretgate scrub-history --background`)";
+  if (m.agents && m.agents.length > 0 && !m.historiesDone) return `background pass ${state}: prompt history and logs first`;
+  if (!m.transcripts) return `background pass ${state}`;
+  const done = Math.min(m.total, m.done + (m.started ?? []).reduce((n, s) => n + s.detected, 0));
+  const pct = m.total > 0 ? Math.floor(done / m.total * 100) : 100;
+  const what = m.phase === "catch-up" ? "last round over the transcripts done before newer secrets were found" : "transcript sweep";
+  return `${what} ${state}: ${formatBytes(done)} of ${formatBytes(m.total)} (${pct}%), ${m.secrets} secret occurrence(s) masked so far`;
 }
 var commands = {
   init: cmdInit,

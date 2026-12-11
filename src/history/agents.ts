@@ -187,6 +187,8 @@ export interface HistoryScrubOptions {
   allowlist?: UserAllowlist;
   /** For tests: runs before each pass the lock holder makes. */
   beforePass?: () => void;
+  /** Called as each group of files is gone over: bytes done so far, bytes in all (the files' sizes when the pass began). */
+  onProgress?: (done: number, total: number) => void;
   /**
    * The environment the agents' directories are read from, to check a queued
    * transcript or log (see queuedTarget); default: this process's.
@@ -322,7 +324,8 @@ function trustedDir(dir: string, what: string): void {
   checkOwned(st, what);
 }
 
-function openScrubDir(home: string): string {
+/** secretgate's scrub directory, made (0700) if missing, and checked: the current user's alone, never a link. */
+export function openScrubDir(home: string): string {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const dir = scrubLockDir(home);
   trustedDir(dir, "directory");
@@ -393,8 +396,8 @@ function isStale(path: string, mtimeMs: number): boolean {
   return true;
 }
 
-function tryLock(home: string): number | undefined {
-  const path = lockPath(home);
+/** The scrub lock, or another lock file of the scrub directory (`path`): its descriptor, or undefined when held. */
+export function tryLock(home: string, path = lockPath(home)): number | undefined {
   openScrubDir(home);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -423,8 +426,7 @@ function tryLock(home: string): number | undefined {
   return undefined;
 }
 
-function unlock(fd: number, home: string): void {
-  const path = lockPath(home);
+export function unlock(fd: number, home: string, path = lockPath(home)): void {
   heldLocks.delete(path);
   // Only this lock: one taken over as stale since is another scrubber's now.
   const ours = stillAt(path, fd);
@@ -436,13 +438,24 @@ function unlock(fd: number, home: string): void {
   }
 }
 
-function touchLock(home: string): void {
+export function touchLock(home: string, path = lockPath(home)): void {
   try {
     const now = new Date();
     // Never through a link: lutimes leaves a link's target alone.
-    lutimesSync(lockPath(home), now, now);
+    lutimesSync(path, now, now);
   } catch {
     // gone: nothing to keep fresh
+  }
+}
+
+/** Is the lock at `path` held by a scrubber still at work (taken, and not stale)? Never throws. */
+export function lockHeld(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) return false;
+    return !isStale(path, st.mtimeMs);
+  } catch {
+    return false;
   }
 }
 
@@ -719,7 +732,7 @@ function release(entry: QueueEntry, stuck: Set<string>): void {
 }
 
 // Any valid entry left? (An invalid one goes on the way.)
-function queueHasWork(home: string, stuck: Set<string>, env: NodeJS.ProcessEnv): boolean {
+export function queueHasWork(home: string, stuck: Set<string>, env: NodeJS.ProcessEnv): boolean {
   try {
     return readQueue(home, stuck, env).length > 0;
   } catch {
@@ -735,7 +748,7 @@ const union = (a: readonly HistoryTarget[], b: readonly HistoryTarget[]): Histor
 
 const spent = (deadline: number | undefined): boolean => deadline !== undefined && performance.now() >= deadline;
 
-interface Deadlines {
+export interface Deadlines {
   detect: number | undefined;
   mask: number | undefined;
 }
@@ -764,26 +777,30 @@ function* ticking<T>(steps: Steps<T>, tick: () => void): Steps<T> {
 const GROUP_BYTES = 64 * 1024 * 1024;
 const GROUP_FILES = 64;
 
-function groupsOf(targets: readonly HistoryTarget[]): HistoryTarget[][] {
-  const groups: HistoryTarget[][] = [];
+/** A file's size, 0 when it cannot be read. */
+export const sizeOf = (path: string): number => {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0; // missing: the pass says so
+  }
+};
+
+function groupsOf(targets: readonly HistoryTarget[]): Array<{ files: HistoryTarget[]; bytes: number }> {
+  const groups: Array<{ files: HistoryTarget[]; bytes: number }> = [];
   let group: HistoryTarget[] = [];
   let bytes = 0;
   for (const t of targets) {
-    let size = 0;
-    try {
-      size = statSync(t.path).size;
-    } catch {
-      // missing: the pass says so
-    }
+    const size = sizeOf(t.path);
     if (group.length > 0 && (group.length >= GROUP_FILES || bytes + size > GROUP_BYTES)) {
-      groups.push(group);
+      groups.push({ files: group, bytes });
       group = [];
       bytes = 0;
     }
     group.push(t);
     bytes += size;
   }
-  if (group.length > 0) groups.push(group);
+  if (group.length > 0) groups.push({ files: group, bytes });
   return groups;
 }
 
@@ -794,7 +811,7 @@ function groupsOf(targets: readonly HistoryTarget[]): HistoryTarget[][] {
 // recorded new values is masked again, with those values only (the
 // incremental state makes that a search, no detection); a dry run counts each
 // group on its own. The holder refreshes its lock as it goes.
-function* passOver(
+export function* passOver(
   targets: readonly HistoryTarget[],
   opts: HistoryScrubOptions,
   deadlines: Deadlines,
@@ -827,10 +844,14 @@ function* passOver(
     );
   const groups = groupsOf(targets);
   const byGroup: ScrubResult[][] = [];
+  const total = groups.reduce((n, g) => n + g.bytes, 0);
+  let done = 0;
   for (const group of groups) {
-    const results = yield* run(group, opts.full);
+    const results = yield* run(group.files, opts.full);
     byGroup.push(results);
     if (results.some((r) => r.error === "vault")) break;
+    done += group.bytes;
+    opts.onProgress?.(done, total);
   }
   // The vault entries the last group masked with; an earlier group that
   // masked with fewer is masked again, incrementally.
@@ -840,7 +861,7 @@ function* passOver(
     for (let g = 0; g < byGroup.length - 1; g++) {
       const known = knownAt(byGroup[g]!);
       if (known < 0 || known >= last) continue;
-      const again = yield* run(groups[g]!, false);
+      const again = yield* run(groups[g]!.files, false);
       byGroup[g] = byGroup[g]!.map((r, i) => {
         const a = again[i]!;
         if (r.status !== "scanned") return r;
@@ -992,12 +1013,15 @@ export function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: Hist
 /** How a hook starts the background pass (tests: in-process, or recorded). */
 export type ScrubSpawner = (cwd: string | undefined, env: NodeJS.ProcessEnv) => void;
 
+/** The internal option of `scrub-history` that runs the pass the hooks and the plugin start. */
+export const AUTO_PASS_FLAG = "--auto";
+
 // The running program again (the pinned copy a hook runs, the binary, or the
 // bundle under its own node; never a program found in the project), detached
 // from the hook so the hook answers at once and the agent never waits for it.
 const spawnDetached: ScrubSpawner = (cwd, env) => {
   const self = childInvocation();
-  const child = spawn(self.file, [...self.args, "scrub-history", "--background"], {
+  const child = spawn(self.file, [...self.args, "scrub-history", AUTO_PASS_FLAG], {
     ...(cwd && existsSync(cwd) ? { cwd } : {}),
     env,
     detached: true,
@@ -1038,7 +1062,7 @@ export function requestBackgroundScrub(cwd?: string, env: NodeJS.ProcessEnv = pr
 }
 
 /**
- * The background pass itself (`scrub-history --background`): every agent, one
+ * The background pass itself (`scrub-history --auto`): every agent, one
  * generous budget, coalesced through the lock. Wherever it was started from,
  * only the user's own allowlist applies (see HistoryScrubOptions.allowlist).
  */

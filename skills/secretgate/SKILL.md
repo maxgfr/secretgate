@@ -89,7 +89,13 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
   while paused), over the prompt histories, every Claude Code session
   transcript (Claude Code copies a prompt there before its hook runs) and
   every OpenCode log (`opencode run` logs its command line), and
-  `secretgate status` shows the last one. Nothing is
+  `secretgate status` shows the last one. Past 64 MiB of Claude Code
+  transcripts, `init` masks the prompt histories and logs, then leaves the
+  transcripts to one detached, lowest-priority background sweep and returns
+  at once; the sweep works in short units that let the hooks' passes in
+  between, resumes after sleep or a crash (the next hook restarts it), and
+  `secretgate status` shows its progress. `secretgate scrub-history
+  --background` starts the same full pass that way. Nothing is
   scrubbed automatically while protection is paused or
   `SECRETGATE_NO_HISTORY_SCRUB=1` is set.
 - File writes and edits restore known `SECRETGATE_…` placeholders locally,
