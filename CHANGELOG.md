@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+# [1.12.0](https://github.com/maxgfr/secretgate/compare/v1.11.0...v1.12.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **history:** queue a hook's transcript_path only as a transcript, keep thinking blocks intact ([5118913](https://github.com/maxgfr/secretgate/commit/51189132ec963c7e5087c207b9e17bb20e2634b0))
+
+
+### Features
+
+* **history:** scrub typed secrets from agent prompt history, transcripts and logs ([2bfd5a0](https://github.com/maxgfr/secretgate/commit/2bfd5a06084d8d730456f34ce25ff479adc79df6))
+
 # [1.11.0](https://github.com/maxgfr/secretgate/compare/v1.10.1...v1.11.0) (2026-12-10)
 
 
