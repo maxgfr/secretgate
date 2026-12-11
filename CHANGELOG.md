@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+## [1.12.1](https://github.com/maxgfr/secretgate/compare/v1.12.0...v1.12.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **history:** keep --background as the hook pass, name the user sweep option --sweep ([187a868](https://github.com/maxgfr/secretgate/commit/187a868741b10ea84f7f70cfa69667608c6d19c6))
+* **history:** leave large Claude Code transcripts to a low-priority background sweep ([6d909a4](https://github.com/maxgfr/secretgate/commit/6d909a434aec454b4845239d54104e56ff196a53))
+
+
+### Performance Improvements
+
+* **history:** look for the detector's rule keywords in one pass over the text ([6c750cf](https://github.com/maxgfr/secretgate/commit/6c750cf91afad3fc3910e36b88be9f2fb84c3345))
+
 # [1.12.0](https://github.com/maxgfr/secretgate/compare/v1.11.0...v1.12.0) (2026-12-11)
 
 
