@@ -276,9 +276,11 @@ describe("redactText with the verifier", () => {
       }
       return [];
     };
-    // 60 ms in the verifier against a 40 ms budget for the rules: the rules
+    // 300 ms in the verifier against a 200 ms budget for the rules: the rules
     // still settle (a deadline counted from the start would have expired).
-    const r = redactText(`token: ${FAKE.githubPat}\n`, new Vault(), "test", { deadlineMs: 40 }, () => busy(60));
+    // The budget leaves room for a loaded machine: with 40 ms, the one-line
+    // scan itself ran out of it while a second full suite shared the CPU.
+    const r = redactText(`token: ${FAKE.githubPat}\n`, new Vault(), "test", { deadlineMs: 200 }, () => busy(300));
     expect(r.findings.map((f) => f.ruleId)).toEqual(["github-pat"]);
   });
 });

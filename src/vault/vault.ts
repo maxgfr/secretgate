@@ -231,6 +231,13 @@ export class Vault {
     return (placeholder) => (Object.hasOwn(entries, placeholder) ? entries[placeholder]?.secret : undefined);
   }
 
+  /** Every recorded value and its placeholder, oldest first (entries are only
+   *  ever appended), from ONE read and without the lock: the history scrubber
+   *  masks these in local files and must not hold the hooks back. */
+  secrets(): Array<{ placeholder: string; secret: string }> {
+    return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+  }
+
   list(): VaultListing[] {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
       placeholder,

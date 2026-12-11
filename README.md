@@ -127,6 +127,7 @@ anything per-use.
 | Oversized / un-scannable output | ✅ **withheld** (fail-closed), never passed raw | ✅ **withheld** via block-and-replace | ✅ withheld on scan failure |
 | Agent leaves the project [scope](#scope) | ✅ Read/Edit/Write/LS/Glob/Grep/Bash/MCP denied, search results filtered, `@path` blocked | ✅ shell/`apply_patch` denied | ✅ tools denied, glob/grep/list filtered, attachments removed |
 | Agent tries to switch secretgate off | ✅ **asks you** first | ✅ refused — you run it | ✅ refused — you run it |
+| Secret left in the host's local prompt history | ✅ never written raw to `history.jsonl`, but copied raw into the session transcript before the hook runs: both masked by a background pass each turn | ✅ `history.jsonl` masked by a background pass the prompt and Stop hooks start | ✅ `prompt-history.jsonl` and the log (`opencode run`'s command line) masked by a background pass the plugin starts on each prompt and idle |
 
 On Claude Code and Codex, a secret-bearing prompt is blocked before it reaches
 the model. Without the wrapper, review the masked copy, clear any restored
@@ -157,8 +158,8 @@ past the agent's timeout (which would otherwise fail open).
 | An agent running as you | it can reach anything your user can, given enough indirection | switching secretgate off from the agent needs your approval (Claude Code) or is refused (Codex, OpenCode); the OS sandbox is the hard boundary |
 | Claude Code failed tool calls | the output of a failed call cannot be redacted, only withheld by stopping (seen on Claude Code 2.1.263 and 2.1.323) | the turn stops before the request and the session is closed, because its transcript holds the raw output: start a fresh one. A false positive stops the turn too — `secretgate allow` the value, or pause with `/secretgate off` before running such a command. The hook behind it (`PostToolBatch`) is installed only for Claude Code 2.1.101 or later: an older one ignores a whole settings file that names a hook event it does not know (seen on 2.0.0 and 2.1.100, where no hook ran at all). `init` asks the `claude` on your PATH for its version and leaves the hook out otherwise (a `claude` inside the project or in a `node_modules/.bin` is never run, and output that is not `x.y.z (Claude Code)` counts as unknown); `status` says so, and warns if the entry and an older Claude Code ever meet |
 | Codex failed/unsupported tool output | `PostToolUse` only fires for successful supported tools; native output rewrite remains unsupported | Bash/apply_patch and successful MCP/local-function results are block-and-replace protected; an MCP result marked as an error can still bypass the post hook |
-| Host local prompt history | typed (not pasted) and unwrapped prompts can be saved before hooks in Codex `history.jsonl` and OpenCode `prompt-history.jsonl` (and Claude Code `history.jsonl`) | paste instead of typing secrets under the wrapper; Codex users can also set `history.persistence = "none"` |
-| A value pasted alone after typing its key context (e.g. `api_key = "` then paste) | the paste filter sees only the value, so contextual detection happens at submit time; the raw value appears in the composer and host history | the prompt hook blocks or auto-resends the masked prompt before it reaches the model; paste the key and value together to mask before the composer |
+| Host prompt history, before the hook runs | Codex and OpenCode save a typed or unwrapped prompt as typed, a few milliseconds before any hook sees it; Claude Code copies it into the session transcript, and OpenCode logs `opencode run`'s command line; OpenCode also keeps its last 50 prompts in memory and rewrites the file from them when it overflows | a background pass (started by the prompt hook, then every prompt, Stop/idle and wrapper exit) masks it in place with placeholders — see [Local prompt history](#local-prompt-history); paste under the wrapper to keep it off disk entirely; Codex users can also set `history.persistence = "none"` |
+| A value pasted alone after typing its key context (e.g. `api_key = "` then paste) | the paste filter sees only the value, so contextual detection happens at submit time; the raw value appears in the composer and, until the hooks scrub it, in the host's prompt history | the prompt hook blocks or auto-resends the masked prompt before it reaches the model; paste the key and value together to mask before the composer |
 | Fragmented paste-start marker | the terminal writes `ESC[200~` in a single write; transport fragmentation into three or more reads with delays after a released Escape can prevent paste recognition, leaving the raw text in the composer | none needed for local terminals; the prompt hook still blocks the prompt before it reaches the model, then the wrapper automatically resends it masked |
 | Nested agent auto-resend | a nested agent launched under the same wrapper and blocked within 5 seconds of your Enter can cause the wrapper to submit a harmless `go` to the foreground conversation | the nested session’s pending prompt is not replayed into the foreground session |
 | Codex local telemetry/logs | block-and-replace changes the model-visible result, not Codex's local logging copy | the raw result stays local; protect access to Codex logs and telemetry configuration |
@@ -167,7 +168,7 @@ past the agent's timeout (which would otherwise fail open).
 | Passphrases with spaces (`password = "correct horse battery"`) | a spaced value after a `password` key is a UI label or a sentence far more often than a credential — 155 of 649 such matches on a 42k-file corpus were labels like `"password": "Client Secret"` | gitleaks' own generic rule stops at `[\w.=-]` for the same reason; use a real password manager |
 | Restore → off-machine exfil | a prompt-injected agent could write a placeholder to a file (restored to the real value) then `git push` / upload it | Bash restore is **off** by default; the secret never reaches the model, only a file the agent already had write access to |
 | Images / clipboard / screenshots | no hook surface | — |
-| Secrets already in context before install | history is not rewritten | start a fresh session |
+| Secrets already in context before install | a conversation already sent is not rewritten (`init` does scrub the local prompt history, Claude Code transcripts and OpenCode logs; over many transcripts it says how long that will take first, about 2 MB/s) | start a fresh session |
 | A disabled run (see below) | you asked for it — nothing is scanned while it lasts | pauses expire on their own (60 min default, 24 h at most for a session pause), `status` leads with a banner, and no in-repo file can trigger one |
 
 > A blocked prompt is never sent to the LLM. Secretgate asks Claude Code to
@@ -176,6 +177,170 @@ past the agent's timeout (which would otherwise fail open).
 > `Original prompt:` in the **local** terminal or headless output
 > (`claude -p --output-format json`, `result` field), so treat that output as
 > sensitive before piping it to other systems.
+
+## Local prompt history
+
+Each agent keeps the prompts you typed in a local file, for its up-arrow
+recall. Codex and OpenCode write a prompt there **as typed, before any hook
+runs**, so a secret typed into the composer would stay on disk even though
+the model never saw it. Secretgate masks it in those files, without being
+asked:
+
+| Agent | File | Pass started by |
+|---|---|---|
+| Claude Code | `history.jsonl` in `CLAUDE_CONFIG_DIR` (default `~/.claude`) | prompt hook and Stop hook (Claude Code itself never saves a blocked or masked prompt raw) |
+| Claude Code | the session transcript, `projects/<project>/<session>.jsonl` in `CLAUDE_CONFIG_DIR`: Claude Code 2.1.345 copies every prompt into it (a `queue-operation` record) **before** the prompt hook runs, even one the hook then blocks (`claude -p "<prompt>"` included) | prompt hook and Stop hook, which queue that session's transcript for the pass; `scrub-history` and `init` go over every transcript, subagents' (`<session>/subagents/agent-*.jsonl`) included |
+| Codex | `$CODEX_HOME/history.jsonl` (default `~/.codex`) | prompt hook and Stop hook |
+| OpenCode | `prompt-history.jsonl` and `prompt-stash.jsonl` in `$XDG_STATE_HOME/opencode` (default `~/.local/state`) | plugin, just after each prompt and when the session goes idle |
+| OpenCode | its log, `*.log` in `$XDG_DATA_HOME/opencode/log` (default `~/.local/share`): OpenCode 2.5.1 logs its command line there, so `opencode run "<prompt>"` leaves the prompt as typed (non-JSON lines, masked as text) | every background pass (the newest log); `scrub-history` and `init` go over every log |
+
+The hooks never do the work themselves: once the prompt hook has decided (or
+at Stop), it starts one detached background `secretgate scrub-history
+--background` and answers at once, so a prompt waits no longer than without
+it (measured: within 1 ms of the baseline with a 3 MB history). That pass
+covers every agent's files. The OpenCode plugin starts the same pass with the
+program `init` pinned and wrote into the installed plugin; a plugin without
+one (a copy from a checkout), or whose program no longer starts (moved,
+deleted), does the pass in OpenCode's process instead, in slices of a few
+milliseconds that hand the event loop back in between (reading, hashing,
+detection and masking alike; a record of many megabytes is tokenized, decoded
+and searched a window at a time), so OpenCode's UI never waits for it; such a
+pass stops after a few seconds, and the next prompt or idle goes on from where
+it stopped. The plugin settles everything a pass needs (the environment,
+secretgate's home, your allowlist, whether it is paused) when the pass is asked
+for, not when it runs. `init` checks the installed plugin, in a scratch
+directory of its own (the profile in use is never touched, and the check waits
+for, or cancels, the plugin's pending passes before it removes that
+directory), and fails when it has no history scrubber (a copy from before it
+existed).
+`secretgate run` does a last pass when the agent exits, over the files of the
+agent's own environment (`--env CODEX_HOME=…` included), and `init` masks what
+was there before install (one summary line). Codex rollouts hold no typed
+secret (the hook blocks or masks it first), so they are left alone; neither
+Codex (0.177: its log is a SQLite table that holds no prompt, even under
+`RUST_LOG=trace`) nor Claude Code (2.1.345: no log by default, and its
+`--debug` file holds only the hook's masked answer) logs a prompt as typed.
+
+A transcript is masked like a history file (every record stays valid JSON, so
+`claude --resume` and `--continue` load it as before: the masked turn reads
+`Token **** deploy`). Claude Code creates a session's transcript only once
+its prompt hook has returned (under `-p` at least), so the scrubber waits for a
+queued transcript that does not exist yet, ten seconds at most. Cost, measured
+on synthetic transcripts (records shaped like 2.1.345's, tool results filled
+with source code): detection reads about 2 MB/s, so `init` or `scrub-history`
+over 60 MB of transcripts takes about 27 s. The background pass gives detection
+10 s per run and goes on from where it stopped at the next prompt or Stop,
+while every value the vault already knows (what the prompt hook just masked)
+is masked across the whole file in that same first run: a 20 MB transcript
+took 9 s the first time, then about 0.1 s per pass (only what was appended is
+detected). The hooks themselves only write a queue entry and start the pass
+(40–50 ms for the whole hook process).
+
+How it masks: the file is never rewritten, renamed or truncated. Each
+occurrence of a secret is overwritten **in place** with as many `*` as it has
+bytes: a 40-character token becomes 40 `*`. A mask is not a placeholder:
+nothing in a history file restores to anything, and no value can be read back
+from it. Every other byte, the file's inode, mode, owner and any symlink to it
+stay as they were, and an agent appending to it keeps appending. A JSON record
+(one per line, as every agent writes them: an object or an array, whatever
+whitespace leads to it) is matched on its decoded string literals, so any
+escape spelling the writer chose (`\u00E9` or `\u00e9`, `\/`, surrogate
+pairs) is found, and the mask covers the whole escape sequences the value was
+written with: it stays inside one string literal, the record stays valid JSON,
+and an `"id": 12345678` that happens to equal a secret stays a number. A
+record still being written is masked only inside the string literals it has
+already closed. A line that is not JSON is masked as text. Invalid UTF-8 reads as U+FFFD,
+as the detector saw it, and a value holding one is masked over the raw bytes
+it stands for. The detector
+decides which values are secret and records them in the vault; every copy of a
+recorded value is then masked wherever it is in the file, JSON-escaped or
+inside a longer word,
+including copies in older records (say `api_key = VALUE` arrives after a bare
+`VALUE`), and in every other history file of the same pass: detection goes
+over all of them before any is masked, so `--dry-run` counts exactly what the
+next pass masks. A hex value that is part of a complete `SECRETGATE_…`
+placeholder (12 or 16 hex digits) is left alone; anything else is a copy.
+A recorded value shorter than 8 bytes is not searched for across the file (out
+of context, it would match too much): when detection finds one in a record
+(a 6-character database password in its URL), its copies in that record's
+string values are masked, never a key, and a bare copy elsewhere stays.
+The history files belong to no project: the passes honor only your own
+allowlist (`~/.secretgate/allowlist.json`), never a project's
+`.secretgate.json`, whichever project a hook, the plugin, `run` or the command
+is started from; when your allowlist changes, every file is detected and
+masked again from its start.
+Only what was appended since the last pass is scanned
+(state in `~/.secretgate/scrub-state.json`, guarded from the agent like the
+rest of that directory). Every position the state keeps (how far masking got,
+how far detection got) carries a hash of the bytes it covers and the file's
+inode, and is checked against the file before it is used: a file whose
+earlier content changed in any way (OpenCode rewrites its file from memory,
+which can bring a raw entry back, even at the same length), was rotated or
+truncated is detected and masked again in full. Neither position ever goes
+past the start of a record still being written: once it is complete, it is
+masked and detected again, whole. A pass cut short by its time
+budget records how far it got, and the next one goes on from there. One
+scrubber runs at a time; the others hand it their files and exit. The lock
+names its holder; the holder refreshes it as it works, and it is taken over
+only once it has gone a minute without a refresh and its process is no longer
+running on this machine (or after ten minutes, whatever it says). A second
+scrubber in the same process never waits for that process's own lock. The
+hand-over is a queue directory (`~/.secretgate/scrub/queue`), one entry per
+history file, so a file queued twice is one entry; the scrubber holding the
+lock takes the entries for up to 30 seconds and removes each one once its
+file is done, so an entry left by a crash is simply taken by the next
+scrubber (an entry it cannot remove is left for the next one). The queue holds
+256 entries at most, and a submission past that is dropped, and reported as
+such (`scrub-history` exits 1 and says to run it again): an install has a
+handful of profiles, so the cap only bounds a runaway. The lock and the queue
+must belong to you and be writable by no one else (they are created `0700`;
+anything else is refused), are never followed through a symlink, and only a
+file named like an agent's history is ever taken from the queue: since only
+you can write there, an entry naming any such file is your own request. A
+transcript or a log is held to its place as well, checked (links resolved)
+against the environment of the scrubber that takes it: a `.jsonl` file under
+`<CLAUDE_CONFIG_DIR or ~/.claude>/projects/`, a `.log` file directly inside
+OpenCode's log directory; any other entry is dropped. A transcript queued under
+one `CLAUDE_CONFIG_DIR` and taken by a scrubber started under another is
+dropped too: the session's next hook queues it again.
+
+A vault that cannot be read (its `vault.key` missing, or not the one the vault
+was written with) masks nothing: `init` finishes and says history scrubbing was
+skipped, `scrub-history` says so in one line and exits 1, a background pass
+exits quietly and leaves the queue for a pass that can read it.
+
+**The race that remains.** Each write is checked first: the bytes must still
+be the secret, and the path must still lead to the same file. Between that
+check and the write there is a window of a few microseconds. An agent that
+truncates and rewrites the file in place exactly then would get those few
+bytes of `*` over its new content at the same offset. If the new file is
+shorter than that offset, the write would leave a hole of NUL bytes up to it:
+that is detected right after the write and the file cut back to where the
+hole starts, the agent's own end of file. Appends and rename-based rewrites
+are not affected.
+
+Nothing is masked while secretgate is [turned off](#turning-it-off-for-one-run):
+the next pass after the pause catches up. `SECRETGATE_NO_HISTORY_SCRUB=1`
+turns every automatic and `init` pass off (test harnesses that run an agent
+against your real config directory with a throwaway `SECRETGATE_HOME` must set
+it: a pass would rewrite your real history from a vault that is about to go).
+`init` honors `SECRETGATE_DISABLE`, a directory pause covering where it runs
+and, when an agent runs it (`CLAUDE_CODE_SESSION_ID` or Codex's
+`CODEX_THREAD_ID` in its environment), a pause of exactly that session: a
+pause of another session, even one last seen in the same directory, does not
+count. From a plain shell no session pause applies: it covers that agent run
+only.
+An explicit `scrub-history` always runs, and says so when secretgate is paused.
+
+```sh
+secretgate scrub-history --dry-run     # what would change, per file
+secretgate scrub-history               # every agent, no time limit
+secretgate scrub-history --codex       # one agent
+```
+
+`secretgate status` shows when the last pass ran and how many occurrences it
+masked. Recalling a scrubbed prompt with the up arrow brings back its masked
+form, `*` where the secret was.
 
 ## Paste firewall (`secretgate run`)
 
@@ -435,6 +600,7 @@ secretgate uninstall  (same flags — removes exactly what install added)
 secretgate status     doctor: wiring, engines, vault health, limitations
 secretgate scan       <file|dir|-> [--json] [--exclude <glob>] [--no-gitleaks]   exit 1 on findings
 secretgate pipe       stdin -> stdout, secrets redacted
+secretgate scrub-history  [--claude-code|--codex|--opencode|--all] [--dry-run]   mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs, in place
 secretgate allow      [<value> | - | --placeholder SECRETGATE_…] | --rule <id> | --path <glob>   no value: hidden prompt
 secretgate trust      [--revoke]   let the hooks honor this repo's .secretgate.json allowlist
 secretgate scope      [check <path…>]   show the project scope / exit 1 if a path is outside it
@@ -447,6 +613,7 @@ secretgate hook       <agent> <event>        (internal hook entrypoint)
 
 Environment: `SECRETGATE_HOME` (state dir, default `~/.secretgate`),
 `SECRETGATE_DISABLE=1` (firewall off for this process),
+`SECRETGATE_NO_HISTORY_SCRUB=1` (no automatic or `init` pass over the agents' prompt history; `scrub-history` still runs on request),
 `SECRETGATE_DEBUG=verifier` (each hook writes what the verifier did to stderr: counts and times, never a value),
 `SECRETGATE_CLAUDE_CODE_VERSION` (the Claude Code version `init` and `status`
 should assume when `claude --version` cannot be run from their shell).
@@ -487,7 +654,10 @@ account is needed. `node tests/e2e/live-agents.mjs codex` selects one agent.
 `pnpm run test:paste` builds the bundle and launches the three real interactive
 TUIs in isolated PTYs against loopback models. It verifies paste masking,
 restore-on-write, manual prompt resend (or OpenCode's in-place redaction),
-argument masking, and automatic typed-secret resend. No account is needed;
+argument masking, and automatic typed-secret resend. After each scenario, with
+and without the wrapper, it also requires the raw synthetic secret to be absent
+from every prompt history and session transcript the agent wrote (the restore
+turn's own transcript excepted, since it logs the restored file). No account is needed;
 Bun and the agent CLIs must be installed. To select a single agent after
 building, use `bun tests/e2e/paste-agents.mjs codex`.
 
@@ -501,7 +671,12 @@ OpenCode also scans tool history before model conversion, including restored
 write arguments and errors. Disabling protection intentionally skips this scan.
 
 Install/uninstall preserve existing rules and foreign hooks, and keep a
-settings file's permissions. A settings file that is a symlink is written
+settings file's permissions. Secretgate's own hook entries are updated where
+they are, appended only when new, and removed alone on uninstall; no other
+tool's entry is reordered or rewritten. Codex keys the trust of each hook by
+its position in `hooks.json`, so secretgate never writes another tool's trust
+entry, and when taking its own entry out moves the hooks after it, their trust
+entries move to their new keys, unchanged (checked against the real Codex). A settings file that is a symlink is written
 through when it resolves inside its own tree (the project for `--project`, your
 home directory otherwise: a dotfiles checkout) to a file of the same name, or
 to one in a `.claude`/`.codex`/`opencode` directory. Any other link is refused

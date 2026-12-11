@@ -21,6 +21,16 @@ afterEach(() => {
 const read = () => JSON.parse(readFileSync(settingsPath, "utf8"));
 
 describe("installClaudeCode", () => {
+  it("wires a Stop hook that scrubs the prompt history, whatever the version, and removes it on uninstall", () => {
+    for (const claudeVersion of [undefined, "2.0.0 (Claude Code)", "2.1.341 (Claude Code)"]) {
+      installClaudeCode({ settingsPath, command, claudeVersion });
+      expect(read().hooks.Stop).toEqual([{ hooks: [{ type: "command", command: `${command} hook claude-code stop`, timeout: 30 }] }]);
+      uninstallClaudeCode({ settingsPath });
+      expect(read().hooks).toBeUndefined();
+      rmSync(settingsPath);
+    }
+  });
+
   it("wires PostToolBatch, the only hook that sees a failed call's output, and removes it on uninstall", () => {
     installClaudeCode({ settingsPath, command, claudeVersion: "2.1.323 (Claude Code)" });
     const group = read().hooks.PostToolBatch;
@@ -43,7 +53,7 @@ describe("installClaudeCode", () => {
   it("leaves PostToolBatch out for a Claude Code that would drop the whole file, or an unknown one", () => {
     for (const claudeVersion of [undefined, "", "2.0.0 (Claude Code)", "2.1.100", "1.0.128", "not a version"]) {
       installClaudeCode({ settingsPath, command, claudeVersion });
-      expect(Object.keys(read().hooks).sort(), String(claudeVersion)).toEqual(["PostToolUse", "PreToolUse", "UserPromptSubmit"]);
+      expect(Object.keys(read().hooks).sort(), String(claudeVersion)).toEqual(["PostToolUse", "PreToolUse", "Stop", "UserPromptSubmit"]);
       rmSync(settingsPath);
     }
     for (const claudeVersion of ["2.1.101", "2.1.263 (Claude Code)", "2.2.0", "3.0.1"]) {
@@ -140,6 +150,36 @@ describe("installClaudeCode", () => {
     writeFileSync(settingsPath, "{ model: broken,, }");
     expect(() => installClaudeCode({ settingsPath, command })).toThrow(SettingsParseError);
     expect(readFileSync(settingsPath, "utf8")).toBe("{ model: broken,, }");
+  });
+});
+
+// The same rule as for Codex (where a hook's trust is keyed by its position):
+// ours is updated where it is, nobody else's entry moves or changes.
+describe("installClaudeCode — other tools' hooks keep their place", () => {
+  const observer = { type: "command", command: 'node "/opt/observer/hook.mjs"', timeout: 30 };
+  const old = (event: string) => ({ hooks: [{ type: "command", command: `node "/old/secretgate.mjs" hook claude-code ${event}` }] });
+
+  it("upgrade: ours is updated in place, the hook after it stays second", () => {
+    writeFileSync(settingsPath, JSON.stringify({ hooks: { UserPromptSubmit: [old("user-prompt-submit"), { hooks: [observer] }] } }));
+    installClaudeCode({ settingsPath, command });
+    expect(read().hooks.UserPromptSubmit).toEqual([
+      { hooks: [{ type: "command", command: `${command} hook claude-code user-prompt-submit`, timeout: 30 }] },
+      { hooks: [observer] },
+    ]);
+    uninstallClaudeCode({ settingsPath });
+    expect(read().hooks).toEqual({ UserPromptSubmit: [{ hooks: [observer] }] });
+  });
+
+  it("keeps another tool's group with no handler, or with handlers it cannot read, as it is", () => {
+    const empty = { matcher: "Bash", hooks: [] };
+    const odd = { matcher: "Read", hooks: { note: "not a list" } };
+    writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: [empty, odd, old("pre-tool-use")] } }));
+    installClaudeCode({ settingsPath, command });
+    const pre = read().hooks.PreToolUse;
+    expect(pre.slice(0, 2)).toEqual([empty, odd]);
+    expect(pre[2].hooks[0].command).toBe(`${command} hook claude-code pre-tool-use`);
+    uninstallClaudeCode({ settingsPath });
+    expect(read().hooks.PreToolUse).toEqual([empty, odd]);
   });
 });
 

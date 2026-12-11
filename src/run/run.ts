@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
+import { agentsOfCommand, historyScrubDisabled, scrubHistory } from "../history/agents.js";
 import { SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
 import { redactText, redactTextSafely } from "../redact.js";
 import { Vault } from "../vault/vault.js";
@@ -294,6 +295,21 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
   }
 }
 
+// Time the final history pass may add to the agent's exit.
+const EXIT_SCRUB_BUDGET_MS = 2000;
+
+// The agent has exited, and with it anything it would still append: one last
+// pass over its prompt history, unless secretgate is paused here. The files
+// are the CHILD's (`--env CODEX_HOME=…` moves them); a scrubber already at
+// work takes them over through the lock's queue.
+function scrubAfterExit(cmd: string, cwd: string, env: NodeJS.ProcessEnv): void {
+  try {
+    if (!disableState({ cwd }).disabled && !historyScrubDisabled(env)) scrubHistory(agentsOfCommand(cmd), { budgetMs: EXIT_SCRUB_BUDGET_MS }, env);
+  } catch {
+    // Housekeeping: the next hook or `secretgate scrub-history` retries.
+  }
+}
+
 export async function runWrapped(argv: string[], io: Io): Promise<number> {
   const env = { ...process.env };
   let i = 0;
@@ -319,10 +335,15 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
     return 2;
   }
   const cwd = process.cwd();
+  const exited = (code: number): number => {
+    scrubAfterExit(cmd, cwd, env);
+    return code;
+  };
   const tty = !io.stdin && process.stdin.isTTY && process.stdout.isTTY;
   if (tty && typeof Bun === "undefined") {
     const bun = findBun();
     const context = currentContext();
+    // The Bun process this hands over to does the final pass itself.
     if (bun && selfForm(context.modulePath) === "bundle") return plain(bun, [context.modulePath, "run", ...argv], io, process.env);
   }
 
@@ -393,11 +414,11 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
         input = "";
       }
     }
-    return plain(cmd, masked, io, env, input);
+    return exited(await plain(cmd, masked, io, env, input));
   }
   if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
     try {
-      return await runPty([cmd, ...masked], cwd, env, (text) => redact(text, "run:paste").text);
+      return exited(await runPty([cmd, ...masked], cwd, env, (text) => redact(text, "run:paste").text));
     } catch (err) {
       return spawnFailure(err, io);
     }
@@ -406,5 +427,5 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
     io.stderr("secretgate run: paste masking needs the secretgate binary or bun; install it or run the agent directly\n");
     return 1;
   }
-  return plain(cmd, masked, io, env);
+  return exited(await plain(cmd, masked, io, env));
 }

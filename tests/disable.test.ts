@@ -263,3 +263,14 @@ describe("describeDisable", () => {
     );
   });
 });
+
+describe("envSessions", () => {
+  it("names exactly the sessions the environment names, never one recorded in the directory", async () => {
+    const { envSessions, recordSession } = await import("../src/disable.js");
+    recordSession("recorded-here", process.cwd());
+    expect(envSessions({})).toEqual([]);
+    expect(envSessions({ CODEX_THREAD_ID: " thread-a " })).toEqual(["thread-a"]);
+    expect(envSessions({ CLAUDE_CODE_SESSION_ID: "c1", CODEX_THREAD_ID: "c1" })).toEqual(["c1"]);
+    expect(envSessions({ CLAUDE_CODE_SESSION_ID: "c1", CODEX_THREAD_ID: "t1" })).toEqual(["c1", "t1"]);
+  });
+});

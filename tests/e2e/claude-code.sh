@@ -14,6 +14,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$(mktemp -d)"
 export SECRETGATE_HOME="$WORK/.secretgate"
+# Claude Code runs against the user's real config dir here, and the vault is
+# deleted on exit: a history pass would rewrite the real history from it.
+export SECRETGATE_NO_HISTORY_SCRUB=1
 trap 'rm -rf "$WORK"' EXIT
 
 CLAUDE_ARGS=(--model "${SECRETGATE_TEST_MODEL:-claude-fable-5-1}" --setting-sources project --strict-mcp-config --mcp-config '{"mcpServers":{}}')

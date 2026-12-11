@@ -1,8 +1,8 @@
-import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { covers, repositoryRoot } from "./paths.js";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { defaultVaultHome } from "./vault/vault.js";
 
 // How this CLI is running, and so how it must invoke itself (hooks, self-tests):
@@ -66,20 +66,67 @@ export function stableRuntime(execPath: string, pathEnv = process.env.PATH ?? ""
   return execPath;
 }
 
-export function trustedExecutable(file: string): string | undefined {
+// Can the project around the current directory (its repository, or that
+// directory) have put this path there? An absolute path that lies outside it,
+// lexically and once resolved, cannot. Run from the home directory there is no
+// project to exclude: the user's own `~/.local/bin` is theirs.
+function outsideProject(): (p: string) => boolean {
   const project = repositoryRoot(process.cwd()) ?? process.cwd();
   const lexicalProject = (p: string) => {
     const rel = relative(resolve(project), resolve(p));
     return rel === "" || (!rel.startsWith(".." + sep) && rel !== ".." && !isAbsolute(rel));
   };
-  const trusted = (p: string) =>
-    isAbsolute(p) && !/[\\/]node_modules[\\/]\.bin(?:[\\/]|$)/.test(p) && (covers(project, homedir()) || (!lexicalProject(p) && !covers(project, p)));
+  return (p: string) => isAbsolute(p) && (covers(project, homedir()) || (!lexicalProject(p) && !covers(project, p)));
+}
+
+const PACKAGE_BIN = /[\\/]node_modules[\\/]\.bin(?:[\\/]|$)/;
+
+export function trustedExecutable(file: string): string | undefined {
+  const outside = outsideProject();
+  const trusted = (p: string) => !PACKAGE_BIN.test(p) && outside(p);
   if (!trusted(file)) return undefined;
   try {
     const real = realpathSync(file);
     if (!trusted(realpathSync(dirname(file))) || !trusted(real)) return undefined;
     accessSync(real, constants.X_OK);
     return statSync(real).isFile() ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The version of the npm package `pkg` that `file` (a program on PATH) belongs
+ * to, read from that package's package.json: the program itself is never run.
+ * `file` is followed to its real path (npm links `<prefix>/node_modules/.bin/x`
+ * and `<prefix>/bin/x` into the package), and the nearest package.json above
+ * it decides: it must name `pkg`, or the answer is undefined.
+ *
+ * This is how a `node_modules/.bin` entry gets a version at all
+ * (trustedExecutable refuses to run one), and it is read only when the entry,
+ * its directory, the program and the package.json all lie outside the project
+ * (see outsideProject). A `node_modules/.bin` INSIDE the project stays
+ * skipped: a repository can ship both the link and a package.json that claims
+ * any version. A forged recent one would have `init` write settings that an
+ * older Claude Code drops whole; a forged old one would drop a check. Reading
+ * the file runs nothing, so a local prefix outside the project (`npm install
+ * --prefix ~/tools …`) is as trustworthy as a global install.
+ */
+export function trustedPackageVersion(file: string, pkg: string): string | undefined {
+  const outside = outsideProject();
+  if (!outside(file)) return undefined;
+  try {
+    const real = realpathSync(file);
+    if (!outside(realpathSync(dirname(file))) || !outside(real) || !statSync(real).isFile()) return undefined;
+    for (let dir = dirname(real); ; dir = dirname(dir)) {
+      const manifest = join(dir, "package.json");
+      if (existsSync(manifest)) {
+        if (!outside(manifest)) return undefined;
+        const meta = JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown; version?: unknown };
+        return meta?.name === pkg && typeof meta.version === "string" ? meta.version : undefined;
+      }
+      if (dirname(dir) === dir) return undefined;
+    }
   } catch {
     return undefined;
   }
@@ -153,6 +200,29 @@ export function runningInvocation(ctx: SelfContext = currentContext()): Invocati
   if (form === "binary") return { file: ctx.execPath, args: [] };
   if (form === "bundle") return { file: ctx.execPath, args: [ctx.modulePath] };
   return { file: ctx.execPath, args: [join(dirname(ctx.modulePath), "main.ts")] };
+}
+
+/** How to run this program as a child process (the verifier's job, the
+ *  background history scrubber): the running program itself. From the
+ *  TypeScript sources (tests, a checkout), the checkout's built bundle
+ *  (scripts/secretgate.mjs, what CI builds before the tests and every
+ *  supported Node runs, as the e2e tests do); without one, the sources
+ *  themselves, which needs a Node that transforms types (22.18 to 25). */
+export function childInvocation(ctx: SelfContext = currentContext()): Invocation {
+  if (selfForm(ctx.modulePath) !== "dev") return runningInvocation(ctx);
+  const src = dirname(ctx.modulePath);
+  const bundle = join(src, "..", "scripts", "secretgate.mjs");
+  if (existsSync(bundle)) return { file: process.execPath, args: [bundle] };
+  return {
+    file: process.execPath,
+    args: [
+      "--experimental-transform-types",
+      "--no-warnings",
+      "--import",
+      pathToFileURL(join(src, "..", "scripts", "ts-resolve.mjs")).href,
+      join(src, "main.ts"),
+    ],
+  };
 }
 
 function samePath(a: string, b: string): boolean {

@@ -141,6 +141,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # The Codex phase runs `init --shell`, whose wrapper needs Bun (it fails
+      # closed without it); the same pin as binary-smoke.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
       - name: Install pinned agent CLI
         shell: bash
         run: |

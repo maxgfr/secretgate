@@ -1,9 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { disableState, recordSession } from "../src/disable.js";
+import { historyFiles } from "../src/history/agents.js";
+import { bakeInvocation } from "../src/install/opencode.js";
 import { Vault } from "../src/vault/vault.js";
 import { FAKE } from "./fixtures/fake-tokens.js";
 
@@ -512,7 +515,7 @@ describe("secretgate status", () => {
     process.env.HOME = home;
     process.chdir(work);
     mkdirSync(join(home, ".claude"), { recursive: true });
-    const command = `"${join(home, "gone", "node")}" "${join(home, "x.mjs")}" hook claude-code pre-tool-use`;
+    const command = `"${join(home, "gone", "node")}" "${join(home, "secretgate.mjs")}" hook claude-code pre-tool-use`;
     writeFileSync(
       join(home, ".claude", "settings.json"),
       JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] } }),
@@ -538,7 +541,7 @@ describe("secretgate status", () => {
     await run(["install", "--claude-code"], capture().io);
     const after = capture();
     await run(["status"], after.io);
-    expect(after.text()).toContain("wired (4 hooks");
+    expect(after.text()).toContain("wired (5 hooks");
     expect(after.text()).not.toContain("no PostToolBatch hook");
   });
 
@@ -559,7 +562,7 @@ describe("secretgate status", () => {
       expect(Object.keys(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).hooks)).not.toContain("PostToolBatch");
       const status = capture();
       await run(["status"], status.io);
-      expect(status.text(), version).toContain("wired (3 hooks");
+      expect(status.text(), version).toContain("wired (4 hooks");
       expect(status.text(), version).toContain("no PostToolBatch hook");
     }
   });
@@ -853,6 +856,108 @@ describe("secretgate __verify-opencode", () => {
     const c = capture();
     expect(await run(["__verify-opencode", plugin], c.io)).toBe(1);
     expect(c.errText()).toContain("prompt redaction failed");
+  });
+
+  describe("the history scrubber is part of the check", () => {
+    let saved: Record<string, string | undefined>;
+    beforeEach(() => {
+      saved = { NO: process.env.SECRETGATE_NO_HISTORY_SCRUB, XDG: process.env.XDG_STATE_HOME };
+      delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
+      process.env.XDG_STATE_HOME = join(work, "state");
+    });
+    afterEach(() => {
+      for (const [k, v] of [
+        ["SECRETGATE_NO_HISTORY_SCRUB", saved.NO],
+        ["XDG_STATE_HOME", saved.XDG],
+      ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    it("passes the built plugin, history included", async () => {
+      const c = capture();
+      expect(await run(["__verify-opencode", join(__dirname, "..", "scripts", "secretgate-opencode.mjs")], c.io)).toBe(0);
+      expect(c.errText()).toBe("");
+    });
+
+    it("never touches the active profile, whoever runs it", async () => {
+      // The profile OpenCode is using: a history, secretgate's own home.
+      const history = historyFiles("opencode")[0]!;
+      mkdirSync(dirname(history), { recursive: true });
+      const record = `${JSON.stringify({ input: "an ordinary prompt", parts: [] })}\n`;
+      writeFileSync(history, record);
+      const sgHome = process.env.SECRETGATE_HOME!;
+      mkdirSync(sgHome, { recursive: true });
+      const listing = () => readdirSync(sgHome, { recursive: true }).map(String).sort();
+      const before = listing();
+      const env = { HOME: process.env.HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME, SECRETGATE_HOME: sgHome };
+      const c = capture();
+      expect(await run(["__verify-opencode", join(__dirname, "..", "scripts", "secretgate-opencode.mjs")], c.io)).toBe(0);
+      expect(readFileSync(history, "utf8")).toBe(record);
+      expect(readdirSync(dirname(history))).toEqual(["prompt-history.jsonl"]);
+      expect(listing()).toEqual(before);
+      // And the environment is the caller's again.
+      expect({ HOME: process.env.HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME, SECRETGATE_HOME: process.env.SECRETGATE_HOME }).toEqual(env);
+    });
+
+    // The plugin's prompt check leaves a pass 100 ms away: it must neither
+    // outlive the verification nor run against the caller's profile.
+    it.each([
+      ["in-process (no scrubber baked in)", undefined],
+      ["a baked scrubber that cannot start (falls back in-process)", { file: "/nonexistent/secretgate", args: [] }],
+    ])(
+      "leaves the caller's history byte-identical 2 s after it returns: %s",
+      async (_label, invocation) => {
+        const bundle = readFileSync(join(__dirname, "..", "scripts", "secretgate-opencode.mjs"), "utf8");
+        const plugin = join(work, `plugin-${invocation ? "baked" : "plain"}.mjs`);
+        writeFileSync(plugin, bakeInvocation(bundle, invocation));
+        const history = historyFiles("opencode")[0]!;
+        mkdirSync(dirname(history), { recursive: true });
+        const record = `${JSON.stringify({ input: `deploy with ${FAKE.githubPat}`, parts: [] })}\n`;
+        writeFileSync(history, record);
+        const c = capture();
+        expect(await run(["__verify-opencode", plugin], c.io)).toBe(0);
+        await new Promise((r) => setTimeout(r, 2_000));
+        expect(readFileSync(history, "utf8")).toBe(record);
+      },
+      30_000,
+    );
+
+    it("fails a plugin that registers no history scrubber", async () => {
+      // The built plugin, minus its idle registration (and so its history pass).
+      const plugin = join(work, "no-idle.mjs");
+      const real = JSON.stringify(join(__dirname, "..", "scripts", "secretgate-opencode.mjs"));
+      writeFileSync(
+        plugin,
+        `import real from ${real};\nexport default { id: real.id, async setup(ctx) {\n` +
+          `  const hook = (name, cb) => (name === "experimental.idle" ? Promise.resolve() : ctx.session.hook(name, cb));\n` +
+          `  return real.setup({ ...ctx, session: { ...ctx.session, hook } });\n} };\n`,
+      );
+      const c = capture();
+      expect(await run(["__verify-opencode", plugin], c.io)).toBe(1);
+      expect(c.errText()).toContain("history scrubber");
+    });
+
+    // The v1.11.0 plugin: from the release commit, when the checkout has it (not a shallow clone).
+    const v1110 = (() => {
+      try {
+        return execFileSync("git", ["show", "6c1a012:scripts/secretgate-opencode.mjs"], {
+          cwd: join(__dirname, ".."),
+          maxBuffer: 64 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+      } catch {
+        return undefined;
+      }
+    })();
+    it.skipIf(!v1110)("fails the v1.11.0 plugin, which has no history scrubber", async () => {
+      const plugin = join(work, "v1.11.0.mjs");
+      writeFileSync(plugin, v1110!);
+      const c = capture();
+      expect(await run(["__verify-opencode", plugin], c.io)).toBe(1);
+      expect(c.errText()).toContain("history scrubber");
+    });
   });
 
   it("fails on a plugin without the { id, setup } definition", async () => {

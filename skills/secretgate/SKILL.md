@@ -74,6 +74,24 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
 - Supported tool results are masked automatically. Claude Code uses a native
   output rewrite; Codex replaces the result with redacted hook feedback;
   OpenCode redacts tool results and restored arguments in model-bound history.
+- Codex and OpenCode save a typed prompt to their local history before any
+  hook runs. The prompt and Stop hooks (Codex, Claude Code) and the OpenCode
+  plugin start a detached background pass that masks secrets in those files
+  in place (each secret byte becomes `*`; values are matched on the decoded
+  JSON text, whatever escapes the host wrote, and masked only inside JSON
+  string literals, nothing else touched; nothing there restores to a value),
+  and the wrapper's exit does a last one; `init` masks what was there before.
+  When the OpenCode plugin cannot start that pass, it runs it in OpenCode's
+  process in short slices, so the UI never waits for it.
+  The history belongs to no project: only the user's own allowlist applies
+  to it, never a project's.
+  `secretgate scrub-history [--dry-run]` runs a full pass on request (even
+  while paused), over the prompt histories, every Claude Code session
+  transcript (Claude Code copies a prompt there before its hook runs) and
+  every OpenCode log (`opencode run` logs its command line), and
+  `secretgate status` shows the last one. Nothing is
+  scrubbed automatically while protection is paused or
+  `SECRETGATE_NO_HISTORY_SCRUB=1` is set.
 - File writes and edits restore known `SECRETGATE_…` placeholders locally,
   including Codex/OpenCode `apply_patch`. Claude Code's normal permission flow
   remains in force. Bash restoration stays off unless `restoreBash: true` is

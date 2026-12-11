@@ -1,7 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { currentContext, type Invocation, runningInvocation, selfForm } from "../self.js";
+import { childInvocation, type Invocation } from "../self.js";
 import type { JobResult, VerifierJob } from "./job.js";
 
 // The verifier's hard bound. The generator's frozen regexes and the model run
@@ -18,22 +16,7 @@ export type JobOutcome = { ok: true; result: JobResult; ms: number } | { ok: fal
 export type JobRunner = (job: VerifierJob, hardMs: number) => JobOutcome;
 
 /** How to run this program as the verifier's child. */
-export function childInvocation(): Invocation {
-  const ctx = currentContext();
-  if (selfForm(ctx.modulePath) !== "dev") return runningInvocation(ctx);
-  // From the sources (tests, Node >= 22.18): Node transforms the types, a hook resolves `.js` to `.ts`.
-  const src = dirname(ctx.modulePath);
-  return {
-    file: process.execPath,
-    args: [
-      "--experimental-transform-types",
-      "--no-warnings",
-      "--import",
-      pathToFileURL(join(src, "..", "scripts", "ts-resolve.mjs")).href,
-      join(src, "main.ts"),
-    ],
-  };
-}
+export { childInvocation };
 
 const isResult = (v: unknown): v is JobResult => {
   const r = v as JobResult | null;

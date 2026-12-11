@@ -1,7 +1,11 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, type SecretgateConfig } from "../config.js";
+import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
+import { historyScrubDisabled, scrubHistoryAsync } from "../history/agents.js";
 import { preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
@@ -9,7 +13,7 @@ import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
 import { sensitivePathMatch } from "../paths.js";
 import { redactReason, restorePlaceholders } from "../redact.js";
 import { accessViolation, filterSearchOutput, promptScopeViolation } from "../scope.js";
-import { Vault } from "../vault/vault.js";
+import { defaultVaultHome, Vault } from "../vault/vault.js";
 
 // OpenCode 2 plugin — bundled standalone as scripts/secretgate-opencode.mjs and
 // installed into <config>/plugins/secretgate.js (<config> = $OPENCODE_CONFIG_DIR,
@@ -150,12 +154,41 @@ function redactionMemo() {
 
 const WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
 
+// Long enough for the TUI's own append to land, short enough to beat the reply.
+const SCRUB_DELAY_MS = 100;
+// When no scrubber can be started, the pass runs in OpenCode's own process,
+// in slices of a few milliseconds that give its event loop the turn in
+// between (reads, hashing, detection and masking alike), so the UI never
+// waits for it. Its wall time is bounded: what it has not done by then (a
+// huge history, a full rescan) is left for the next prompt or idle, which
+// goes on from where it stopped.
+const IN_PROCESS_DETECT_MS = 2_000;
+const IN_PROCESS_WALL_MS = 5_000;
+
+// The installer bakes the pinned secretgate invocation into the copy it
+// installs (`secretgate init --opencode`), replacing this placeholder string
+// with its JSON. The plugin then starts the same detached background scrubber
+// the Claude Code and Codex hooks start, and OpenCode never waits for it. An
+// object property, so the bundler cannot fold the comparison away.
+const BAKED = { invocation: "@@SECRETGATE_INVOCATION@@" };
+
+function bakedInvocation(): { file: string; args: string[] } | undefined {
+  if (BAKED.invocation.startsWith("@@SECRETGATE_")) return undefined;
+  try {
+    const inv = JSON.parse(BAKED.invocation) as { file?: unknown; args?: unknown };
+    if (typeof inv.file === "string" && Array.isArray(inv.args) && inv.args.every((a) => typeof a === "string")) return { file: inv.file, args: inv.args };
+  } catch {
+    // A damaged copy: the in-process pass remains.
+  }
+  return undefined;
+}
+
 // Shapes of the OpenCode 2 plugin context this adapter relies on. Kept
 // structural (no @opencode/plugin dependency): the bundle is standalone.
 interface PluginContext {
   location?: { directory?: unknown };
   session: {
-    hook(name: "context" | "prompt", callback: (event: any) => unknown): Promise<unknown>;
+    hook(name: "context" | "prompt" | "experimental.idle", callback: (event: any) => unknown): Promise<unknown>;
     get(input: { sessionID: string }): Promise<unknown>;
   };
   tool: {
@@ -188,6 +221,18 @@ function filterListingResult(scopes: SecretgateConfig["scopes"], result: Record<
     return !scopes.some((s) => accessViolation(s, entry.path, cwd, kind));
   });
   if (search && result.output.length < before) restateMetadataCounts(result.metadata, result.output.length, result.output.length);
+}
+
+// Each plugin instance's drain: cancels its pending history work and waits
+// for what has started. Shared through a global, not an export (the loader
+// takes every export for a plugin): `secretgate __verify-opencode` loads the
+// plugin in its own process, and calls them before it restores its
+// environment and removes its scratch directories.
+const DRAIN = Symbol.for("secretgate.opencode.drain");
+function drainRegistry(): Set<() => Promise<void>> {
+  const g = globalThis as { [DRAIN]?: Set<() => Promise<void>> };
+  g[DRAIN] ??= new Set();
+  return g[DRAIN];
 }
 
 const SecretgatePlugin = {
@@ -314,7 +359,136 @@ const SecretgatePlugin = {
       }
     };
 
+    // The TUI appends the prompt, as typed, to prompt-history.jsonl before this
+    // hook redacts it, and `opencode run "<prompt>"` logs its command line in
+    // the newest log file (measured on OpenCode 2.5.1): mask both once the
+    // TUI has written, and again whenever a session goes idle. A pause covers
+    // the history too.
+    // Without a scrubber that can run (none baked in, or the program or its
+    // bundle moved, or it fails to start or exits in error), the pass runs
+    // here, in OpenCode's process, sliced (see IN_PROCESS_WALL_MS). One at a
+    // time: a request while it runs makes it go once more when it is done.
+    // Everything a pass depends on (the environment, secretgate's home, the
+    // allowlist, whether it is paused) is resolved when the work is ASKED
+    // for, never when it runs: a pass that fires later works on the profile
+    // that was active when it was requested.
+    const scrubber = bakedInvocation();
+    interface Job {
+      env: NodeJS.ProcessEnv;
+      home: string;
+      allowlist: UserAllowlist;
+    }
+    // Work in flight, so a host (the verifier) can wait for it: timers not fired
+    // yet, the in-process pass, detached scrubbers not exited yet.
+    let disposed = false;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const children = new Set<Promise<void>>();
+    let running: Promise<void> | undefined;
+    let next: Job | undefined;
+    // Never throws: housekeeping must not change a prompt's answer.
+    const jobFor = (sessionID: unknown): Job | undefined => {
+      try {
+        if (disposed || isOff(sessionID) || historyScrubDisabled()) return undefined;
+        const home = defaultVaultHome();
+        // The user's own allowlist only: the history is no project's (see HistoryScrubOptions.allowlist).
+        return { env: { ...process.env }, home, allowlist: loadUserAllowlist(home) };
+      } catch {
+        return undefined;
+      }
+    };
+    const inProcess = (job: Job): void => {
+      next = job;
+      if (running) return;
+      running = (async () => {
+        while (next) {
+          const j = next;
+          next = undefined;
+          try {
+            await scrubHistoryAsync(
+              ["opencode"],
+              { budgetMs: IN_PROCESS_DETECT_MS, maskBudgetMs: IN_PROCESS_WALL_MS, holdMs: IN_PROCESS_WALL_MS, home: j.home, allowlist: j.allowlist },
+              j.env,
+            );
+          } catch {
+            // Housekeeping: the next prompt or idle retries.
+          }
+        }
+        running = undefined;
+      })();
+    };
+    const scrub = (job: Job | undefined): void => {
+      if (!job || disposed) return;
+      if (!scrubber || ![scrubber.file, ...scrubber.args].every((p) => !isAbsolute(p) || existsSync(p))) {
+        inProcess(job);
+        return;
+      }
+      let fellBack = false;
+      const fallBack = () => {
+        if (fellBack) return;
+        fellBack = true;
+        inProcess(job);
+      };
+      try {
+        const child = spawn(scrubber.file, [...scrubber.args, "scrub-history", "--background"], {
+          cwd,
+          env: job.env,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        const exited = new Promise<void>((resolve) => {
+          child.on("error", () => {
+            fallBack();
+            resolve();
+          });
+          // The background pass always exits 0: any other code means it never ran.
+          child.on("exit", (code) => {
+            if (code !== 0 && code !== null) fallBack();
+            resolve();
+          });
+        });
+        children.add(exited);
+        void exited.then(() => children.delete(exited));
+        child.unref();
+      } catch {
+        fallBack();
+      }
+    };
+    const later = (job: Job | undefined): void => {
+      if (!job) return;
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        scrub(job);
+      }, SCRUB_DELAY_MS);
+      timers.add(timer);
+      timer.unref?.();
+    };
+    // Cancel what has not started, wait for what has (10 s at most).
+    drainRegistry().add(async () => {
+      disposed = true;
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+      const until = Date.now() + 10_000;
+      while ((children.size > 0 || running) && Date.now() < until) {
+        await Promise.race([Promise.all([...children, running]), new Promise((r) => setTimeout(r, 50))]);
+      }
+    });
+    try {
+      await ctx.session.hook("experimental.idle", (event) => scrub(jobFor(event?.sessionID)));
+    } catch {
+      // An OpenCode without the idle hook: the prompt hook's pass remains.
+    }
+
     await ctx.session.hook("prompt", async (event) => {
+      try {
+        await redactPrompt(event);
+      } finally {
+        // Asked for once the prompt's own directive (`/secretgate off`) applies.
+        later(jobFor(event?.sessionID));
+      }
+    });
+
+    const redactPrompt = async (event: any): Promise<void> => {
       const prompt = event && typeof event === "object" ? (event.prompt ?? {}) : {};
       const files: Array<Record<string, unknown>> = Array.isArray(prompt.files) ? prompt.files : [];
       const original = typeof prompt.text === "string" ? prompt.text : "";
@@ -343,7 +517,7 @@ const SecretgatePlugin = {
       if (text !== original) {
         for (const file of kept) delete file.mention;
       }
-    });
+    };
 
     await ctx.tool.hook("execute.before", async (event) => {
       const tool = String(event?.tool ?? "").toLowerCase();

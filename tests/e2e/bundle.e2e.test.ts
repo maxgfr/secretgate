@@ -1,9 +1,10 @@
 import { Vault } from "../../src/vault/vault.js";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { bakedInvocation } from "../../src/install/opencode.js";
 import { findBun } from "../../src/self.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 
@@ -25,10 +26,10 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-function runBundle(args: string[], stdin?: string): Promise<{ stdout: string; stderr: string; code: number; ms: number }> {
+function runBundle(args: string[], stdin?: string, cwd?: string): Promise<{ stdout: string; stderr: string; code: number; ms: number }> {
   return new Promise((resolvePromise) => {
     const t0 = performance.now();
-    const child = execFile(process.execPath, [BUNDLE, ...args], { env }, (err, stdout, stderr) => {
+    const child = execFile(process.execPath, [BUNDLE, ...args], { env, ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
       resolvePromise({ stdout, stderr, code: child.exitCode ?? (err ? 1 : 0), ms: performance.now() - t0 });
     });
     if (stdin !== undefined) child.stdin!.end(stdin);
@@ -153,8 +154,15 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     // simulate Claude Code being present
     const { mkdirSync } = await import("node:fs");
     mkdirSync(join(home, ".claude"), { recursive: true });
+    // A prompt Claude Code saved before secretgate was there.
+    env.CLAUDE_CONFIG_DIR = join(home, ".claude");
+    delete env.SECRETGATE_NO_HISTORY_SCRUB;
+    const history = join(home, ".claude", "history.jsonl");
+    writeFileSync(history, `${JSON.stringify({ display: `deploy with ${FAKE.githubPat}`, pastedContents: {} })}\n`);
     const r = await runBundle(["init"]);
     expect(r.code).toBe(0);
+    expect(r.stdout).toContain("history: 1 secret occurrence(s) masked in 1 local prompt history file(s)");
+    expect(readFileSync(history, "utf8")).not.toContain(FAKE.githubPat);
     expect(r.stdout).toContain("detected Claude Code");
     expect(r.stdout).toContain("a secret pasted in a prompt is blocked");
     expect(r.stdout).toContain("a secret in tool output is redacted");
@@ -162,6 +170,172 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     // and it never printed the raw fake token
     expect(r.stdout).not.toMatch(/ghp_[A-Za-z0-9]{36}/);
   });
+
+  it.each([
+    ["SECRETGATE_DISABLE=1", { SECRETGATE_DISABLE: "1" }, "secretgate is paused"],
+    ["SECRETGATE_NO_HISTORY_SCRUB=1", { SECRETGATE_NO_HISTORY_SCRUB: "1" }, "SECRETGATE_NO_HISTORY_SCRUB is set"],
+  ])("init leaves the history alone under %s, and says so", async (_label, extra, why) => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    env.CODEX_HOME = join(home, ".codex");
+    delete env.SECRETGATE_NO_HISTORY_SCRUB;
+    Object.assign(env, extra);
+    const history = join(home, ".codex", "history.jsonl");
+    const before = `${JSON.stringify({ session_id: "s", ts: 1, text: `deploy with ${FAKE.githubPat}` })}\n`;
+    writeFileSync(history, before);
+    const r = await runBundle(["init", "--codex"]);
+    expect(r.stdout).toContain(`history: local prompt history not scrubbed (${why})`);
+    expect(readFileSync(history, "utf8")).toBe(before);
+  });
+
+  // The review's tools/brokenvault.sh: vault.key gone, a vault that cannot be
+  // decrypted. Both commands crashed with a stack trace.
+  it("an unreadable vault: init finishes and says history was skipped; scrub-history fails in one line", async () => {
+    const { mkdirSync, unlinkSync } = await import("node:fs");
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    env.CODEX_HOME = join(home, ".codex");
+    delete env.SECRETGATE_NO_HISTORY_SCRUB;
+    const history = join(home, ".codex", "history.jsonl");
+    writeFileSync(history, `${JSON.stringify({ session_id: "a", ts: 1, text: "hello world" })}\n`);
+    expect((await runBundle(["pipe"], `TOKEN=${FAKE.githubPat}\n`)).code).toBe(0);
+    unlinkSync(join(home, ".secretgate", "vault.key"));
+    const init = await runBundle(["init", "--codex"]);
+    expect(init.stdout).toContain("== verify installed adapters");
+    expect(init.stdout).toContain("history: scrubbing skipped: the secretgate vault cannot be read (vault.key missing or not the one it was written with).");
+    expect(init.stdout).toContain("secretgate installed; local checks passed");
+    expect(init.code).toBe(0);
+    const scrub = await runBundle(["scrub-history"]);
+    expect(scrub.code).toBe(1);
+    expect(scrub.stderr).toBe(
+      "secretgate: history not scrubbed: the secretgate vault cannot be read (vault.key missing or not the one it was written with).\n",
+    );
+    const background = await runBundle(["scrub-history", "--background"]);
+    expect([background.code, background.stdout, background.stderr]).toEqual([0, "", ""]);
+    for (const out of [init.stdout, init.stderr, scrub.stdout, scrub.stderr]) expect(out).not.toMatch(/^\s+at /m);
+  });
+
+  // `init` runs in no agent session: the pauses that apply to it are the
+  // environment's and a directory pause covering where it runs.
+  it.each([
+    ["the project", (project: string) => project],
+    ["a parent directory (the home directory)", () => home],
+  ])(
+    "init leaves the history alone while %s is paused, and says so",
+    async (_label, paused) => {
+      const { mkdirSync } = await import("node:fs");
+      const project = join(home, "work", "project");
+      mkdirSync(project, { recursive: true });
+      mkdirSync(join(home, ".codex"), { recursive: true });
+      env.CODEX_HOME = join(home, ".codex");
+      delete env.SECRETGATE_NO_HISTORY_SCRUB;
+      delete env.SECRETGATE_DISABLE;
+      const history = join(home, ".codex", "history.jsonl");
+      const before = `${JSON.stringify({ session_id: "s", ts: 1, text: `deploy with ${FAKE.githubPat}` })}\n`;
+      writeFileSync(history, before);
+      expect((await runBundle(["disable", "--project"], undefined, paused(project))).code).toBe(0);
+      const r = await runBundle(["init", "--codex"], undefined, project);
+      expect(r.stdout).toContain("history: local prompt history not scrubbed (secretgate is paused)");
+      expect(readFileSync(history, "utf8")).toBe(before);
+      // Elsewhere, the same init scrubs it.
+      if (paused(project) === project) {
+        const other = join(home, "work", "other");
+        mkdirSync(other, { recursive: true });
+        const again = await runBundle(["init", "--codex"], undefined, other);
+        expect(again.stdout).toContain("history: 1 secret occurrence(s) masked");
+        expect(readFileSync(history, "utf8")).not.toContain(FAKE.githubPat);
+      }
+    },
+    60_000,
+  );
+
+  // Run by an agent, `init` belongs to that agent's session: a pause of it applies.
+  it.each([
+    ["Claude Code", { CLAUDE_CODE_SESSION_ID: "review-session" }, ["disable", "--session"]],
+    ["Codex", { CODEX_THREAD_ID: "thread-1" }, ["disable", "--session", "thread-1"]],
+  ] as const)(
+    "init run inside a paused %s session leaves the history alone; from a plain shell it scrubs",
+    async (_label, session, disable) => {
+      const { mkdirSync } = await import("node:fs");
+      const project = join(home, "work", "project");
+      mkdirSync(project, { recursive: true });
+      mkdirSync(join(home, ".codex"), { recursive: true });
+      env.CODEX_HOME = join(home, ".codex");
+      delete env.SECRETGATE_NO_HISTORY_SCRUB;
+      delete env.SECRETGATE_DISABLE;
+      delete env.CLAUDE_CODE_SESSION_ID;
+      delete env.CODEX_THREAD_ID;
+      const history = join(home, ".codex", "history.jsonl");
+      const before = `${JSON.stringify({ session_id: "s", ts: 1, text: `deploy with ${FAKE.githubPat}` })}\n`;
+      writeFileSync(history, before);
+      Object.assign(env, session);
+      expect((await runBundle([...disable], undefined, project)).code).toBe(0);
+      if ("CLAUDE_CODE_SESSION_ID" in session) expect((await runBundle(["status"], undefined, project)).stdout).toContain("DISABLED here");
+      const r = await runBundle(["init", "--codex"], undefined, project);
+      expect(r.stdout).toContain("history: local prompt history not scrubbed (secretgate is paused)");
+      expect(readFileSync(history, "utf8")).toBe(before);
+      // The same pause does not reach a command typed outside that session.
+      for (const k of Object.keys(session)) delete env[k];
+      const again = await runBundle(["init", "--codex"], undefined, project);
+      expect(again.stdout).toContain("history: 1 secret occurrence(s) masked");
+      expect(readFileSync(history, "utf8")).not.toContain(FAKE.githubPat);
+    },
+    60_000,
+  );
+
+  // Only the session the environment names: a pause of another session last
+  // seen in this directory (Codex session B) does not reach session A.
+  it("init run in Codex session A scrubs, while another session recorded in the same directory is paused", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const project = join(home, "work", "project");
+    mkdirSync(project, { recursive: true });
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    env.CODEX_HOME = join(home, ".codex");
+    delete env.SECRETGATE_DISABLE;
+    delete env.CLAUDE_CODE_SESSION_ID;
+    // Session B runs here, and is paused. Its prompt hook would start a
+    // detached scrubber that can mask the record below before (or while)
+    // session A's init runs: none in the setup, so only init scrubs.
+    env.SECRETGATE_NO_HISTORY_SCRUB = "1";
+    env.CODEX_THREAD_ID = "thread-b";
+    expect(
+      (
+        await runBundle(
+          ["hook", "codex", "user-prompt-submit"],
+          JSON.stringify({ session_id: "thread-b", cwd: project, hook_event_name: "UserPromptSubmit", prompt: "hi", turn_id: "t" }),
+          project,
+        )
+      ).code,
+    ).toBe(0);
+    expect((await runBundle(["disable", "--session", "thread-b"], undefined, project)).code).toBe(0);
+    const history = join(home, ".codex", "history.jsonl");
+    writeFileSync(history, `${JSON.stringify({ session_id: "s", ts: 1, text: `deploy with ${FAKE.githubPat}` })}\n`);
+    // Session A runs init.
+    delete env.SECRETGATE_NO_HISTORY_SCRUB;
+    env.CODEX_THREAD_ID = "thread-a";
+    const r = await runBundle(["init", "--codex"], undefined, project);
+    delete env.CODEX_THREAD_ID;
+    // The outcome, whoever masked the record: init did not skip the history
+    // for B's pause (that prints "not scrubbed (secretgate is paused)"), it
+    // went over the file, and the record is masked.
+    const line = r.stdout.split("\n").find((l) => l.startsWith("history:"));
+    expect(line).toBeDefined();
+    expect(line).not.toContain("not scrubbed");
+    expect(line).toMatch(
+      /^history: (1 secret occurrence\(s\) masked in 1 local prompt history file\(s\)|1 local prompt history file\(s\) checked, nothing to mask)$/,
+    );
+    expect(readFileSync(history, "utf8")).not.toContain(FAKE.githubPat);
+  }, 60_000);
+
+  it("init --opencode bakes the pinned program into the plugin, and the installed copy scrubs the history", async () => {
+    env.XDG_CONFIG_HOME = join(home, ".config");
+    env.XDG_STATE_HOME = join(home, ".local", "state");
+    delete env.OPENCODE_CONFIG_DIR;
+    delete env.SECRETGATE_NO_HISTORY_SCRUB;
+    const r = await runBundle(["init", "--opencode"]);
+    expect(r.stdout).toContain("installed plugin passes prompt, MCP, patch-restore and history-scrub checks");
+    const plugin = readFileSync(join(home, ".config", "opencode", "plugins", "secretgate.js"), "utf8");
+    expect(bakedInvocation(plugin)?.args).toEqual([join(home, ".secretgate", "bin", "secretgate.mjs")]);
+  }, 60_000);
 
   it("PostToolUse fails CLOSED on an oversized tool output (withholds, never leaks)", async () => {
     // >20MB tool_response containing a token must be WITHHELD, not passed raw

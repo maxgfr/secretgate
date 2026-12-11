@@ -222,6 +222,8 @@ const STATE_ENTRIES = [
   "shell-rc.json",
   "pending",
   "run",
+  "scrub-state.json",
+  "scrub",
 ];
 
 /** Is `abs` one of secretgate's own state files (under SECRETGATE_HOME)? */

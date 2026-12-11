@@ -303,7 +303,7 @@ describe("OpenCode 2 events", () => {
       time: {},
       location: {},
     }));
-    expect(Object.keys(registered).sort()).toEqual(["context", "execute.after", "execute.before", "prompt"]);
+    expect(Object.keys(registered).sort()).toEqual(["context", "execute.after", "execute.before", "experimental.idle", "prompt"]);
   });
 
   it("redacts the prompt draft in place", async () => {

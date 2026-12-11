@@ -16,6 +16,8 @@ try {
     CODEX_HOME: join(temp, ".codex"),
     SECRETGATE_HOME: join(temp, ".secretgate"),
     XDG_CONFIG_HOME: join(temp, ".config"),
+    XDG_STATE_HOME: join(temp, ".local", "state"),
+    CLAUDE_CONFIG_DIR: join(temp, ".claude"),
     SECRETGATE_DISABLE: "0",
   };
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");

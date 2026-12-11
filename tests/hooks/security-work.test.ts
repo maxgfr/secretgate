@@ -84,7 +84,7 @@ describe("Claude Code deny rules stay out of the fixtures' way", () => {
     const settingsPath = join(base, "settings.json");
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ["Read(**/*.pem)", "Read(**/*.key)", "Read(./mine)"] } }));
     writeFileSync(`${settingsPath}.secretgate-ownership.json`, JSON.stringify({ deny: ["Read(**/*.pem)", "Read(**/*.key)"] }));
-    installClaudeCode({ settingsPath, command: "node x.mjs" });
+    installClaudeCode({ settingsPath, command: "node /x/secretgate.mjs" });
     const deny: string[] = JSON.parse(readFileSync(settingsPath, "utf8")).permissions.deny;
     expect(deny).not.toContain("Read(**/*.pem)");
     expect(deny).not.toContain("Read(**/*.key)");
@@ -117,7 +117,7 @@ describe("Claude Code deny rules stay out of the fixtures' way", () => {
     ];
     const settingsPath = join(base, "legacy.json");
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: legacy } }));
-    installClaudeCode({ settingsPath, command: "node x.mjs" });
+    installClaudeCode({ settingsPath, command: "node /x/secretgate.mjs" });
     const deny: string[] = JSON.parse(readFileSync(settingsPath, "utf8")).permissions.deny;
     for (const r of ["Read(**/*.pem)", "Read(**/*.key)", "Read(**/id_rsa*)", "Read(**/credentials.json)"]) expect(deny).not.toContain(r);
     expect(deny).toContain("Read(**/.env)");
@@ -126,7 +126,7 @@ describe("Claude Code deny rules stay out of the fixtures' way", () => {
   it("a lone rule the user wrote themselves is never removed", () => {
     const settingsPath = join(base, "mine.json");
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ["Read(**/*.pem)"] } }));
-    installClaudeCode({ settingsPath, command: "node x.mjs" });
+    installClaudeCode({ settingsPath, command: "node /x/secretgate.mjs" });
     expect(JSON.parse(readFileSync(settingsPath, "utf8")).permissions.deny).toContain("Read(**/*.pem)");
   });
 });
@@ -146,12 +146,12 @@ describe("another tool's hooks are never taken for secretgate's", () => {
       join(codexDir, "hooks.json"),
       JSON.stringify({ hooks: { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: "/x/scopelet hook codex" }] }] } }),
     );
-    installCodex({ codexDir, command: "node x.mjs" });
+    installCodex({ codexDir, command: "node /x/secretgate.mjs" });
     const hooks = JSON.parse(readFileSync(join(codexDir, "hooks.json"), "utf8")).hooks.PreToolUse.flatMap((g: { hooks: Array<{ command: string }> }) =>
       g.hooks.map((h) => h.command),
     );
     expect(hooks).toContain("/x/scopelet hook codex");
-    expect(hooks).toContain("node x.mjs hook codex pre-tool-use");
+    expect(hooks).toContain("node /x/secretgate.mjs hook codex pre-tool-use");
   });
 });
 

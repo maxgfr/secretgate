@@ -1,3 +1,4 @@
+import { placeOurGroup } from "./hook-groups.js";
 import { isSecretgateHook } from "./hook-marker.js";
 import { assertWithin, type EditReport, editJsonFile } from "./json-merge.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -116,8 +117,11 @@ export const PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|Notebook
 // PostToolBatch is a recent event, and Claude Code before 2.1.101 ignores the
 // WHOLE settings file when it names a hook event it does not know (its
 // changelog for 2.1.101; seen on 2.0.0, where no hook ran and a pasted token
-// went to the model). So that entry is written only for a Claude Code known
-// to tolerate it; an older or unknown one keeps the three hooks it runs.
+// went to the model). Checked on the npm releases: with PostToolBatch in the
+// same file, a UserPromptSubmit hook did not run on 2.0.0 nor 2.1.100, in
+// user or project settings, and did on 2.1.101 and 2.1.263. So that entry is
+// written only for a Claude Code known to tolerate it; an older or unknown
+// one keeps the hooks it runs, and `init` and `status` say the check is off.
 export const BATCH_HOOK_MIN_VERSION = "2.1.101";
 
 /**
@@ -141,11 +145,14 @@ export function claudeCodeTakesBatchHook(version: string | undefined): boolean {
   return true;
 }
 
+// Stop scrubs the local prompt history at the end of each turn, for what the
+// host writes there after the prompt hook has run.
 const EVENTS: Array<{ event: string; arg: string; matcher?: string; recent?: boolean }> = [
   { event: "UserPromptSubmit", arg: "user-prompt-submit" },
   { event: "PreToolUse", arg: "pre-tool-use", matcher: PRE_TOOL_MATCHER },
   { event: "PostToolUse", arg: "post-tool-use", matcher: "*" },
   { event: "PostToolBatch", arg: "post-tool-batch", recent: true },
+  { event: "Stop", arg: "stop" },
 ];
 
 /** Is a settings file wired with the current PreToolUse matcher? */
@@ -166,9 +173,15 @@ interface HookGroup {
   hooks: Array<{ type: string; command: string; timeout?: number }>;
 }
 
-function withoutOurGroups(groups: HookGroup[] | undefined): HookGroup[] {
-  if (!Array.isArray(groups)) return [];
-  return groups.map((g) => ({ ...g, hooks: (g.hooks ?? []).filter((h) => !isSecretgateHook(h.command, "claude-code")) })).filter((g) => g.hooks.length > 0);
+const ours = (handler: unknown): boolean => isSecretgateHook((handler as { command?: unknown } | null)?.command, "claude-code");
+
+// Our group for an event updated where it is, or taken out (group undefined);
+// every other entry stays where it was, as it was (see hook-groups.ts).
+function placeOurs(hooks: Record<string, unknown>, event: string, group: HookGroup | undefined): void {
+  if (group === undefined && !Array.isArray(hooks[event])) return;
+  const { groups } = placeOurGroup(hooks[event], ours, group);
+  if (groups.length > 0) hooks[event] = groups;
+  else delete hooks[event];
 }
 
 export interface InstallOptions {
@@ -206,17 +219,15 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion }
     (s) => {
       s.hooks ??= {};
       for (const { event, arg, matcher, recent } of EVENTS) {
-        const kept = withoutOurGroups(s.hooks[event]);
         if (recent && !recentEvents) {
           // Not for this Claude Code: ours is taken out if an earlier install put it there.
-          if (kept.length > 0) s.hooks[event] = kept;
-          else delete s.hooks[event];
+          placeOurs(s.hooks, event, undefined);
           continue;
         }
         // 30s cap (seconds): a hung hook must not stall every tool call for the 600s default.
         const group: HookGroup = { hooks: [{ type: "command", command: `${command} hook claude-code ${arg}`, timeout: 30 }] };
         if (matcher) group.matcher = matcher;
-        s.hooks[event] = [...kept, group];
+        placeOurs(s.hooks, event, group);
       }
       s.permissions ??= {};
       // Rules an older secretgate added and no longer ships (e.g. `**/*.pem`,
@@ -250,11 +261,7 @@ export function uninstallClaudeCode({ settingsPath, root }: { settingsPath: stri
     settingsPath,
     (s) => {
       if (s.hooks && typeof s.hooks === "object") {
-        for (const { event } of EVENTS) {
-          const kept = withoutOurGroups(s.hooks[event]);
-          if (kept.length > 0) s.hooks[event] = kept;
-          else delete s.hooks[event];
-        }
+        for (const { event } of EVENTS) placeOurs(s.hooks, event, undefined);
         // An object install created and uninstall emptied is not left behind.
         if (Object.keys(s.hooks).length === 0) delete s.hooks;
       }

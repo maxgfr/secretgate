@@ -28,6 +28,12 @@ import { decrypt } from "pqbox";
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const baseRef = process.argv.includes("--base") ? process.argv[process.argv.indexOf("--base") + 1] : "origin/main";
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "secretgate-option-off-")));
+// No history scrubbing, on either side: the prompt hooks would start detached
+// scrubbers that write into a home while it is snapshotted (or removed), and
+// the OpenCode plugin, loaded in this process, would run its pass with this
+// process's environment (the real HOME and XDG_STATE_HOME) against a throwaway
+// vault. The hooks inherit it through envOf.
+process.env.SECRETGATE_NO_HISTORY_SCRUB = "1";
 
 // Fake values, assembled at run time.
 const GH = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
@@ -61,7 +67,16 @@ function world(side, scenario) {
 }
 const envOf = (w) => {
   const env = { ...process.env, HOME: w.home, SECRETGATE_HOME: w.state, XDG_CONFIG_HOME: join(w.home, ".config") };
-  for (const k of ["CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID", "SECRETGATE_DISABLE", "SECRETGATE_DEBUG", "OPENCODE_CONFIG_DIR", "CODEX_HOME"])
+  for (const k of [
+    "CLAUDE_PROJECT_DIR",
+    "CLAUDE_CODE_SESSION_ID",
+    "SECRETGATE_DISABLE",
+    "SECRETGATE_DEBUG",
+    "OPENCODE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "XDG_STATE_HOME",
+  ])
     delete env[k];
   return env;
 };

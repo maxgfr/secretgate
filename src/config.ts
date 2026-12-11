@@ -150,14 +150,23 @@ export function projectConfigFiles(cwd: string): string[] {
   return files;
 }
 
+/**
+ * The user's own allowlist (allowlist.json in secretgate's home), without any
+ * project's: what applies to files that belong to no project, such as the
+ * agents' local prompt history.
+ */
+export function loadUserAllowlist(home = defaultVaultHome()): Required<UserAllowlist> {
+  const allowRead = readJsonFile(join(home, "allowlist.json"));
+  const allow = (allowRead.ok && allowRead.value && typeof allowRead.value === "object" ? allowRead.value : {}) as Record<string, unknown>;
+  return { sha256: strings(allow.sha256), rules: strings(allow.rules), paths: strings(allow.paths) };
+}
+
 export function loadConfig(cwd?: string): SecretgateConfig {
   const home = defaultVaultHome();
   const baseRead = readJsonFile(join(home, "config.json"));
   const base = (baseRead.ok && baseRead.value && typeof baseRead.value === "object" ? baseRead.value : {}) as Record<string, unknown>;
-  const allowRead = readJsonFile(join(home, "allowlist.json"));
-  const allow = (allowRead.ok && allowRead.value && typeof allowRead.value === "object" ? allowRead.value : {}) as Record<string, unknown>;
 
-  const merged: Required<UserAllowlist> = { sha256: strings(allow.sha256), rules: strings(allow.rules), paths: strings(allow.paths) };
+  const merged = loadUserAllowlist(home);
   const forScan: Required<UserAllowlist> = { sha256: [...merged.sha256], rules: [...merged.rules], paths: [...merged.paths] };
   const scopes: ScopeConfig[] = [];
   const untrusted: string[] = [];

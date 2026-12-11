@@ -5,6 +5,8 @@ export default defineConfig({
     // Fixtures hold fake tokens and agent-hook stdin payloads consumed by the
     // tests — never collect tests from that tree.
     exclude: [...configDefaults.exclude, "tests/fixtures/**"],
+    // A throwaway home for every test file (see the file).
+    setupFiles: ["tests/setup-env.ts"],
     coverage: {
       include: ["src/**/*.ts"],
       // Generated from the vendored gitleaks config; exercised through the scanner.

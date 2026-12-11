@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parse as parseToml } from "smol-toml";
-import { codexWiringStatus, installCodex, uninstallCodex } from "../../src/install/codex.js";
+import { CODEX_HOOK_COUNT, codexWiringStatus, installCodex, uninstallCodex } from "../../src/install/codex.js";
 
 let dir: string;
 const command = "node /home/u/.secretgate/bin/secretgate.mjs";
@@ -59,7 +60,18 @@ describe("installCodex", () => {
     expect(toml).toContain(`${join(dir, "hooks.json")}:user_prompt_submit:0:0`);
     expect(toml).toContain(`${join(dir, "hooks.json")}:pre_tool_use:0:0`);
     expect(toml).toContain(`${join(dir, "hooks.json")}:post_tool_use:1:0`);
-    expect(toml.match(/trusted_hash = "sha256:[a-f0-9]{64}"/g)).toHaveLength(3);
+    expect(toml).toContain(`${join(dir, "hooks.json")}:stop:0:0`);
+    expect(toml.match(/trusted_hash = "sha256:[a-f0-9]{64}"/g)).toHaveLength(CODEX_HOOK_COUNT);
+    expect(CODEX_HOOK_COUNT).toBe(4);
+    expect(codexWiringStatus(dir)).toMatchObject({ trusted: CODEX_HOOK_COUNT, expected: CODEX_HOOK_COUNT, feature: true });
+  });
+
+  it("wires a silent Stop hook that scrubs the prompt history at the end of each turn", () => {
+    installCodex({ codexDir: dir, command });
+    const parsed = JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8"));
+    expect(parsed.hooks.Stop).toEqual([{ hooks: [{ type: "command", command: `${command} hook codex stop`, timeout: 30 }] }]);
+    uninstallCodex({ codexDir: dir });
+    expect(JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8")).hooks).toBeUndefined();
   });
 
   it("preserves native MCP hooks that have no command field", () => {
@@ -225,6 +237,114 @@ command = "/usr/local/bin/node_repl"
   });
 });
 
+// Codex keys the trust of each hook by its position in hooks.json
+// (`<path>:<event>:<group>:<handler>`): moving another tool's hook, even by one,
+// untrusts it, and Codex stops running it.
+describe("another tool's hooks keep their place and their trust", () => {
+  // Codex's own trust hash: the event, the matcher (not for UserPromptSubmit), the normalized handler.
+  const codexHash = (event: string, handler: { command: string; timeout?: number }, matcher?: string) =>
+    `sha256:${createHash("sha256")
+      .update(
+        JSON.stringify({
+          event_name: event,
+          hooks: [{ async: false, command: handler.command, timeout: handler.timeout ?? 600, type: "command" }],
+          ...(matcher === undefined ? {} : { matcher }),
+        }),
+      )
+      .digest("hex")}`;
+  const observer = { type: "command", command: 'node "/opt/observer/hook.mjs"', timeout: 30 };
+  const hooksPath = () => join(dir, "hooks.json");
+  const readHooks = () => JSON.parse(readFileSync(hooksPath(), "utf8")).hooks as Record<string, Array<{ matcher?: string; hooks: Array<{ command: string }> }>>;
+  const state = () =>
+    (parseToml(readFileSync(join(dir, "config.toml"), "utf8")) as { hooks: { state: Record<string, { trusted_hash?: string }> } }).hooks.state;
+  const v1110 = JSON.parse(readFileSync(join(__dirname, "..", "fixtures", "v1.11.0-hooks.json"), "utf8"))["bundle-bare-node"].codex;
+
+  // What the review did: a trusted UserPromptSubmit hook appended after v1.11.0's.
+  function upgradeFixture(): string {
+    const hooks = structuredClone(v1110);
+    hooks.hooks.UserPromptSubmit.push({ hooks: [observer] });
+    writeFileSync(hooksPath(), JSON.stringify(hooks));
+    const hash = codexHash("user_prompt_submit", observer);
+    writeFileSync(join(dir, "config.toml"), `[features]\nhooks = true\n\n[hooks.state."${hooksPath()}:user_prompt_submit:1:0"]\ntrusted_hash = "${hash}"\n`);
+    return hash;
+  }
+
+  it("upgrade: ours is updated in place, the other hook stays at index 1 with its trust", () => {
+    const hash = upgradeFixture();
+    installCodex({ codexDir: dir, command });
+    const submit = readHooks().UserPromptSubmit!;
+    expect(submit.map((g) => g.hooks[0]!.command)).toEqual([`${command} hook codex user-prompt-submit`, observer.command]);
+    expect(state()[`${hooksPath()}:user_prompt_submit:1:0`]).toEqual({ trusted_hash: hash });
+    expect(codexWiringStatus(dir)).toMatchObject({ trusted: CODEX_HOOK_COUNT, expected: CODEX_HOOK_COUNT });
+  });
+
+  it("uninstall: the hook moves to index 0, and its trust goes with it, unchanged", () => {
+    const hash = upgradeFixture();
+    installCodex({ codexDir: dir, command });
+    uninstallCodex({ codexDir: dir });
+    expect(readHooks()).toEqual({ Stop: v1110.hooks.Stop, UserPromptSubmit: [{ hooks: [observer] }] });
+    expect(state()).toEqual({ [`${hooksPath()}:user_prompt_submit:0:0`]: { trusted_hash: hash } });
+    expect(readFileSync(join(dir, "config.toml"), "utf8")).toMatch(/^hooks\s*=\s*true/m);
+  });
+
+  it("reinstall after uninstall: ours goes after it, its trust untouched", () => {
+    const hash = upgradeFixture();
+    installCodex({ codexDir: dir, command });
+    uninstallCodex({ codexDir: dir });
+    installCodex({ codexDir: dir, command });
+    expect(readHooks().UserPromptSubmit!.map((g) => g.hooks[0]!.command)).toEqual([observer.command, `${command} hook codex user-prompt-submit`]);
+    expect(state()[`${hooksPath()}:user_prompt_submit:0:0`]).toEqual({ trusted_hash: hash });
+    expect(codexWiringStatus(dir)).toMatchObject({ trusted: CODEX_HOOK_COUNT, expected: CODEX_HOOK_COUNT });
+  });
+
+  it("a handler of ours inside another tool's group is taken out; the handler after it keeps its trust under its new key", () => {
+    const mine = { type: "command", command: `${command} hook codex pre-tool-use`, timeout: 30 };
+    writeFileSync(hooksPath(), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [mine, observer] }] } }));
+    const hash = codexHash("pre_tool_use", observer, "Bash");
+    writeFileSync(
+      join(dir, "config.toml"),
+      `[hooks.state."${hooksPath()}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:ours-old"\nenabled = true\n\n[hooks.state."${hooksPath()}:pre_tool_use:0:1"]\ntrusted_hash = "${hash}"\n`,
+    );
+    installCodex({ codexDir: dir, command });
+    const pre = readHooks().PreToolUse!;
+    expect(pre[0]).toEqual({ matcher: "Bash", hooks: [observer] });
+    expect(pre[1]!.hooks[0]!.command).toBe(`${command} hook codex pre-tool-use`);
+    const s = state();
+    expect(s[`${hooksPath()}:pre_tool_use:0:0`]).toEqual({ trusted_hash: hash });
+    expect(s[`${hooksPath()}:pre_tool_use:0:1`]).toBeUndefined();
+    expect(s[`${hooksPath()}:pre_tool_use:1:0`]?.trusted_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("keeps another tool's group with no handler, and drops a second group of ours, carrying the trust of what follows", () => {
+    const mine = (event: string) => ({ hooks: [{ type: "command", command: `${command} hook codex ${event}`, timeout: 30 }] });
+    const empty = { matcher: "noop", hooks: [] };
+    writeFileSync(
+      hooksPath(),
+      JSON.stringify({ hooks: { UserPromptSubmit: [mine("user-prompt-submit"), empty, mine("user-prompt-submit"), { hooks: [observer] }] } }),
+    );
+    const hash = codexHash("user_prompt_submit", observer);
+    writeFileSync(join(dir, "config.toml"), `[hooks.state."${hooksPath()}:user_prompt_submit:3:0"]\ntrusted_hash = "${hash}"\n`);
+    installCodex({ codexDir: dir, command });
+    const submit = readHooks().UserPromptSubmit!;
+    expect(submit).toHaveLength(3);
+    expect(submit[1]).toEqual(empty);
+    expect(submit[2]).toEqual({ hooks: [observer] });
+    expect(state()[`${hooksPath()}:user_prompt_submit:2:0`]).toEqual({ trusted_hash: hash });
+    expect(state()[`${hooksPath()}:user_prompt_submit:3:0`]).toBeUndefined();
+  });
+
+  it("never writes the trust of another tool's hook it did not move", () => {
+    const hash = upgradeFixture();
+    const before = readFileSync(join(dir, "config.toml"), "utf8");
+    installCodex({ codexDir: dir, command });
+    installCodex({ codexDir: dir, command: "/usr/local/bin/secretgate" });
+    const after = readFileSync(join(dir, "config.toml"), "utf8");
+    const table = (toml: string) => toml.slice(toml.indexOf(`[hooks.state."${hooksPath()}:user_prompt_submit:1:0"]`)).split("\n\n")[0];
+    expect(table(after)).toBe(table(before)!.trimEnd());
+    expect(state()[`${hooksPath()}:user_prompt_submit:1:0`]).toEqual({ trusted_hash: hash });
+  });
+});
+
 describe("codex trust state stays in step with hooks.json", () => {
   it("drops our trust entries left at positions another tool moved us from", () => {
     installCodex({ codexDir: dir, command });
@@ -235,7 +355,7 @@ describe("codex trust state stays in step with hooks.json", () => {
     installCodex({ codexDir: dir, command });
     const state = (parseToml(readFileSync(join(dir, "config.toml"), "utf8")) as { hooks: { state: Record<string, unknown> } }).hooks.state;
     expect(Object.keys(state).filter((k) => k.includes(":pre_tool_use:"))).toEqual([`${hooksPath}:pre_tool_use:1:0`]);
-    expect(codexWiringStatus(dir)).toMatchObject({ trusted: 3, expected: 3, feature: true });
+    expect(codexWiringStatus(dir)).toMatchObject({ trusted: CODEX_HOOK_COUNT, expected: CODEX_HOOK_COUNT, feature: true });
   });
 
   it("uninstall drops stale entries too, and keeps a foreign one", () => {

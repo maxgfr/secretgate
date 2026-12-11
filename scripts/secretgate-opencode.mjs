@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
 // src/adapters/opencode-plugin.ts
+import { spawn as spawn2 } from "child_process";
+import { existsSync as existsSync5 } from "fs";
+import { isAbsolute as isAbsolute6 } from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // src/config.ts
@@ -2750,9 +2753,9 @@ function call(f) {
     if (e instanceof PqboxError)
       throw e;
     const msg = e instanceof Error ? e.message : String(e);
-    const sep4 = msg.indexOf(": ");
-    const code = sep4 > 0 ? msg.slice(0, sep4) : "Internal";
-    throw new PqboxError(code, sep4 > 0 ? msg.slice(sep4 + 2) : msg);
+    const sep5 = msg.indexOf(": ");
+    const code = sep5 > 0 ? msg.slice(0, sep5) : "Internal";
+    throw new PqboxError(code, sep5 > 0 ? msg.slice(sep5 + 2) : msg);
   }
 }
 var utf8 = new TextEncoder();
@@ -2773,8 +2776,8 @@ import { join as join2 } from "path";
 // src/vault/placeholder.ts
 import { createHmac } from "crypto";
 function placeholderFor(secret, salt, hexLen = 12) {
-  const digest = createHmac("sha256", salt).update(secret).digest("hex");
-  return `${PLACEHOLDER_PREFIX}${digest.slice(0, hexLen)}`;
+  const digest2 = createHmac("sha256", salt).update(secret).digest("hex");
+  return `${PLACEHOLDER_PREFIX}${digest2.slice(0, hexLen)}`;
 }
 var PLACEHOLDER_PREFIX = "SECRETGATE_";
 var PLACEHOLDER_LENGTHS = [16, 12];
@@ -2789,16 +2792,16 @@ function defaultVaultHome() {
 var LOCK_WAIT_MS = 3e3;
 var LOCK_STALE_MS = 1e4;
 var sleeper = new Int32Array(new SharedArrayBuffer(4));
-function withLock(lockPath, fn) {
+function withLock(lockPath2, fn) {
   const deadline = Date.now() + LOCK_WAIT_MS;
   let fd;
   while (fd === void 0) {
     try {
-      fd = openSync2(lockPath, "wx", 384);
+      fd = openSync2(lockPath2, "wx", 384);
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       try {
-        if (Date.now() - statSync2(lockPath).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath);
+        if (Date.now() - statSync2(lockPath2).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath2);
       } catch {
       }
       if (Date.now() > deadline) throw new Error("vault is locked by another secretgate process");
@@ -2810,7 +2813,7 @@ function withLock(lockPath, fn) {
   } finally {
     closeSync2(fd);
     try {
-      unlinkSync(lockPath);
+      unlinkSync(lockPath2);
     } catch {
     }
   }
@@ -2951,6 +2954,12 @@ var Vault = class {
     const { entries } = this.read().file;
     return (placeholder) => Object.hasOwn(entries, placeholder) ? entries[placeholder]?.secret : void 0;
   }
+  /** Every recorded value and its placeholder, oldest first (entries are only
+   *  ever appended), from ONE read and without the lock: the history scrubber
+   *  masks these in local files and must not hold the hooks back. */
+  secrets() {
+    return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+  }
   list() {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
       placeholder,
@@ -3089,8 +3098,8 @@ function sensitivePathMatch(path, allowlist, cwd = process.cwd(), opts = {}) {
   const vaultHome = defaultVaultHome();
   if (covers(join3(vaultHome, "vault.json"), real) || covers(join3(vaultHome, "salt"), real) || covers(join3(vaultHome, "vault.key"), real))
     return "secretgate vault";
-  const inside = relative(canonical(cwd), real).replaceAll("\\", "/");
-  if ((opts.asIfPresent || exists(real)) && !inside.startsWith("../") && inside !== ".." && !isAbsolute2(inside) && inside.split("/").slice(0, -1).some((seg) => FIXTURE_DIRS.has(seg.toLowerCase())))
+  const inside2 = relative(canonical(cwd), real).replaceAll("\\", "/");
+  if ((opts.asIfPresent || exists(real)) && !inside2.startsWith("../") && inside2 !== ".." && !isAbsolute2(inside2) && inside2.split("/").slice(0, -1).some((seg) => FIXTURE_DIRS.has(seg.toLowerCase())))
     return void 0;
   for (const p of spellings) {
     if (EXEMPT_GLOBS.some((g) => pathMatchesGlob(p, g, true))) continue;
@@ -3394,13 +3403,16 @@ function projectConfigFiles(cwd) {
   }
   return files;
 }
+function loadUserAllowlist(home = defaultVaultHome()) {
+  const allowRead = readJsonFile(join4(home, "allowlist.json"));
+  const allow = allowRead.ok && allowRead.value && typeof allowRead.value === "object" ? allowRead.value : {};
+  return { sha256: strings(allow.sha256), rules: strings(allow.rules), paths: strings(allow.paths) };
+}
 function loadConfig(cwd) {
   const home = defaultVaultHome();
   const baseRead = readJsonFile(join4(home, "config.json"));
   const base = baseRead.ok && baseRead.value && typeof baseRead.value === "object" ? baseRead.value : {};
-  const allowRead = readJsonFile(join4(home, "allowlist.json"));
-  const allow = allowRead.ok && allowRead.value && typeof allowRead.value === "object" ? allowRead.value : {};
-  const merged = { sha256: strings(allow.sha256), rules: strings(allow.rules), paths: strings(allow.paths) };
+  const merged = loadUserAllowlist(home);
   const forScan = { sha256: [...merged.sha256], rules: [...merged.rules], paths: [...merged.paths] };
   const scopes = [];
   const untrusted = [];
@@ -3586,598 +3598,40 @@ function describeDisable(state) {
   return `${where}${when}${alsoScope}`;
 }
 
-// src/hooks/policy.ts
-import { basename as basename6, relative as relative4, resolve as resolve7 } from "path";
-
-// src/install/shell.ts
-import { spawnSync } from "child_process";
-import { closeSync as closeSync3, existsSync as existsSync3, fstatSync, lstatSync as lstatSync2, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync5 } from "fs";
-import { homedir as homedir6 } from "os";
-import { basename as basename4, join as join7, resolve as resolve5 } from "path";
+// src/history/agents.ts
+import { spawn } from "child_process";
+import { createHash as createHash4, randomBytes as randomBytes3 } from "crypto";
+import {
+  closeSync as closeSync4,
+  existsSync as existsSync3,
+  constants as fsConstants,
+  fstatSync as fstatSync2,
+  lstatSync as lstatSync2,
+  lutimesSync,
+  mkdirSync as mkdirSync6,
+  openSync as openSync4,
+  readdirSync as readdirSync3,
+  readSync as readSync2,
+  realpathSync as realpathSync5,
+  renameSync as renameSync4,
+  statSync as statSync7,
+  unlinkSync as unlinkSync2,
+  writeSync as writeSync3
+} from "fs";
+import { homedir as homedir6, hostname } from "os";
+import { basename as basename4, dirname as dirname6, isAbsolute as isAbsolute4, join as join8, relative as relative3, sep as sep3 } from "path";
 
 // src/self.ts
-import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync4, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
+import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
 import { homedir as homedir5 } from "os";
 import { basename as basename3, delimiter, dirname as dirname4, isAbsolute as isAbsolute3, join as join6, relative as relative2, resolve as resolve4, sep as sep2 } from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 
-// src/install/shell.ts
-var rcState = () => join7(defaultVaultHome(), "shell-rc.json");
-function installedRcPaths() {
-  try {
-    const data = JSON.parse(readFileSync5(rcState(), "utf8"));
-    return Array.isArray(data) ? data.filter((p) => typeof p === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-// src/scope.ts
-import { homedir as homedir7, tmpdir } from "os";
-import { basename as basename5, dirname as dirname5, isAbsolute as isAbsolute4, join as join8, relative as relative3, resolve as resolve6, sep as sep3 } from "path";
-var isOutside = (rel) => rel === ".." || rel.startsWith(`..${sep3}`) || rel.startsWith("../") || isAbsolute4(rel);
-var toPosix = (p) => p.replaceAll("\\", "/");
-function absolute(path, cwd) {
-  return canonical(resolve6(cwd, expandHome(path)));
-}
-function relToRoot(scope, abs) {
-  const rel = relative3(scope.root, abs);
-  if (rel === "") return "";
-  if (!isOutside(rel)) return toPosix(rel);
-  if (!CASE_INSENSITIVE_FS) return void 0;
-  const root = resolve6(scope.root).split(sep3).filter(Boolean);
-  const parts = resolve6(abs).split(sep3).filter(Boolean);
-  if (parts.length < root.length || !root.every((seg, i) => fold(seg) === fold(parts[i]))) return void 0;
-  return parts.slice(root.length).join("/");
-}
-function selfAndAncestors(rel) {
-  const parts = rel.split("/");
-  return parts.map((_, i) => parts.slice(0, parts.length - i).join("/"));
-}
-var isAbsoluteGlob = (g) => g.startsWith("/") || g.startsWith("~");
-function globMatchesPath(glob, rel, abs) {
-  const g = toPosix(glob.replace(/^\.\//, ""));
-  if (isAbsoluteGlob(g)) {
-    const expanded = toPosix(canonicalGlobBase(expandHome(g)));
-    const candidates = selfAndAncestors(toPosix(abs).replace(/^\//, "")).map((p) => `/${p}`);
-    return candidates.some((c) => pathMatchesGlob(c, expanded, CASE_INSENSITIVE_FS));
-  }
-  if (rel === void 0) return false;
-  if (rel === "") return g === "." || g === "**" || g === "";
-  return selfAndAncestors(rel).some((c) => pathMatchesGlob(c, g, CASE_INSENSITIVE_FS));
-}
-function canonicalGlobBase(glob) {
-  const idx = glob.search(/[*?[{]/);
-  if (idx === -1) return canonical(glob);
-  const base = glob.slice(0, idx);
-  const cut = base.lastIndexOf("/");
-  if (cut <= 0) return glob;
-  return `${canonical(base.slice(0, cut))}${glob.slice(cut)}`;
-}
-function staticSegments(glob) {
-  const out = [];
-  for (const seg of toPosix(glob.replace(/^\.\//, "")).split("/")) {
-    if (/[*?[{]/.test(seg) || seg === "") break;
-    out.push(seg);
-  }
-  return out;
-}
-function describe(rel, abs) {
-  return rel === void 0 ? abs : rel === "" ? "the project root" : rel;
-}
-var tempRoots;
-function inTempDir(abs) {
-  tempRoots ??= [...new Set([tmpdir(), "/tmp", "/var/tmp"].map((d) => canonical(d)))];
-  return tempRoots.some((t) => covers(t, abs));
-}
-function pathOutOfScope(scope, path, cwd) {
-  return outOfScope(scope, absolute(path, cwd));
-}
-function outOfScope(scope, abs) {
-  const rel = relToRoot(scope, abs);
-  const denied = scope.deny?.find((g) => globMatchesPath(g, rel, abs));
-  if (denied) return `'${describe(rel, abs)}' matches scope.deny '${denied}'`;
-  if (!scope.allow) return void 0;
-  if (scope.allow.some((g) => globMatchesPath(g, rel, abs))) return void 0;
-  if (rel === void 0 && scope.temp !== false && inTempDir(abs)) return void 0;
-  return rel === void 0 ? `'${abs}' is outside the project root ${scope.root}` : `'${describe(rel, abs)}' is not in scope.allow`;
-}
-function leadsToAllowed(scope, abs) {
-  if (!scope.allow) return true;
-  const rel = relToRoot(scope, abs);
-  return scope.allow.some((g) => {
-    if (isAbsoluteGlob(g)) return covers(abs, globStaticDir(canonicalGlobBase(expandHome(g))));
-    if (rel === void 0) return false;
-    if (rel === "") return true;
-    const prefix = staticSegments(g);
-    const parts = rel.split("/");
-    if (prefix.length < parts.length && toPosix(g).slice(prefix.join("/").length).replace(/^\//, "").startsWith("**")) {
-      return parts.slice(0, prefix.length).every((p, i) => fold(p) === fold(prefix[i]));
-    }
-    return parts.length <= prefix.length && parts.every((p, i) => fold(p) === fold(prefix[i]));
-  });
-}
-function denyBelow(scope, abs) {
-  const rel = relToRoot(scope, abs);
-  return scope.deny?.find((g) => {
-    if (isAbsoluteGlob(g)) {
-      const staticDir = globStaticDir(canonicalGlobBase(expandHome(g)));
-      return covers(abs, staticDir) || covers(staticDir, abs);
-    }
-    if (rel === void 0) return false;
-    const prefix = staticSegments(g);
-    if (prefix.length === 0) return true;
-    const parts = rel === "" ? [] : rel.split("/");
-    const onPrefix = parts.length <= prefix.length && parts.every((p, i) => fold(p) === fold(prefix[i]));
-    const hasRest = toPosix(g.replace(/^\.\//, "")).split("/").length > parts.length;
-    if (onPrefix && (parts.length < prefix.length || hasRest)) return true;
-    const rest = toPosix(g).split("/").slice(prefix.length);
-    return parts.length > prefix.length && prefix.every((p, i) => fold(p) === fold(parts[i])) && rest.some((seg) => seg.includes("**"));
-  });
-}
-function treeViolation(scope, dir) {
-  const root = canonical(dir);
-  let found;
-  const result = walkTree(root, (full, e) => {
-    const abs = e.isSymbolicLink() ? canonical(full) : full;
-    const v = outOfScope(scope, abs);
-    if (v && (!e.isDirectory() || !leadsToAllowed(scope, abs))) {
-      found = v;
-      return "stop";
-    }
-    return void 0;
-  });
-  if (result !== "overflow") return found;
-  const below = denyBelow(scope, root);
-  return outOfScope(scope, root) ?? (below ? `'${describe(relToRoot(scope, root), root)}' contains paths matching scope.deny '${below}'` : void 0);
-}
-function accessViolation(scope, path, cwd, kind) {
-  const abs = absolute(path, cwd);
-  if ((kind === "read" || kind === "list") && fold(basename5(abs)) === ".secretgate.json") return void 0;
-  const out = pathOutOfScope(scope, path, cwd);
-  if (kind === "read" || kind === "write") return out;
-  if (kind === "list") {
-    if (!out) return void 0;
-    const rel = relToRoot(scope, abs);
-    if (scope.deny?.some((g) => globMatchesPath(g, rel, abs))) return out;
-    return leadsToAllowed(scope, abs) ? void 0 : out;
-  }
-  if (!isDirectory(abs)) return out;
-  const v = treeViolation(scope, abs);
-  return v ? `${v}, and it is below '${describe(relToRoot(scope, abs), abs)}'` : void 0;
-}
-var STATE_ENTRIES = [
-  "config.json",
-  "allowlist.json",
-  "disabled.json",
-  "sessions.json",
-  "trusted.json",
-  "vault.json",
-  "vault.key",
-  "salt",
-  "bin",
-  "stopped-sessions",
-  "shell-rc.json",
-  "pending",
-  "run"
-];
-function isSecretgateState(abs) {
-  const home = defaultVaultHome();
-  return STATE_ENTRIES.some((entry) => covers(join8(home, entry), abs));
-}
-var agentRoots;
-function agentConfigRoots() {
-  const home = homedir7();
-  const key = [home, process.env.CODEX_HOME, process.env.XDG_CONFIG_HOME, process.env.OPENCODE_CONFIG_DIR].join("\0");
-  if (agentRoots?.key !== key) {
-    const roots = [process.env.CODEX_HOME ?? join8(home, ".codex"), join8(process.env.XDG_CONFIG_HOME ?? join8(home, ".config"), "opencode")];
-    if (process.env.OPENCODE_CONFIG_DIR) roots.push(process.env.OPENCODE_CONFIG_DIR);
-    agentRoots = { key, roots };
-  }
-  return agentRoots.roots;
-}
-function isPolicyFile(abs, projectRoot) {
-  if (installedRcPaths().some((path) => canonical(path) === canonical(abs))) return true;
-  const name = fold(basename5(abs));
-  if (name === ".secretgate.json" || name === "opencode.json" || name === "opencode.jsonc") return true;
-  if (fold(basename5(dirname5(abs))) === ".claude" && /^settings(?:\.[\w-]+)?\.json$/.test(name)) return true;
-  const roots = projectRoot ? [...agentConfigRoots(), join8(projectRoot, ".codex"), join8(projectRoot, ".opencode")] : agentConfigRoots();
-  return isSecretgateState(abs) || roots.some((root) => covers(root, abs));
-}
-function isControlFile(scope, path, cwd) {
-  return isPolicyFile(absolute(path, cwd), scope.root);
-}
-function controlViolation(scope, path, cwd) {
-  return isControlFile(scope, path, cwd) ? `'${path}' configures secretgate or the agent and is read-only while a scope is active (edit it yourself outside the agent)` : void 0;
-}
-var SAFE_READERS = /* @__PURE__ */ new Set([
-  "cat",
-  "head",
-  "tail",
-  "less",
-  "more",
-  "bat",
-  "grep",
-  "egrep",
-  "fgrep",
-  "rg",
-  "jq",
-  "wc",
-  "ls",
-  "stat",
-  "file",
-  "diff",
-  "cmp",
-  "nl",
-  "tree",
-  "fd",
-  // In-place edits (`sed -i`, `awk -i inplace`) are classified as writes by
-  // the analyser, so what reaches here as a read really is one.
-  "sed",
-  "awk",
-  "gawk"
-]);
-var GIT_READ_ONLY = /^git (?:diff|show|log|blame|annotate|status|grep|ls-files|cat-file|whatchanged|shortlog|add|commit|check-ignore)$/;
-function mayModify(ref) {
-  return ref.kind === "write" || !(SAFE_READERS.has(ref.command) || GIT_READ_ONLY.test(ref.command));
-}
-function searchAdvice(scope, refused) {
-  const refusedRel = relToRoot(scope, canonical(refused));
-  const targets = [...new Set((scope.allow ?? []).map((g) => staticSegments(g).join("/")).filter((p) => p.length > 0 && p !== refusedRel))];
-  const usable = targets.filter((t) => isDirectory(join8(scope.root, t)) && !treeViolation(scope, join8(scope.root, t)));
-  if (usable.length > 0)
-    return ` \u2014 point it at an in-scope directory explicitly (e.g. ${usable.slice(0, 3).map((t) => `${t}/`).join(", ")})`;
-  return " \u2014 narrow it to files or subdirectories that are entirely in scope";
-}
-function shellViolation(scope, cwd, workdir, analysis) {
-  const base = workdir ? resolve6(cwd, expandHome(workdir)) : cwd;
-  if (workdir) {
-    const v = accessViolation(scope, base, cwd, "list");
-    if (v) return `working directory ${v}`;
-  }
-  if (analysis.commands.some((argv) => secretgateInvocation(argv) === "uninstall")) return "uninstalling secretgate is not allowed while a scope is active";
-  if (scope.bash === "strict" && analysis.dynamic.length > 0) {
-    return `scope.bash is "strict" and this command uses ${analysis.dynamic.slice(0, 3).join(", ")}, which cannot be checked statically \u2014 spell the paths out`;
-  }
-  if (analysis.unknownCwd) return "this command changes to a directory that cannot be resolved statically, so its relative paths cannot be checked";
-  for (const ref of analysis.refs) {
-    const v = refViolation(scope, ref, base);
-    if (v) return v;
-  }
-  return void 0;
-}
-function refViolation(scope, ref, cwd) {
-  if (isControlFile(scope, ref.path, cwd) && mayModify(ref)) {
-    return `'${ref.raw}' configures secretgate or the agent and is read-only while a scope is active (edit it yourself outside the agent)`;
-  }
-  if (!ref.explicit) return void 0;
-  const strict = scope.bash === "strict";
-  let kind;
-  if (ref.kind === "exec") {
-    if (/^secretgate(?:-opencode)?\.mjs$/.test(basename5(ref.path))) return void 0;
-    if (!strict)
-      return scope.deny?.some((g) => globMatchesPath(g, relToRoot(scope, absolute(ref.path, cwd)), absolute(ref.path, cwd))) ? pathOutOfScope(scope, ref.path, cwd) : void 0;
-    kind = "read";
-  } else if (ref.kind === "read" && isDirectory(absolute(ref.path, cwd))) {
-    kind = strict ? "search" : "list";
-  } else kind = ref.kind;
-  const v = accessViolation(scope, ref.path, cwd, kind);
-  if (!v) return void 0;
-  if (kind === "search")
-    return `\`${ref.command}\` would read everything under ${ref.raw === "." ? "the working directory" : `'${ref.raw}'`}: ${v}${searchAdvice(scope, ref.path)}`;
-  return v;
-}
-function searchRootOf(call2, cwd) {
-  const root = resolve6(cwd, expandHome(call2.searchRoot ?? "."));
-  const pattern = call2.pattern ? expandHome(call2.pattern) : "";
-  if (!/[*?[{]/.test(pattern) || !pattern.slice(0, pattern.search(/[*?[{]/)).includes("/")) return root;
-  return resolve6(root, globStaticDir(pattern) || "/");
-}
-function toolCallScopeViolation(scopes, call2, cwd, analysis) {
-  if (scopes.length === 0) return void 0;
-  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve6(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
-  for (const scope of scopes) {
-    const v = oneScope(scope, call2, cwd, shell);
-    if (v) return `secretgate scope (${scope.file}): ${v}.`;
-  }
-  return void 0;
-}
-function oneScope(scope, call2, cwd, shell) {
-  switch (call2.kind) {
-    case "read":
-      for (const p of call2.paths) {
-        const v = accessViolation(scope, p, cwd, isDirectory(absolute(p, cwd)) ? "list" : "read");
-        if (v) return v;
-      }
-      return void 0;
-    case "write":
-    case "patch":
-      for (const p of call2.paths) {
-        const v = controlViolation(scope, p, cwd) ?? accessViolation(scope, p, cwd, "write");
-        if (v) return v;
-      }
-      return void 0;
-    case "list":
-      for (const p of call2.paths.length > 0 ? call2.paths : ["."]) {
-        const v = accessViolation(scope, p, cwd, "list");
-        if (v) return v;
-      }
-      return void 0;
-    case "search": {
-      const root = searchRootOf(call2, cwd);
-      return accessViolation(scope, root, cwd, "list");
-    }
-    case "shell":
-      return call2.command === void 0 || !shell ? void 0 : shellViolation(scope, cwd, call2.workdir, shell);
-    default:
-      for (const p of call2.paths) {
-        const abs = resolve6(cwd, expandHome(p));
-        if (!exists(abs)) continue;
-        const v = accessViolation(scope, p, cwd, isDirectory(abs) ? "list" : "read");
-        if (v) return v;
-      }
-      return void 0;
-  }
-}
-function entryOutOfScope(scopes, abs, cwd) {
-  const kind = isDirectory(abs) ? "list" : "read";
-  return scopes.some((s) => accessViolation(s, abs, cwd, kind) !== void 0);
-}
-var lineMemo;
-function pathOfLine(line, cwd) {
-  const key = `${cwd}\0${line}`;
-  if (lineMemo?.has(key)) return lineMemo.get(key);
-  const found = findPathOfLine(line, cwd);
-  lineMemo?.set(key, found);
-  return found;
-}
-function findPathOfLine(line, cwd) {
-  const trimmed = line.trim().replace(/^[-*]\s+/, "");
-  if (trimmed === "" || trimmed === "--" || trimmed.length > 4096) return void 0;
-  const cuts = [trimmed.length];
-  for (const m of trimmed.matchAll(/:|-(?=\d+-)/g)) {
-    cuts.push(m.index);
-    if (cuts.length > 64) break;
-  }
-  for (const cut of cuts.sort((a, b) => b - a)) {
-    const candidate = trimmed.slice(0, cut).trim();
-    if (!candidate) continue;
-    const abs = resolve6(cwd, expandHome(candidate));
-    if (exists(abs)) return abs;
-  }
-  return void 0;
-}
-function lineOutOfScope(scopes, line, cwd) {
-  const abs = pathOfLine(line, cwd);
-  return abs === void 0 ? void 0 : entryOutOfScope(scopes, abs, cwd);
-}
-function filterTree(scopes, lines, cwd) {
-  const head = lines.findIndex((l) => l.trim() !== "");
-  if (head === -1) return void 0;
-  const rootText = lines[head].trim().replace(/^[-*]\s+/, "");
-  if (!isAbsolute4(rootText) || !isDirectory(rootText)) return void 0;
-  const kept = lines.slice(0, head + 1);
-  const stack = [{ indent: lines[head].search(/\S/), path: rootText }];
-  let dropBelow;
-  for (const line of lines.slice(head + 1)) {
-    if (line.trim() === "") {
-      kept.push(line);
-      continue;
-    }
-    const indent = line.search(/\S/);
-    if (dropBelow !== void 0 && indent > dropBelow) continue;
-    dropBelow = void 0;
-    while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
-    const name = line.trim().replace(/^[-*]\s+/, "").replace(/\/$/, "");
-    const path = isAbsolute4(name) ? name : join8(stack[stack.length - 1].path, name);
-    if (exists(path) && entryOutOfScope(scopes, path, cwd)) {
-      dropBelow = indent;
-      continue;
-    }
-    kept.push(line);
-    stack.push({ indent, path });
-  }
-  return kept;
-}
-function searchTextCounts(text, cwd) {
-  let matches = 0;
-  const files = /* @__PURE__ */ new Set();
-  for (const line of text.split("\n")) {
-    if (/^\s+Line \d+:/.test(line)) matches++;
-    else if (!/^\s/.test(line)) {
-      const abs = pathOfLine(line, cwd);
-      if (abs === void 0) continue;
-      files.add(abs);
-      if (/:\d+:/.test(line)) matches++;
-    }
-  }
-  return { matches, files: files.size };
-}
-function restateCounts(lines, cwd) {
-  const { matches, files } = searchTextCounts(lines.join("\n"), cwd);
-  const out = [];
-  for (const line of lines) {
-    const header = /^Found \d+ (matches|files?)\b(.*)$/.exec(line);
-    if (header) {
-      if (header[2].trim() !== "") continue;
-      if (header[1] === "matches") out.push(matches > 0 ? `Found ${matches} matches` : "No matches found");
-      else out.push(files > 0 ? `Found ${files} ${files === 1 ? "file" : "files"}` : "No files found");
-      continue;
-    }
-    out.push(line.replace(/^\(Results are truncated: showing first \d+ /, `(Results are truncated: showing first ${matches > 0 ? matches : files} `));
-  }
-  return out;
-}
-function filterSearchText(scopes, text, cwd) {
-  const lines = text.split("\n");
-  const tree = filterTree(scopes, lines, cwd);
-  if (tree) return tree.join("\n");
-  let dropping = false;
-  const kept = [];
-  for (const line of lines) {
-    const indented = /^\s/.test(line) && line.trim() !== "";
-    if (!indented) {
-      const out = lineOutOfScope(scopes, line, cwd);
-      dropping = out === true;
-    }
-    if (!dropping) kept.push(line);
-  }
-  return (kept.length < lines.length ? restateCounts(kept, cwd) : kept).join("\n");
-}
-function filterSearchOutput(scopes, value, cwd) {
-  if (scopes.length === 0) return { value, changed: false };
-  if (lineMemo) return filterValue(scopes, value, cwd);
-  lineMemo = /* @__PURE__ */ new Map();
-  try {
-    return withPathCache(() => filterValue(scopes, value, cwd));
-  } finally {
-    lineMemo = void 0;
-  }
-}
-function filterValue(scopes, value, cwd) {
-  if (typeof value === "string") {
-    const filtered = filterSearchText(scopes, value, cwd);
-    return { value: filtered, changed: filtered !== value };
-  }
-  if (Array.isArray(value)) {
-    let changed = false;
-    const next = [];
-    for (const item of value) {
-      const whole = typeof item === "string" ? resolve6(cwd, expandHome(item)) : void 0;
-      const out = whole !== void 0 && exists(whole) ? entryOutOfScope(scopes, whole, cwd) : typeof item === "string" && lineOutOfScope(scopes, item, cwd) === true;
-      if (out) {
-        changed = true;
-        continue;
-      }
-      const r = filterValue(scopes, item, cwd);
-      changed ||= r.changed;
-      next.push(r.value);
-    }
-    return { value: next, changed };
-  }
-  if (value && typeof value === "object") {
-    let changed = false;
-    const next = {};
-    for (const [k, v] of Object.entries(value)) {
-      const r = filterValue(scopes, v, cwd);
-      changed ||= r.changed;
-      next[k] = r.value;
-    }
-    if (changed && Array.isArray(next.filenames) && typeof next.numFiles === "number") next.numFiles = next.filenames.length;
-    return { value: changed ? next : value, changed };
-  }
-  return { value, changed: false };
-}
-function promptMentions(prompt, cwd) {
-  const out = [];
-  for (const m of prompt.matchAll(/(?:^|[\s(])@("[^"]+"|[^\s,;)'"`]+)/g)) {
-    const raw = m[1].replace(/^"|"$/g, "").replace(/[.:]+$/, "");
-    const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
-    const abs = resolve6(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
-    if (!explicit && !exists(abs)) continue;
-    if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
-    out.push({ raw, abs });
-  }
-  return out;
-}
-function promptScopeViolation(scopes, prompt, cwd) {
-  if (scopes.length === 0) return void 0;
-  for (const { raw, abs } of promptMentions(prompt, cwd)) {
-    for (const scope of scopes) {
-      const v = accessViolation(scope, abs, cwd, isDirectory(abs) ? "list" : "read");
-      if (v) return `secretgate scope (${scope.file}): @${raw} \u2014 ${v}. Mention an in-scope file instead.`;
-    }
-  }
-  return void 0;
-}
-
-// src/hooks/policy.ts
-function touchesOnly(call2, file, cwd) {
-  if (call2.kind !== "read" && call2.kind !== "write" && call2.kind !== "patch") return false;
-  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve7(cwd, expandHome(p))) === canonical(file));
-}
-var GUARDED = /* @__PURE__ */ new Set(["disable", "allow", "uninstall", "trust", "vault clear", "verifier on", "verifier off", "verifier fetch"]);
-function tamperReason(call2, cwd, analysis) {
-  if (analysis) {
-    for (const argv of analysis.commands) {
-      const verb = secretgateInvocation(argv);
-      if (verb && GUARDED.has(verb.replace(/^\?/, ""))) {
-        return verb.startsWith("?") ? `this runs a program named by a variable with \`${verb.slice(1)}\` \u2014 it may be secretgate, and changing what secretgate protects is your call, not the agent's` : `this runs \`secretgate ${verb}\`, which changes what secretgate protects \u2014 that is your call, not the agent's`;
-      }
-    }
-    for (const ref of analysis.refs) {
-      if (ref.kind !== "list" && mayModify(ref) && isPolicyFile(canonical(ref.path), cwd))
-        return `this command may change '${ref.raw}', which configures secretgate or its hooks`;
-    }
-    return void 0;
-  }
-  if (call2.kind === "write" || call2.kind === "patch") {
-    for (const p of call2.paths)
-      if (isPolicyFile(canonical(resolve7(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
-  }
-  return void 0;
-}
-function patternLooksSensitive(pattern, root, allowlist, cwd) {
-  const name = basename6(pattern);
-  for (const probe of [name.replace(/[*?]/g, ""), name.replace(/[*?]/g, "x")]) {
-    if (probe && sensitivePathMatch(resolve7(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
-  }
-  return void 0;
-}
-function sensitiveReason(call2, cfg, cwd, analysis) {
-  const deny = (target, hit) => `secretgate: '${target}' looks sensitive (${hit}); its content must not enter the model. If the agent needs a value from it, reference it as an env var instead \u2014 or allow the file with \`secretgate allow --path '${target}'\`.`;
-  switch (call2.kind) {
-    case "read":
-    case "other":
-      for (const p of call2.paths) {
-        const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
-        if (hit) return deny(p, hit);
-      }
-      return void 0;
-    case "search": {
-      if (!call2.content) return void 0;
-      for (const p of call2.paths) {
-        const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
-        if (hit) return deny(p, hit);
-      }
-      const pattern = call2.pattern ? patternLooksSensitive(call2.pattern, call2.searchRoot ?? ".", cfg.allowlist, cwd) : void 0;
-      return pattern ? deny(pattern, "search pattern naming sensitive files") : void 0;
-    }
-    case "shell": {
-      if (!analysis) return void 0;
-      const base = shellCwd(call2, cwd);
-      const hit = sensitiveShellRead(analysis, cfg.allowlist, base);
-      if (!hit) return void 0;
-      if (hit.tooMany)
-        return `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}). Narrow it to a subdirectory, or exclude what it does not need.`;
-      if (hit.below)
-        return `secretgate: this command reads everything under '${hit.raw}', including '${relative4(base, hit.below) || hit.below}', which looks sensitive. Its content must not enter the model \u2014 narrow the command, or exclude that file.`;
-      return `secretgate: this command reads '${hit.raw}', which looks sensitive. Its content must not enter the model.`;
-    }
-    default:
-      return void 0;
-  }
-}
-var shellCwd = (call2, cwd) => call2.workdir ? resolve7(cwd, expandHome(call2.workdir)) : cwd;
-function preToolPolicy(call2, cfg, cwd, opts) {
-  return withPathCache(() => {
-    if (cfg.error && !touchesOnly(call2, cfg.error.file, cwd)) {
-      return {
-        action: "deny",
-        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). Tool calls are refused until it is fixed, because it may declare a scope. Fix it yourself, or let the agent edit it (you will be asked to approve).`
-      };
-    }
-    const analysis = call2.kind === "shell" && call2.command !== void 0 ? analyzeShell(call2.command, { cwd: shellCwd(call2, cwd) }) : void 0;
-    const scope = toolCallScopeViolation(cfg.scopes, call2, cwd, analysis);
-    if (scope) return { action: "deny", reason: scope };
-    const tamper = tamperReason(call2, cwd, analysis);
-    if (tamper) return { action: "ask", reason: `secretgate: ${tamper}. Approve only if you asked for it.` };
-    if (opts.disabled) return void 0;
-    const sensitive = sensitiveReason(call2, cfg, cwd, analysis);
-    if (sensitive) return { action: "deny", reason: sensitive };
-    return void 0;
-  });
-}
+// src/history/scrub.ts
+import * as nodeBuffer from "buffer";
+import { createHash as createHash3 } from "crypto";
+import { closeSync as closeSync3, fstatSync, ftruncateSync, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync6, readSync, realpathSync as realpathSync4, statSync as statSync6, writeSync as writeSync2 } from "fs";
+import { dirname as dirname5, join as join7 } from "path";
 
 // src/engine/entropy.ts
 function shannonEntropy(s) {
@@ -9218,6 +8672,2108 @@ function restorePlaceholders(text, vault) {
   return { text: out, restored };
 }
 
+// src/history/scrub.ts
+var MIN_VALUE_BYTES = 8;
+var SLICE_BYTES = 64 * 1024;
+var SLICE_OVERLAP = 4 * 1024;
+var SLICED_SLICE_BYTES = 8 * 1024;
+var SLICED_OVERLAP = 2 * 1024;
+var SLICE_MS = 10;
+var SLICED_UNIT_MS = 10;
+var READ_CHUNK = 1024 * 1024;
+var HASH_CHUNK = 1024 * 1024;
+var SCAN_CHUNK = 1024 * 1024;
+var SEARCH_WINDOW = 256 * 1024;
+var PARSE_MAX = 256 * 1024;
+var TOKENIZE_STEP = 64 * 1024;
+var MASK = 42;
+async function runStepsSliced(steps, sliceMs = SLICE_MS) {
+  let start = performance.now();
+  for (; ; ) {
+    const r = steps.next();
+    if (r.done) return r.value;
+    if (performance.now() - start >= sliceMs) {
+      await new Promise((resolve8) => setImmediate(resolve8));
+      start = performance.now();
+    }
+  }
+}
+var spent = (deadline) => deadline !== void 0 && performance.now() >= deadline;
+function scrubStatePath() {
+  return join7(defaultVaultHome(), "scrub-state.json");
+}
+function readScrubState(path = scrubStatePath()) {
+  try {
+    const parsed = JSON.parse(readFileSync6(path, "utf8"));
+    if (parsed?.version === 3 && parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files)) return parsed;
+    if (parsed && typeof parsed === "object")
+      return { version: 3, files: {}, ...parsed.last ? { last: parsed.last } : {}, ...parsed.total !== void 0 ? { total: parsed.total } : {} };
+  } catch {
+  }
+  return { version: 3, files: {} };
+}
+function writeScrubState(path, update) {
+  const state = readScrubState(path);
+  update(state);
+  mkdirSync5(dirname5(path), { recursive: true, mode: 448 });
+  writeFileAtomic(path, JSON.stringify(state), 384);
+}
+function recordScrubPass(secrets, path = scrubStatePath()) {
+  writeScrubState(path, (state) => {
+    state.last = { at: (/* @__PURE__ */ new Date()).toISOString(), secrets };
+    state.total = (state.total ?? 0) + secrets;
+  });
+}
+function readRange(fd, start, end) {
+  const out = Buffer.alloc(Math.max(0, end - start));
+  for (let at = 0; at < out.length; ) {
+    const n = readSync(fd, out, at, out.length - at, start + at);
+    if (n === 0) return out.subarray(0, at);
+    at += n;
+  }
+  return out;
+}
+function* readAll(fd, size) {
+  const out = Buffer.allocUnsafe(size);
+  let at = 0;
+  while (at < size) {
+    const n = readSync(fd, out, at, Math.min(READ_CHUNK, size - at), at);
+    if (n === 0) break;
+    at += n;
+    yield;
+  }
+  return out.subarray(0, at);
+}
+var digest = (h) => h.digest("hex").slice(0, 32);
+var hashOf = (bytes) => digest(createHash3("sha256").update(bytes));
+function* prefixHashes(buf, a, b) {
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  const h = createHash3("sha256");
+  for (let at = 0; at < lo; at += HASH_CHUNK) {
+    h.update(buf.subarray(at, Math.min(lo, at + HASH_CHUNK)));
+    yield;
+  }
+  const first = digest(h.copy());
+  for (let at = lo; at < hi; at += HASH_CHUNK) {
+    h.update(buf.subarray(at, Math.min(hi, at + HASH_CHUNK)));
+    yield;
+  }
+  const second = digest(h);
+  return a <= b ? [first, second] : [second, first];
+}
+var vaultHashOf = (entries, count) => hashOf(
+  entries.slice(0, count).map((e) => e.placeholder).join("\n")
+);
+function allowlistHash(allowlist) {
+  const list = (v) => [...new Set(v ?? [])].sort();
+  return hashOf(JSON.stringify([list(allowlist?.sha256), list(allowlist?.rules), list(allowlist?.paths)]));
+}
+var DryVault = class {
+  constructor(real) {
+    this.real = real;
+  }
+  real;
+  found = /* @__PURE__ */ new Map();
+  recordSecrets(items) {
+    return items.map(({ secret }) => {
+      let p = this.found.get(secret);
+      if (!p) this.found.set(secret, p = placeholderFor(secret, "dry-run"));
+      return p;
+    });
+  }
+  secrets() {
+    const known = this.real.secrets();
+    const seen = new Set(known.map((k) => k.secret));
+    for (const [secret, placeholder] of this.found) if (!seen.has(secret)) known.push({ placeholder, secret });
+    return known;
+  }
+};
+var BudgetSpent = class extends Error {
+};
+function stringsOf(value) {
+  const out = [];
+  const stack = [["", value]];
+  while (stack.length > 0) {
+    const [key, v] = stack.pop();
+    if (typeof v === "string") out.push([key, v]);
+    else if (v !== null && typeof v === "object") for (const [k, child] of Object.entries(v)) stack.push([Array.isArray(v) ? key : k, child]);
+  }
+  return out.reverse();
+}
+var JOIN_VALUE_MAX = 4096;
+function joinedValue(v) {
+  if (v.length <= JOIN_VALUE_MAX) return v;
+  let cut = v.lastIndexOf("\n", JOIN_VALUE_MAX);
+  if (cut < JOIN_VALUE_MAX / 2) cut = Math.max(cut, v.lastIndexOf(" ", JOIN_VALUE_MAX));
+  return cut > 0 ? v.slice(0, cut) : "";
+}
+function* detectLine(line, detect) {
+  if (!line.trim()) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    detect(line);
+    return;
+  }
+  const strings2 = stringsOf(parsed).filter(([, v]) => v.trim() !== "");
+  const scanned = /* @__PURE__ */ new Set();
+  for (const [, v] of strings2) {
+    if (v.length < MIN_VALUE_BYTES || scanned.has(v)) continue;
+    scanned.add(v);
+    detect(v);
+    yield;
+  }
+  const pairs = new Set(strings2.map(([k, v]) => k ? `${k}: ${joinedValue(v)}` : joinedValue(v)));
+  const joined = [...pairs].join("\n");
+  if (joined !== strings2[0]?.[1]) detect(joined);
+}
+var JSON_ESCAPE = /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g;
+var SIMPLE = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "	" };
+var unescapeJson = (s) => s.replace(JSON_ESCAPE, (_, hex, c) => hex ? String.fromCharCode(parseInt(hex, 16)) : SIMPLE[c]);
+function* detectSlice(text, detect) {
+  detect(text);
+  const decoded = unescapeJson(text);
+  if (decoded === text) return;
+  yield;
+  detect(decoded);
+}
+function* detectFrom(buf, from, detect, deadline, sliced, enter) {
+  const sliceBytes = sliced ? SLICED_SLICE_BYTES : SLICE_BYTES;
+  const overlap = sliced ? SLICED_OVERLAP : SLICE_OVERLAP;
+  let at = from;
+  let units = 0;
+  try {
+    while (at < buf.length) {
+      const nl = buf.indexOf(10, at);
+      if (nl === -1) break;
+      const insideLine = at > 0 && buf[at - 1] !== 10;
+      if (!insideLine && nl + 1 - at <= sliceBytes) {
+        yield;
+        if (spent(deadline)) throw new BudgetSpent();
+        let end = nl;
+        if (end > at && buf[end - 1] === 13) end--;
+        enter(at, end);
+        yield* detectLine(buf.toString("utf8", at, end), detect);
+        units++;
+        at = nl + 1;
+        continue;
+      }
+      while (at < nl) {
+        yield;
+        if (spent(deadline)) throw new BudgetSpent();
+        const end = Math.min(at + sliceBytes, nl);
+        enter(Math.max(0, at - overlap), end);
+        yield* detectSlice(buf.toString("utf8", Math.max(0, at - overlap), end), detect);
+        units++;
+        at = end;
+      }
+      at = nl + 1;
+    }
+  } catch (err) {
+    if (err instanceof BudgetSpent) return { cursor: at, units, partial: true };
+    throw err;
+  }
+  return { cursor: at, units, partial: false };
+}
+var isSpace = (b) => b === 32 || b === 9 || b === 13 || b === 10;
+var STRUCTURAL = new Uint8Array(256);
+for (const c of " 	\r\n{}[],:0123456789+-.eEtrufalsn") STRUCTURAL[c.charCodeAt(0)] = 1;
+function* tokenize2(buf, start, end, structural) {
+  const strings2 = [];
+  const escapes = [];
+  let mark = start;
+  let quote = -1;
+  let slash = -1;
+  const nextQuote = (from) => {
+    if (quote !== -1 && quote >= from) return quote;
+    quote = buf.indexOf(34, from);
+    return quote;
+  };
+  const nextSlash = (from) => {
+    if (slash === Number.POSITIVE_INFINITY) return slash;
+    if (slash !== -1 && slash >= from) return slash;
+    slash = buf.indexOf(92, from);
+    if (slash === -1) slash = Number.POSITIVE_INFINITY;
+    return slash;
+  };
+  function* gap(a, b) {
+    for (let k = a; k < b; k++) {
+      if (!STRUCTURAL[buf[k]]) return false;
+      if (k - mark >= TOKENIZE_STEP) {
+        mark = k;
+        yield;
+      }
+    }
+    return true;
+  }
+  let i = start;
+  for (; ; ) {
+    const open2 = nextQuote(i);
+    if (open2 === -1 || open2 >= end) {
+      if (structural && !(yield* gap(i, end))) return void 0;
+      break;
+    }
+    if (structural && !(yield* gap(i, open2))) return void 0;
+    const before = escapes.length;
+    let j = open2 + 1;
+    let close = -1;
+    for (; ; ) {
+      if (j - mark >= TOKENIZE_STEP) {
+        mark = j;
+        yield;
+      }
+      const q = nextQuote(j);
+      const s = nextSlash(j);
+      if (s < end && (q === -1 || s < q)) {
+        escapes.push(s);
+        j = s + (buf[s + 1] === 117 ? 6 : 2);
+        continue;
+      }
+      if (q !== -1 && q < end) close = q;
+      break;
+    }
+    if (close === -1) {
+      if (structural) return void 0;
+      escapes.length = before;
+      break;
+    }
+    strings2.push([open2 + 1, close]);
+    i = close + 1;
+  }
+  return { strings: strings2, escapes };
+}
+var Lines = class {
+  constructor(buf) {
+    this.buf = buf;
+  }
+  buf;
+  shapes = /* @__PURE__ */ new Map();
+  // The line looked up last: most lookups fall in it again.
+  last;
+  cached(pos) {
+    const l = this.last;
+    return l && l.start <= pos && pos <= l.end ? l : void 0;
+  }
+  /** The start of the line holding `pos`, searched backwards a chunk per step. */
+  *startOf(pos) {
+    const hit = this.cached(pos);
+    if (hit) return hit.start;
+    for (let to = pos; to > 0; ) {
+      const from = Math.max(0, to - SCAN_CHUNK);
+      const at = this.buf.subarray(from, to).lastIndexOf(10);
+      if (at !== -1) return from + at + 1;
+      to = from;
+      if (to > 0) yield;
+    }
+    return 0;
+  }
+  /** The line holding `pos`: a newline belongs to the line it ends. */
+  *at(pos) {
+    const hit = this.cached(pos);
+    if (hit) return hit;
+    return yield* this.shape(yield* this.startOf(pos));
+  }
+  // The shape of the line starting at `start`, worked out in steps.
+  *shape(start) {
+    let shape = this.shapes.get(start);
+    if (!shape) {
+      const buf = this.buf;
+      let nl = -1;
+      for (let from = start; from < buf.length; from += SCAN_CHUNK) {
+        const at = buf.subarray(from, Math.min(buf.length, from + SCAN_CHUNK)).indexOf(10);
+        if (at !== -1) {
+          nl = from + at;
+          break;
+        }
+        yield;
+      }
+      const complete = nl !== -1;
+      let end = complete ? nl : buf.length;
+      if (end > start && buf[end - 1] === 13) end--;
+      shape = { start, end: complete ? nl : buf.length };
+      let first = start;
+      while (first < end && isSpace(buf[first])) first++;
+      if (first < end && (buf[first] === 123 || buf[first] === 91)) {
+        let json = true;
+        if (complete && end - start <= PARSE_MAX) {
+          try {
+            JSON.parse(buf.toString("utf8", start, end));
+          } catch {
+            json = false;
+          }
+        }
+        const tokens = json ? yield* tokenize2(buf, start, end, complete && end - start > PARSE_MAX) : void 0;
+        if (tokens) Object.assign(shape, tokens);
+      }
+      this.shapes.set(start, shape);
+    }
+    this.last = shape;
+    return shape;
+  }
+};
+function literalAt(line, start, end) {
+  const s = line.strings ?? [];
+  let lo = 0;
+  let hi = s.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    if (s[mid][0] <= start) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found !== -1 && end <= s[found][1] ? s[found] : void 0;
+}
+function* allows(lines, start, end) {
+  const line = yield* lines.at(start);
+  if (!line.strings) {
+    for (let next = line.end + 1; next < end; ) {
+      const l = yield* lines.at(next);
+      if (l.strings) return false;
+      next = l.end + 1;
+    }
+    return true;
+  }
+  return literalAt(line, start, end) !== void 0;
+}
+var SIMPLE_BYTES = { 34: 34, 92: 92, 47: 47, 98: 8, 102: 12, 110: 10, 114: 13, 116: 9 };
+var REPLACEMENT = Buffer.from("\uFFFD", "utf8");
+var isUtf82 = typeof nodeBuffer.isUtf8 === "function" ? nodeBuffer.isUtf8 : () => false;
+var hex4 = (buf, at) => {
+  const s = buf.toString("latin1", at, at + 4);
+  return /^[0-9a-fA-F]{4}$/.test(s) ? parseInt(s, 16) : -1;
+};
+function decodeEscape(buf, at) {
+  const c = buf[at + 1];
+  if (c !== 117) {
+    const b = SIMPLE_BYTES[c];
+    return b === void 0 ? void 0 : { bytes: Buffer.of(b), length: 2 };
+  }
+  const unit = hex4(buf, at + 2);
+  if (unit === -1) return void 0;
+  if (unit >= 55296 && unit <= 56319 && buf[at + 6] === 92 && buf[at + 7] === 117) {
+    const low = hex4(buf, at + 8);
+    if (low >= 56320 && low <= 57343) return { bytes: Buffer.from(String.fromCharCode(unit, low), "utf8"), length: 12 };
+  }
+  return { bytes: Buffer.from(String.fromCharCode(unit), "utf8"), length: 6 };
+}
+var isContinuation = (b) => b !== void 0 && (b & 192) === 128;
+function utf8At(buf, i, limit) {
+  const b = buf[i];
+  if (b < 128) return 1;
+  let need;
+  let lo = 128;
+  let hi = 191;
+  if (b >= 194 && b <= 223) need = 1;
+  else if (b >= 224 && b <= 239) {
+    need = 2;
+    if (b === 224) lo = 160;
+    else if (b === 237) hi = 159;
+  } else if (b >= 240 && b <= 244) {
+    need = 3;
+    if (b === 240) lo = 144;
+    else if (b === 244) hi = 143;
+  } else return -1;
+  let n = 1;
+  for (; n <= need; n++) {
+    const c = i + n < limit ? buf[i + n] : -1;
+    if (c < lo || c > hi) return -n;
+    lo = 128;
+    hi = 191;
+  }
+  return n;
+}
+var Decoded = class {
+  constructor(bytes, base, dStart, dEnd, rStart, rEnd) {
+    this.bytes = bytes;
+    this.base = base;
+    this.dStart = dStart;
+    this.dEnd = dEnd;
+    this.rStart = rStart;
+    this.rEnd = rEnd;
+  }
+  bytes;
+  base;
+  dStart;
+  dEnd;
+  rStart;
+  rEnd;
+  // The last substitution whose decoded start is < pos (or <= pos).
+  before(pos, inclusive) {
+    let lo = 0;
+    let hi = this.dStart.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = lo + hi >> 1;
+      const at = this.dStart[mid];
+      if (at < pos || inclusive && at === pos) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  }
+  /** The decoded offset of a raw one that is no substitution's inside. */
+  decodedAt(raw) {
+    let lo = 0;
+    let hi = this.rEnd.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = lo + hi >> 1;
+      if (this.rEnd[mid] <= raw) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found === -1 ? raw - this.base : this.dEnd[found] + (raw - this.rEnd[found]);
+  }
+  /** The raw offset of a match starting at decoded `pos`: the start of a substitution it begins inside. */
+  mapStart(pos) {
+    const k = this.before(pos, true);
+    if (k === -1) return this.base + pos;
+    return pos < this.dEnd[k] ? this.rStart[k] : this.rEnd[k] + (pos - this.dEnd[k]);
+  }
+  /** The raw offset of a match ending at decoded `pos`: the end of a substitution it ends inside. */
+  mapEnd(pos) {
+    const k = this.before(pos, false);
+    if (k === -1) return this.base + pos;
+    return pos <= this.dEnd[k] ? this.rEnd[k] : this.rEnd[k] + (pos - this.dEnd[k]);
+  }
+};
+function lowerBound(sorted, x) {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = lo + hi >> 1;
+    if (sorted[mid] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+function escapeAround(buf, line, pos) {
+  const escapes = line.escapes;
+  if (!escapes || escapes.length === 0) return void 0;
+  const k = lowerBound(escapes, pos) - 1;
+  for (const e of [escapes[k - 1], escapes[k]]) {
+    if (e === void 0) continue;
+    const d = decodeEscape(buf, e);
+    if (d && e < pos && pos < e + d.length) return [e, e + d.length];
+  }
+  return void 0;
+}
+function* boundaryBefore(buf, lines, pos) {
+  if (pos <= 0) return 0;
+  if (pos >= buf.length) return buf.length;
+  for (let back = 0; back < 3 && pos > 0 && isContinuation(buf[pos]); back++) pos--;
+  for (; ; ) {
+    const around = escapeAround(buf, yield* lines.at(pos), pos);
+    if (!around) return pos;
+    pos = around[0];
+  }
+}
+function* boundaryAfter(buf, lines, pos) {
+  if (pos >= buf.length) return buf.length;
+  for (let ahead = 0; ahead < 3 && pos < buf.length && isContinuation(buf[pos]); ahead++) pos++;
+  for (; ; ) {
+    if (pos >= buf.length) return buf.length;
+    const around = escapeAround(buf, yield* lines.at(pos), pos);
+    if (!around) return pos;
+    pos = around[1];
+  }
+}
+function* decodeRegion(buf, lines, from, to) {
+  const invalid = !isUtf82(buf.subarray(from, to));
+  const out = Buffer.allocUnsafe((to - from) * (invalid ? 3 : 1) + 16);
+  const dStart = [];
+  const dEnd = [];
+  const rStart = [];
+  const rEnd = [];
+  let d = 0;
+  const substitute = (a, b, bytes) => {
+    dStart.push(d);
+    d += bytes.copy(out, d);
+    dEnd.push(d);
+    rStart.push(a);
+    rEnd.push(b);
+  };
+  const copy = (a, b) => {
+    if (b <= a) return;
+    if (!invalid) {
+      d += buf.copy(out, d, a, b);
+      return;
+    }
+    let run = a;
+    for (let i = a; i < b; ) {
+      const n = utf8At(buf, i, b);
+      if (n > 0) {
+        i += n;
+        continue;
+      }
+      d += buf.copy(out, d, run, i);
+      substitute(i, i - n, REPLACEMENT);
+      i -= n;
+      run = i;
+    }
+    d += buf.copy(out, d, run, b);
+  };
+  let pos = from;
+  let decodedEscapes = 0;
+  while (pos < to) {
+    const slash = buf.indexOf(92, pos);
+    if (slash === -1 || slash >= to) {
+      copy(pos, to);
+      break;
+    }
+    const line = yield* lines.at(slash);
+    const lineEnd = Math.min(to, line.end + 1);
+    const escapes = line.escapes ?? [];
+    let r = pos;
+    for (let k = lowerBound(escapes, pos); k < escapes.length && escapes[k] < lineEnd; k++) {
+      const e = escapes[k];
+      if (e < r) continue;
+      const decoded = decodeEscape(buf, e);
+      if (!decoded) continue;
+      copy(r, e);
+      substitute(e, e + decoded.length, decoded.bytes);
+      r = e + decoded.length;
+      if (++decodedEscapes % 4096 === 0) yield;
+    }
+    copy(r, lineEnd);
+    pos = Math.max(lineEnd, r);
+    yield;
+  }
+  return new Decoded(out.subarray(0, d), from, dStart, dEnd, rStart, rEnd);
+}
+var PREFIX = Buffer.from(PLACEHOLDER_PREFIX);
+var isHex = (b) => b !== void 0 && (b >= 48 && b <= 57 || b >= 97 && b <= 102);
+function insidePlaceholder(buf, start, end) {
+  const lo = Math.max(0, start - PREFIX.length - PLACEHOLDER_LENGTHS[0]);
+  const found = buf.subarray(lo, start + PREFIX.length).lastIndexOf(PREFIX);
+  if (found === -1) return false;
+  const p = lo + found;
+  let hexEnd = p + PREFIX.length;
+  while (isHex(buf[hexEnd])) hexEnd++;
+  const run = hexEnd - (p + PREFIX.length);
+  return PLACEHOLDER_LENGTHS.includes(run) && end <= hexEnd;
+}
+function spansOf(buf, occurrences) {
+  occurrences.sort((a, b) => a.start - b.start || b.end - a.end);
+  const spans = [];
+  let group = [];
+  const flush = () => {
+    if (group.length === 0) return;
+    const start = group[0].start;
+    const end2 = Math.max(...group.map((o) => o.end));
+    spans.push({ start, raw: Buffer.from(buf.subarray(start, end2)), count: group.length });
+    group = [];
+  };
+  let end = -1;
+  for (const o of occurrences) {
+    if (o.start >= end) flush();
+    group.push(o);
+    end = Math.max(end, o.end);
+  }
+  flush();
+  return spans;
+}
+function* scrubFilesSteps(targets, realVault, opts = {}) {
+  const deadline = opts.deadline ?? (opts.budgetMs !== void 0 ? performance.now() + opts.budgetMs : void 0);
+  const vault = opts.dryRun ? new DryVault(realVault) : realVault;
+  const statePath = opts.statePath ?? scrubStatePath();
+  const policy = allowlistHash(opts.allowlist);
+  const state = opts.full ? void 0 : readScrubState(statePath);
+  if (state && state.allowlist !== policy) state.files = {};
+  const results = [];
+  const opened = [];
+  const fds = [];
+  const unreadable = () => {
+    for (const r of results) if (r.status === "scanned") Object.assign(r, { status: "error", error: "vault" });
+    for (const { path } of targets.slice(results.length))
+      results.push({ path, status: "error", lines: 0, secrets: 0, skipped: 0, partial: false, known: 0, error: "vault" });
+    return results;
+  };
+  try {
+    vault.secrets();
+  } catch {
+    return unreadable();
+  }
+  try {
+    for (const { path, source } of targets) {
+      const result = { path, status: "scanned", lines: 0, secrets: 0, skipped: 0, partial: false, known: 0 };
+      results.push(result);
+      const file = openTarget(path, !!opts.dryRun, result);
+      if (!file) continue;
+      fds.push(file.fd);
+      try {
+        opened.push(yield* detectOpen(file, state, vault, { ...opts, ...source ? { source } : {} }, deadline, result));
+      } catch {
+        result.status = "error";
+      }
+    }
+    opts.onPhase?.("mask");
+    let all;
+    try {
+      all = vault.secrets();
+    } catch {
+      return unreadable();
+    }
+    yield;
+    const updates = /* @__PURE__ */ new Map();
+    for (const file of opened) {
+      try {
+        const update = yield* maskOpen(file, all, opts);
+        if (update !== void 0) updates.set(file.target, update);
+      } catch {
+        file.result.status = "error";
+      }
+    }
+    if (!opts.dryRun && updates.size > 0) {
+      opts.onPhase?.("state");
+      try {
+        writeScrubState(statePath, (s) => {
+          if (s.allowlist !== policy) {
+            s.files = {};
+            s.allowlist = policy;
+          }
+          for (const [target, update] of updates) {
+            if (update) s.files[target] = update;
+            else delete s.files[target];
+          }
+        });
+      } catch {
+      }
+    }
+  } finally {
+    for (const fd of fds) {
+      try {
+        closeSync3(fd);
+      } catch {
+      }
+    }
+  }
+  return results;
+}
+function openTarget(path, dryRun, result) {
+  let target;
+  try {
+    target = realpathSync4(path);
+  } catch {
+    result.status = "missing";
+    return void 0;
+  }
+  try {
+    return { path, target, fd: openSync3(target, dryRun ? "r" : "r+") };
+  } catch {
+    result.status = "error";
+    return void 0;
+  }
+}
+var validCursor = (n, size) => Number.isSafeInteger(n) && n >= 0 && n <= size;
+function* detectOpen(file, state, vault, opts, deadline, out) {
+  const st = fstatSync(file.fd);
+  if (!st.isFile()) throw new Error("not a regular file");
+  opts.onPhase?.("read");
+  const buf = yield* readAll(file.fd, st.size);
+  const size = buf.length;
+  opts.onPhase?.("verify");
+  const prev = state?.files[file.target];
+  let verified = prev !== void 0 && prev.dev === st.dev && prev.ino === st.ino && validCursor(prev.size, size) && validCursor(prev.detected, size) && typeof prev.hash === "string" && typeof prev.detectedHash === "string";
+  if (verified) {
+    const [masked, detected] = yield* prefixHashes(buf, prev.size, prev.detected);
+    verified = masked === prev.hash && detected === prev.detectedHash;
+  }
+  opts.onPhase?.("detect");
+  const source = opts.source ?? "history";
+  const found = [];
+  let unit;
+  const recorder = {
+    recordSecrets(items) {
+      for (const { secret } of items) {
+        if (!unit || secret === "" || Buffer.byteLength(secret) >= MIN_VALUE_BYTES) continue;
+        if (found.at(-1) !== unit) found.push(unit);
+        unit.secrets.add(secret);
+      }
+      return vault.recordSecrets(items);
+    }
+  };
+  const detect = (text) => {
+    let left = deadline === void 0 ? void 0 : deadline - performance.now();
+    if (left !== void 0 && left <= 0) throw new BudgetSpent();
+    if (opts.sliced) left = Math.min(left ?? SLICED_UNIT_MS, SLICED_UNIT_MS);
+    try {
+      redactText(text, recorder, source, {
+        ...opts.allowlist ? { allowlist: opts.allowlist } : {},
+        ...left !== void 0 ? { deadlineMs: left } : {}
+      });
+    } catch (err) {
+      if (err instanceof ScanBudgetError) throw new BudgetSpent();
+      if (!(err instanceof RedactionUnsettledError)) throw err;
+    }
+  };
+  const from = verified ? prev.detected : 0;
+  const detection = yield* detectFrom(buf, from, detect, deadline, !!opts.sliced, (start, end) => {
+    unit = { start, end, secrets: /* @__PURE__ */ new Set() };
+  });
+  out.lines = detection.units;
+  out.partial = detection.partial;
+  return { ...file, st: { dev: st.dev, ino: st.ino }, buf, prev, verified, cursor: detection.cursor, result: out, moved: false, found };
+}
+function* maskOpen(file, all, opts) {
+  const { buf, prev, verified, st, result: out } = file;
+  const size = buf.length;
+  const known = all.filter((k) => !/^\**$/.test(k.secret));
+  out.known = all.length;
+  const sameVault = verified && prev.vaultCount <= all.length && vaultHashOf(all, prev.vaultCount) === prev.vaultHash;
+  const lines = new Lines(buf);
+  const deadline = opts.dryRun ? void 0 : opts.maskDeadline;
+  let covered;
+  let complete = true;
+  if (sameVault) {
+    covered = { size: prev.size, vaultCount: prev.vaultCount };
+    const fresh = new Set(all.slice(prev.vaultCount).map((e) => e.secret));
+    const reach = known.reduce((n, k) => Math.max(n, Buffer.byteLength(k.secret) * 6), 0);
+    const tail = yield* maskRegion(
+      file,
+      lines,
+      Math.max(0, prev.size - reach),
+      known.filter((k) => !fresh.has(k.secret)),
+      opts,
+      deadline
+    );
+    covered = { size: Math.max(prev.size, tail), vaultCount: prev.vaultCount };
+    if (tail < size) complete = false;
+    else {
+      const whole = yield* maskRegion(
+        file,
+        lines,
+        0,
+        known.filter((k) => fresh.has(k.secret)),
+        opts,
+        deadline
+      );
+      if (whole === size) covered = { size, vaultCount: all.length };
+      else {
+        complete = false;
+        if (whole > 0) covered = { size: whole, vaultCount: all.length };
+      }
+    }
+  } else {
+    const whole = yield* maskRegion(file, lines, 0, known, opts, deadline);
+    covered = { size: whole, vaultCount: all.length };
+    if (whole < size) complete = false;
+  }
+  if (!complete) out.partial = true;
+  for (const f of file.found) {
+    if (file.moved) break;
+    yield* maskWithin(file, lines, f, opts);
+  }
+  if (opts.dryRun) return void 0;
+  const open2 = yield* lines.startOf(size);
+  covered = { ...covered, size: Math.min(covered.size, open2) };
+  file.cursor = Math.min(file.cursor, open2);
+  if (file.moved || out.skipped > 0) return null;
+  const [hash2, detectedHash] = yield* prefixHashes(buf, covered.size, file.cursor);
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: covered.size,
+    hash: hash2,
+    detected: file.cursor,
+    detectedHash,
+    vaultCount: covered.vaultCount,
+    vaultHash: vaultHashOf(all, covered.vaultCount)
+  };
+}
+function* maskRegion(file, lines, from, values, opts, deadline) {
+  const { buf } = file;
+  const size = buf.length;
+  const needles = [...new Set(values.map((v) => v.secret))].map((s) => Buffer.from(s, "utf8")).filter((n) => n.length >= MIN_VALUE_BYTES);
+  if (needles.length === 0 || file.moved) return size;
+  const reach = needles.reduce((n, k) => Math.max(n, k.length * 6), 0);
+  let start = yield* boundaryBefore(buf, lines, from);
+  while (start < size) {
+    if (spent(deadline)) return start;
+    const end = start + SEARCH_WINDOW >= size ? size : yield* boundaryBefore(buf, lines, start + SEARCH_WINDOW);
+    const decoded = yield* decodeRegion(buf, lines, start, end >= size ? size : yield* boundaryAfter(buf, lines, Math.min(size, end + reach)));
+    const text = decoded.bytes;
+    const limit = decoded.decodedAt(end);
+    const occurrences = [];
+    for (const needle of needles) {
+      if (spent(deadline)) return start;
+      for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
+        const s = decoded.mapStart(at);
+        const e = decoded.mapEnd(at + needle.length);
+        if (!insidePlaceholder(buf, s, e) && (yield* allows(lines, s, e))) occurrences.push({ start: s, end: e });
+      }
+      yield;
+    }
+    yield* writeSpans(file, spansOf(buf, occurrences), opts);
+    if (file.moved) return start;
+    start = end;
+  }
+  return size;
+}
+function isKey(buf, close, lineEnd) {
+  let k = close + 1;
+  while (k < lineEnd && isSpace(buf[k])) k++;
+  return buf[k] === 58;
+}
+function* maskWithin(file, lines, found, opts) {
+  const { buf } = file;
+  const from = yield* boundaryBefore(buf, lines, found.start);
+  const to = yield* boundaryAfter(buf, lines, found.end);
+  if (to <= from) return;
+  const decoded = yield* decodeRegion(buf, lines, from, to);
+  const text = decoded.bytes;
+  const occurrences = [];
+  for (const secret of found.secrets) {
+    if (/^\**$/.test(secret)) continue;
+    const needle = Buffer.from(secret, "utf8");
+    for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+      const s = decoded.mapStart(at);
+      const e = decoded.mapEnd(at + needle.length);
+      if (s < found.start || e > found.end || insidePlaceholder(buf, s, e) || !(yield* allows(lines, s, e))) continue;
+      const line = yield* lines.at(s);
+      const literal = line.strings ? literalAt(line, s, e) : void 0;
+      if (literal && isKey(buf, literal[1], line.end)) continue;
+      occurrences.push({ start: s, end: e });
+    }
+    yield;
+  }
+  yield* writeSpans(file, spansOf(buf, occurrences), opts);
+}
+function* writeSpans(file, spans, opts) {
+  const { buf, fd, st, result: out } = file;
+  if (opts.dryRun) {
+    out.secrets += spans.reduce((n, s) => n + s.count, 0);
+    return;
+  }
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i];
+    if (i % 64 === 63) yield;
+    const n = span.raw.length;
+    const mask = Buffer.alloc(n, MASK);
+    if (span.raw.equals(mask)) continue;
+    const now = statSync6(file.path);
+    if (now.dev !== st.dev || now.ino !== st.ino) {
+      file.moved = true;
+      out.skipped += spans.slice(i).reduce((c, s) => c + s.count, 0);
+      return;
+    }
+    if (fstatSync(fd).size < span.start + n || !readRange(fd, span.start, span.start + n).equals(span.raw)) {
+      out.skipped += span.count;
+      continue;
+    }
+    opts.beforeWrite?.({ offset: span.start, length: n });
+    for (let at = 0; at < n; ) at += writeSync2(fd, mask, at, n - at, span.start + at);
+    if (undoHole(fd, buf, span.start, n)) {
+      out.skipped += span.count;
+      continue;
+    }
+    mask.copy(buf, span.start);
+    out.secrets += span.count;
+  }
+}
+var HOLE_CHUNK = 64 * 1024;
+function undoHole(fd, seen, offset, n) {
+  if (offset === 0 || fstatSync(fd).size !== offset + n) return false;
+  if (seen[offset - 1] === 0 || readRange(fd, offset - 1, offset)[0] !== 0) return false;
+  let start = offset;
+  while (start > 0) {
+    const from = Math.max(0, start - HOLE_CHUNK);
+    const chunk = readRange(fd, from, start);
+    let k = chunk.length;
+    while (k > 0 && chunk[k - 1] === 0) k--;
+    start = from + k;
+    if (k > 0) break;
+  }
+  ftruncateSync(fd, start);
+  return true;
+}
+
+// src/history/agents.ts
+var HISTORY_AGENTS = ["claude-code", "codex", "opencode"];
+function historyFiles(agent, env = process.env) {
+  const home = env.HOME || homedir6();
+  if (agent === "claude-code") return [join8(claudeConfigDir(env), "history.jsonl")];
+  if (agent === "codex") return [join8(env.CODEX_HOME || join8(home, ".codex"), "history.jsonl")];
+  const state = join8(env.XDG_STATE_HOME || join8(home, ".local", "state"), "opencode");
+  return [join8(state, "prompt-history.jsonl"), join8(state, "prompt-stash.jsonl")];
+}
+var claudeConfigDir = (env) => env.CLAUDE_CONFIG_DIR || join8(env.HOME || homedir6(), ".claude");
+var claudeProjectsDir = (env = process.env) => join8(claudeConfigDir(env), "projects");
+var opencodeLogDir = (env = process.env) => join8(env.XDG_DATA_HOME || join8(env.HOME || homedir6(), ".local", "share"), "opencode", "log");
+var TRANSCRIPT_DEPTH = 4;
+function claudeTranscripts(env = process.env) {
+  const out = [];
+  const walk = (dir, depth) => {
+    let entries;
+    try {
+      entries = readdirSync3(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const path = join8(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth < TRANSCRIPT_DEPTH) walk(path, depth + 1);
+      } else if (e.isFile() && e.name.endsWith(".jsonl")) out.push(path);
+    }
+  };
+  walk(claudeProjectsDir(env), 1);
+  return out.sort();
+}
+function opencodeLogs(env = process.env) {
+  const dir = opencodeLogDir(env);
+  let names;
+  try {
+    names = readdirSync3(dir);
+  } catch {
+    return [];
+  }
+  const logs = [];
+  for (const name of names) {
+    if (!name.endsWith(".log")) continue;
+    const path = join8(dir, name);
+    try {
+      const st = lstatSync2(path);
+      if (st.isFile()) logs.push({ path, mtime: st.mtimeMs });
+    } catch {
+    }
+  }
+  return logs.sort((a, b) => b.mtime - a.mtime || (a.path < b.path ? -1 : 1)).map((l) => l.path);
+}
+function historyScrubDisabled(env = process.env) {
+  const raw = (env.SECRETGATE_NO_HISTORY_SCRUB ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+function targetsOf(agents, env = process.env, scope = "background") {
+  return agents.flatMap((agent) => {
+    const history = historyFiles(agent, env).map((path) => ({ agent, path }));
+    if (agent === "claude-code" && scope === "all")
+      return [...history, ...claudeTranscripts(env).map((path) => ({ agent, path, kind: "transcript" }))];
+    if (agent === "opencode") {
+      const logs = opencodeLogs(env);
+      return [...history, ...(scope === "all" ? logs : logs.slice(0, 1)).map((path) => ({ agent, path, kind: "log" }))];
+    }
+    return history;
+  });
+}
+var HISTORY_BASENAMES = new Set(HISTORY_AGENTS.flatMap((agent) => historyFiles(agent, { HOME: "/" }).map((p) => basename4(p))));
+var LOCK_STALE_MS2 = 6e4;
+var LOCK_MAX_MS = 10 * 6e4;
+var LOCK_WAIT_MS2 = 6e4;
+var LOCK_REFRESH_MS = 1e3;
+var HOLD_MS = 3e4;
+var AWAIT_MS = 1e4;
+var AWAIT_POLL_MS = 100;
+var QUEUE_CAP = 256;
+var ENTRY = /^[0-9a-f]{64}$/;
+var ENTRY_MAX_BYTES = 4096;
+var NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+var sleeper2 = new Int32Array(new SharedArrayBuffer(4));
+var scrubLockDir = (home = defaultVaultHome()) => join8(home, "scrub");
+var lockPath = (home) => join8(scrubLockDir(home), "lock");
+var queueDir = (home) => join8(scrubLockDir(home), "queue");
+var entryName = (path) => createHash4("sha256").update(path).digest("hex");
+var heldLocks = /* @__PURE__ */ new Set();
+var SymlinkRefused = class extends Error {
+  constructor(what) {
+    super(`refusing a symlinked scrub ${what}`);
+  }
+};
+var UntrustedRefused = class extends Error {
+  constructor(what) {
+    super(`refusing a scrub ${what} that is not yours alone (owned by another user, or writable by others)`);
+  }
+};
+var isLink = (path) => {
+  try {
+    return lstatSync2(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+function checkOwned(st, what) {
+  if (typeof process.getuid !== "function") return;
+  if (st.uid !== process.getuid() || (st.mode & 18) !== 0) throw new UntrustedRefused(what);
+}
+function trustedDir(dir, what) {
+  try {
+    mkdirSync6(dir, { mode: 448 });
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+  }
+  const st = lstatSync2(dir);
+  if (st.isSymbolicLink()) throw new SymlinkRefused(what);
+  if (!st.isDirectory()) throw new Error(`the scrub ${what} is not a directory`);
+  checkOwned(st, what);
+}
+function openScrubDir(home) {
+  mkdirSync6(home, { recursive: true, mode: 448 });
+  const dir = scrubLockDir(home);
+  trustedDir(dir, "directory");
+  return dir;
+}
+function openNoFollow(path, flags, what, mode) {
+  let fd;
+  try {
+    fd = openSync4(path, flags | NOFOLLOW, mode);
+  } catch (err) {
+    const code = err.code;
+    if (code === "ELOOP" || code === "EMLINK" || code === "EEXIST" && isLink(path)) throw new SymlinkRefused(what);
+    throw err;
+  }
+  if (NOFOLLOW === 0 && isLink(path)) {
+    closeSync4(fd);
+    throw new SymlinkRefused(what);
+  }
+  return fd;
+}
+var pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+};
+function lockHolder(path) {
+  let fd;
+  try {
+    fd = openNoFollow(path, fsConstants.O_RDONLY, "lock");
+  } catch (err) {
+    if (err instanceof SymlinkRefused) throw err;
+    return void 0;
+  }
+  try {
+    const buf = Buffer.alloc(512);
+    const text = buf.toString("utf8", 0, readSync2(fd, buf, 0, buf.length, 0));
+    const [pid, host, time] = text.trim().split(/\s+/);
+    if (!pid || !/^\d+$/.test(pid)) return void 0;
+    return { pid: Number(pid), host: time !== void 0 ? host : void 0 };
+  } catch {
+    return void 0;
+  } finally {
+    closeSync4(fd);
+  }
+}
+function isStale(path, mtimeMs) {
+  const age = Date.now() - mtimeMs;
+  if (age > LOCK_MAX_MS) return true;
+  if (age <= LOCK_STALE_MS2) return false;
+  const holder = lockHolder(path);
+  if (holder && holder.host === hostname()) {
+    if (holder.pid === process.pid) return !heldLocks.has(path);
+    return !pidAlive(holder.pid);
+  }
+  return true;
+}
+function tryLock(home) {
+  const path = lockPath(home);
+  openScrubDir(home);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openNoFollow(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, "lock", 384);
+      writeSync3(fd, `${process.pid} ${hostname()} ${(/* @__PURE__ */ new Date()).toISOString()}
+`);
+      heldLocks.add(path);
+      return fd;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      let st;
+      try {
+        st = lstatSync2(path);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) throw new SymlinkRefused("lock");
+      checkOwned(st, "lock");
+      if (!isStale(path, st.mtimeMs)) return void 0;
+      try {
+        unlinkSync2(path);
+      } catch {
+      }
+    }
+  }
+  return void 0;
+}
+function unlock(fd, home) {
+  const path = lockPath(home);
+  heldLocks.delete(path);
+  const ours = stillAt(path, fd);
+  closeSync4(fd);
+  try {
+    if (ours) unlinkSync2(path);
+  } catch {
+  }
+}
+function touchLock(home) {
+  try {
+    const now = /* @__PURE__ */ new Date();
+    lutimesSync(lockPath(home), now, now);
+  } catch {
+  }
+}
+function stillAt(path, fd) {
+  try {
+    const now = lstatSync2(path);
+    const open2 = fstatSync2(fd);
+    return now.ino === open2.ino && now.dev === open2.dev;
+  } catch {
+    return false;
+  }
+}
+function openQueueDir(home) {
+  openScrubDir(home);
+  const dir = queueDir(home);
+  trustedDir(dir, "queue");
+  return dir;
+}
+var resolved = (path) => {
+  try {
+    return realpathSync5(path);
+  } catch {
+    return void 0;
+  }
+};
+function resolvedAhead(path) {
+  const rest = [];
+  for (let at = path; ; ) {
+    const real = resolved(at);
+    if (real !== void 0) return join8(real, ...rest.reverse());
+    const name = basename4(at);
+    const up = dirname6(at);
+    if (up === at || name === "." || name === "..") return void 0;
+    rest.push(name);
+    at = up;
+  }
+}
+var inside = (path, dir) => {
+  const rel = relative3(dir, path);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep3}`) && !isAbsolute4(rel);
+};
+function queuedTarget(path, env = process.env) {
+  if (!isAbsolute4(path) || path.includes("\n") || Buffer.byteLength(path) > ENTRY_MAX_BYTES) return void 0;
+  const name = basename4(path);
+  if (HISTORY_BASENAMES.has(name)) return { agent: name.startsWith("prompt-") ? "opencode" : /claude/i.test(path) ? "claude-code" : "codex", path };
+  if (name.endsWith(".jsonl")) {
+    const file = resolvedAhead(path);
+    const root = resolvedAhead(claudeProjectsDir(env));
+    return file && root && inside(file, root) ? { agent: "claude-code", path, kind: "transcript" } : void 0;
+  }
+  if (name.endsWith(".log")) {
+    const file = resolved(path);
+    const root = resolved(opencodeLogDir(env));
+    return file && root && dirname6(file) === root ? { agent: "opencode", path, kind: "log" } : void 0;
+  }
+  return void 0;
+}
+var countEntries = (dir) => readdirSync3(dir).filter((n) => ENTRY.test(n)).length;
+function queue(targets, home, env) {
+  const dir = openQueueDir(home);
+  const names = new Set(readdirSync3(dir).filter((n) => ENTRY.test(n)));
+  const dropped = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const target of targets) {
+    const { path } = target;
+    if (seen.has(path)) continue;
+    seen.add(path);
+    if (!queuedTarget(path, env)) {
+      dropped.push(target);
+      continue;
+    }
+    const name = entryName(path);
+    const existed = names.has(name);
+    if (!existed && names.size >= QUEUE_CAP) {
+      dropped.push(target);
+      continue;
+    }
+    const entry = join8(dir, name);
+    const tmp = join8(dir, `.${name}.${process.pid}.${randomBytes3(4).toString("hex")}`);
+    let ino;
+    try {
+      const fd = openNoFollow(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, "queue entry", 384);
+      try {
+        writeSync3(fd, path);
+        ino = fstatSync2(fd).ino;
+      } finally {
+        closeSync4(fd);
+      }
+      renameSync4(tmp, entry);
+    } catch (err) {
+      drop(tmp);
+      if (err instanceof SymlinkRefused) throw err;
+      dropped.push(target);
+      continue;
+    }
+    if (!existed && countEntries(dir) > QUEUE_CAP) {
+      try {
+        const now = lstatSync2(entry);
+        if (!now.isSymbolicLink() && now.ino === ino) {
+          unlinkSync2(entry);
+          dropped.push(target);
+          continue;
+        }
+      } catch {
+      }
+    }
+    names.add(name);
+  }
+  return dropped;
+}
+function drop(file) {
+  try {
+    unlinkSync2(file);
+    return true;
+  } catch (err) {
+    return err.code === "ENOENT";
+  }
+}
+function readEntry(file) {
+  let fd;
+  try {
+    fd = openNoFollow(file, fsConstants.O_RDONLY, "queue entry");
+  } catch (err) {
+    return err instanceof SymlinkRefused ? "drop" : void 0;
+  }
+  try {
+    const st = fstatSync2(fd);
+    if (!st.isFile() || st.size > ENTRY_MAX_BYTES) return "drop";
+    const buf = Buffer.alloc(st.size);
+    let at = 0;
+    while (at < buf.length) {
+      const n = readSync2(fd, buf, at, buf.length - at, at);
+      if (n === 0) break;
+      at += n;
+    }
+    return { text: buf.toString("utf8", 0, at), dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
+  } catch {
+    return void 0;
+  } finally {
+    closeSync4(fd);
+  }
+}
+function readQueue(home, stuck, env) {
+  const dir = openQueueDir(home);
+  const out = [];
+  for (const name of readdirSync3(dir)) {
+    if (stuck.has(name)) continue;
+    const file = join8(dir, name);
+    if (!ENTRY.test(name)) {
+      try {
+        if (name.startsWith(".") && Date.now() - lstatSync2(file).mtimeMs > LOCK_STALE_MS2 && !drop(file)) stuck.add(name);
+      } catch {
+      }
+      continue;
+    }
+    const entry = readEntry(file);
+    if (entry === void 0) continue;
+    const target = entry === "drop" ? void 0 : queuedTarget(entry.text, env);
+    if (entry === "drop" || !target || entryName(entry.text) !== name) {
+      if (!drop(file)) stuck.add(name);
+      continue;
+    }
+    out.push({ name, file, dev: entry.dev, ino: entry.ino, queuedAt: entry.mtimeMs, path: entry.text, target });
+  }
+  return out;
+}
+function release(entry, stuck) {
+  try {
+    const now = lstatSync2(entry.file);
+    if (now.isSymbolicLink() || now.ino !== entry.ino || now.dev !== entry.dev) return;
+    const again = readEntry(entry.file);
+    if (again === "drop" || again?.text !== entry.path) return;
+  } catch {
+    return;
+  }
+  if (!drop(entry.file)) stuck.add(entry.name);
+}
+function queueHasWork(home, stuck, env) {
+  try {
+    return readQueue(home, stuck, env).length > 0;
+  } catch {
+    return false;
+  }
+}
+var union = (a, b) => {
+  const seen = new Map(a.map((t) => [t.path, t]));
+  for (const t of b) if (!seen.has(t.path)) seen.set(t.path, t);
+  return [...seen.values()];
+};
+var spent2 = (deadline) => deadline !== void 0 && performance.now() >= deadline;
+function* ticking(steps, tick) {
+  let done = false;
+  try {
+    for (; ; ) {
+      const r = steps.next();
+      if (r.done) {
+        done = true;
+        return r.value;
+      }
+      tick();
+      yield;
+    }
+  } finally {
+    if (!done) steps.return(void 0);
+  }
+}
+var GROUP_BYTES = 64 * 1024 * 1024;
+var GROUP_FILES = 64;
+function groupsOf(targets) {
+  const groups = [];
+  let group = [];
+  let bytes = 0;
+  for (const t of targets) {
+    let size = 0;
+    try {
+      size = statSync7(t.path).size;
+    } catch {
+    }
+    if (group.length > 0 && (group.length >= GROUP_FILES || bytes + size > GROUP_BYTES)) {
+      groups.push(group);
+      group = [];
+      bytes = 0;
+    }
+    group.push(t);
+    bytes += size;
+  }
+  if (group.length > 0) groups.push(group);
+  return groups;
+}
+function* passOver(targets, opts, deadlines, sliced, home) {
+  const allowlist = opts.allowlist ?? loadUserAllowlist(home);
+  const vault = new Vault(home);
+  let refreshed = performance.now();
+  const run = (group, full) => ticking(
+    scrubFilesSteps(
+      group.map(({ agent, path, kind }) => ({ path, source: `${agent}:${kind ?? "history"}` })),
+      vault,
+      {
+        allowlist,
+        statePath: join8(home, "scrub-state.json"),
+        ...deadlines.detect !== void 0 ? { deadline: deadlines.detect } : {},
+        ...deadlines.mask !== void 0 ? { maskDeadline: deadlines.mask } : {},
+        ...sliced ? { sliced: true } : {},
+        ...full ? { full: true } : {},
+        ...opts.dryRun ? { dryRun: true } : {}
+      }
+    ),
+    () => {
+      if (opts.dryRun || performance.now() - refreshed < LOCK_REFRESH_MS) return;
+      refreshed = performance.now();
+      touchLock(home);
+    }
+  );
+  const groups = groupsOf(targets);
+  const byGroup = [];
+  for (const group of groups) {
+    const results2 = yield* run(group, opts.full);
+    byGroup.push(results2);
+    if (results2.some((r) => r.error === "vault")) break;
+  }
+  const knownAt = (results2) => results2.reduce((n, r) => r.status === "scanned" ? Math.max(n, r.known) : n, -1);
+  const last = byGroup.length > 0 ? knownAt(byGroup.at(-1)) : -1;
+  if (!opts.dryRun && byGroup.length === groups.length && last >= 0) {
+    for (let g = 0; g < byGroup.length - 1; g++) {
+      const known = knownAt(byGroup[g]);
+      if (known < 0 || known >= last) continue;
+      const again = yield* run(groups[g], false);
+      byGroup[g] = byGroup[g].map((r, i) => {
+        const a = again[i];
+        if (r.status !== "scanned") return r;
+        return { ...r, status: a.status, secrets: r.secrets + a.secrets, skipped: r.skipped + a.skipped, partial: r.partial || a.partial, known: a.known };
+      });
+    }
+  }
+  if (!opts.dryRun) touchLock(home);
+  const results = byGroup.flat();
+  return results.map((r, i) => ({ agent: targets[i].agent, kind: targets[i].kind ?? "history", ...r }));
+}
+function scrubHistoryAsync(agents, opts = {}, env = process.env) {
+  return runStepsSliced(scrubTargetsSteps(targetsOf(agents, env), { env, ...opts, home: opts.home ?? defaultVaultHome(), wait: false }, true));
+}
+function* scrubTargetsSteps(targets, opts, sliced) {
+  const home = opts.home ?? defaultVaultHome();
+  const env = opts.env ?? process.env;
+  const now = performance.now();
+  const deadlines = {
+    detect: opts.budgetMs === void 0 ? void 0 : now + opts.budgetMs,
+    mask: opts.maskBudgetMs === void 0 ? void 0 : now + opts.maskBudgetMs
+  };
+  const vaultError = (results2) => results2.some((r) => r.error === "vault");
+  if (opts.dryRun) {
+    const results2 = yield* passOver(targets, opts, deadlines, sliced, home);
+    return { status: vaultError(results2) ? "unreadable-vault" : "done", results: results2 };
+  }
+  let fd = tryLock(home);
+  if (fd === void 0 && opts.wait && !sliced && !heldLocks.has(lockPath(home))) {
+    const until2 = Date.now() + LOCK_WAIT_MS2;
+    while (fd === void 0 && Date.now() < until2) {
+      Atomics.wait(sleeper2, 0, 0, 50);
+      fd = tryLock(home);
+    }
+  }
+  let own = [...targets];
+  if (fd === void 0) {
+    const dropped = queue(targets, home, env);
+    fd = tryLock(home);
+    if (fd === void 0) return { status: dropped.length > 0 ? "dropped" : "queued", results: [] };
+    own = dropped;
+  }
+  const until = now + (opts.holdMs ?? HOLD_MS);
+  let stop = false;
+  const over = () => stop || performance.now() >= until || spent2(deadlines.mask);
+  const results = /* @__PURE__ */ new Map();
+  const stuck = /* @__PURE__ */ new Set();
+  let first = true;
+  let unreadable = false;
+  for (; ; ) {
+    try {
+      for (; ; ) {
+        const entries = readQueue(home, stuck, env);
+        const batch = union(
+          own,
+          entries.map((e) => e.target)
+        );
+        own = [];
+        if (batch.length === 0) break;
+        opts.beforePass?.();
+        const pass = yield* passOver(batch, first ? opts : { ...opts, full: false }, deadlines, sliced, home);
+        first = false;
+        for (const r of pass) {
+          const before = results.get(r.path);
+          results.set(r.path, before ? { ...r, lines: before.lines + r.lines, secrets: before.secrets + r.secrets, skipped: before.skipped + r.skipped } : r);
+        }
+        if (vaultError(pass)) {
+          unreadable = stop = true;
+          break;
+        }
+        const unfinished = new Set(pass.filter((r) => r.partial).map((r) => r.path));
+        const missing = new Set(pass.filter((r) => r.status === "missing").map((r) => r.path));
+        const awaited = entries.filter((e) => e.target.kind === "transcript" && missing.has(e.path) && Date.now() - e.queuedAt < AWAIT_MS);
+        for (const e of entries) if (!unfinished.has(e.path) && !awaited.includes(e)) release(e, stuck);
+        if (entries.some((e) => unfinished.has(e.path)) && spent2(deadlines.detect)) stop = true;
+        if (over()) break;
+        if (awaited.length > 0) {
+          if (sliced) {
+            stop = true;
+            break;
+          }
+          Atomics.wait(sleeper2, 0, 0, AWAIT_POLL_MS);
+        }
+      }
+    } finally {
+      unlock(fd, home);
+    }
+    if (over() || !queueHasWork(home, stuck, env)) break;
+    fd = tryLock(home);
+    if (fd === void 0) break;
+  }
+  const all = [...results.values()];
+  if (unreadable) return { status: "unreadable-vault", results: all };
+  if (all.some((r) => r.status === "scanned")) {
+    try {
+      recordScrubPass(
+        all.reduce((n, r) => n + r.secrets, 0),
+        join8(home, "scrub-state.json")
+      );
+    } catch {
+    }
+  }
+  return { status: "done", results: all };
+}
+
+// src/hooks/policy.ts
+import { basename as basename7, relative as relative5, resolve as resolve7 } from "path";
+
+// src/install/shell.ts
+import { spawnSync } from "child_process";
+import { closeSync as closeSync5, existsSync as existsSync4, fstatSync as fstatSync3, lstatSync as lstatSync3, mkdirSync as mkdirSync7, openSync as openSync5, readFileSync as readFileSync7 } from "fs";
+import { homedir as homedir7 } from "os";
+import { basename as basename5, join as join9, resolve as resolve5 } from "path";
+var rcState = () => join9(defaultVaultHome(), "shell-rc.json");
+function installedRcPaths() {
+  try {
+    const data = JSON.parse(readFileSync7(rcState(), "utf8"));
+    return Array.isArray(data) ? data.filter((p) => typeof p === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+// src/scope.ts
+import { homedir as homedir8, tmpdir } from "os";
+import { basename as basename6, dirname as dirname7, isAbsolute as isAbsolute5, join as join10, relative as relative4, resolve as resolve6, sep as sep4 } from "path";
+var isOutside = (rel) => rel === ".." || rel.startsWith(`..${sep4}`) || rel.startsWith("../") || isAbsolute5(rel);
+var toPosix = (p) => p.replaceAll("\\", "/");
+function absolute(path, cwd) {
+  return canonical(resolve6(cwd, expandHome(path)));
+}
+function relToRoot(scope, abs) {
+  const rel = relative4(scope.root, abs);
+  if (rel === "") return "";
+  if (!isOutside(rel)) return toPosix(rel);
+  if (!CASE_INSENSITIVE_FS) return void 0;
+  const root = resolve6(scope.root).split(sep4).filter(Boolean);
+  const parts = resolve6(abs).split(sep4).filter(Boolean);
+  if (parts.length < root.length || !root.every((seg, i) => fold(seg) === fold(parts[i]))) return void 0;
+  return parts.slice(root.length).join("/");
+}
+function selfAndAncestors(rel) {
+  const parts = rel.split("/");
+  return parts.map((_, i) => parts.slice(0, parts.length - i).join("/"));
+}
+var isAbsoluteGlob = (g) => g.startsWith("/") || g.startsWith("~");
+function globMatchesPath(glob, rel, abs) {
+  const g = toPosix(glob.replace(/^\.\//, ""));
+  if (isAbsoluteGlob(g)) {
+    const expanded = toPosix(canonicalGlobBase(expandHome(g)));
+    const candidates = selfAndAncestors(toPosix(abs).replace(/^\//, "")).map((p) => `/${p}`);
+    return candidates.some((c) => pathMatchesGlob(c, expanded, CASE_INSENSITIVE_FS));
+  }
+  if (rel === void 0) return false;
+  if (rel === "") return g === "." || g === "**" || g === "";
+  return selfAndAncestors(rel).some((c) => pathMatchesGlob(c, g, CASE_INSENSITIVE_FS));
+}
+function canonicalGlobBase(glob) {
+  const idx = glob.search(/[*?[{]/);
+  if (idx === -1) return canonical(glob);
+  const base = glob.slice(0, idx);
+  const cut = base.lastIndexOf("/");
+  if (cut <= 0) return glob;
+  return `${canonical(base.slice(0, cut))}${glob.slice(cut)}`;
+}
+function staticSegments(glob) {
+  const out = [];
+  for (const seg of toPosix(glob.replace(/^\.\//, "")).split("/")) {
+    if (/[*?[{]/.test(seg) || seg === "") break;
+    out.push(seg);
+  }
+  return out;
+}
+function describe(rel, abs) {
+  return rel === void 0 ? abs : rel === "" ? "the project root" : rel;
+}
+var tempRoots;
+function inTempDir(abs) {
+  tempRoots ??= [...new Set([tmpdir(), "/tmp", "/var/tmp"].map((d) => canonical(d)))];
+  return tempRoots.some((t) => covers(t, abs));
+}
+function pathOutOfScope(scope, path, cwd) {
+  return outOfScope(scope, absolute(path, cwd));
+}
+function outOfScope(scope, abs) {
+  const rel = relToRoot(scope, abs);
+  const denied = scope.deny?.find((g) => globMatchesPath(g, rel, abs));
+  if (denied) return `'${describe(rel, abs)}' matches scope.deny '${denied}'`;
+  if (!scope.allow) return void 0;
+  if (scope.allow.some((g) => globMatchesPath(g, rel, abs))) return void 0;
+  if (rel === void 0 && scope.temp !== false && inTempDir(abs)) return void 0;
+  return rel === void 0 ? `'${abs}' is outside the project root ${scope.root}` : `'${describe(rel, abs)}' is not in scope.allow`;
+}
+function leadsToAllowed(scope, abs) {
+  if (!scope.allow) return true;
+  const rel = relToRoot(scope, abs);
+  return scope.allow.some((g) => {
+    if (isAbsoluteGlob(g)) return covers(abs, globStaticDir(canonicalGlobBase(expandHome(g))));
+    if (rel === void 0) return false;
+    if (rel === "") return true;
+    const prefix = staticSegments(g);
+    const parts = rel.split("/");
+    if (prefix.length < parts.length && toPosix(g).slice(prefix.join("/").length).replace(/^\//, "").startsWith("**")) {
+      return parts.slice(0, prefix.length).every((p, i) => fold(p) === fold(prefix[i]));
+    }
+    return parts.length <= prefix.length && parts.every((p, i) => fold(p) === fold(prefix[i]));
+  });
+}
+function denyBelow(scope, abs) {
+  const rel = relToRoot(scope, abs);
+  return scope.deny?.find((g) => {
+    if (isAbsoluteGlob(g)) {
+      const staticDir = globStaticDir(canonicalGlobBase(expandHome(g)));
+      return covers(abs, staticDir) || covers(staticDir, abs);
+    }
+    if (rel === void 0) return false;
+    const prefix = staticSegments(g);
+    if (prefix.length === 0) return true;
+    const parts = rel === "" ? [] : rel.split("/");
+    const onPrefix = parts.length <= prefix.length && parts.every((p, i) => fold(p) === fold(prefix[i]));
+    const hasRest = toPosix(g.replace(/^\.\//, "")).split("/").length > parts.length;
+    if (onPrefix && (parts.length < prefix.length || hasRest)) return true;
+    const rest = toPosix(g).split("/").slice(prefix.length);
+    return parts.length > prefix.length && prefix.every((p, i) => fold(p) === fold(parts[i])) && rest.some((seg) => seg.includes("**"));
+  });
+}
+function treeViolation(scope, dir) {
+  const root = canonical(dir);
+  let found;
+  const result = walkTree(root, (full, e) => {
+    const abs = e.isSymbolicLink() ? canonical(full) : full;
+    const v = outOfScope(scope, abs);
+    if (v && (!e.isDirectory() || !leadsToAllowed(scope, abs))) {
+      found = v;
+      return "stop";
+    }
+    return void 0;
+  });
+  if (result !== "overflow") return found;
+  const below = denyBelow(scope, root);
+  return outOfScope(scope, root) ?? (below ? `'${describe(relToRoot(scope, root), root)}' contains paths matching scope.deny '${below}'` : void 0);
+}
+function accessViolation(scope, path, cwd, kind) {
+  const abs = absolute(path, cwd);
+  if ((kind === "read" || kind === "list") && fold(basename6(abs)) === ".secretgate.json") return void 0;
+  const out = pathOutOfScope(scope, path, cwd);
+  if (kind === "read" || kind === "write") return out;
+  if (kind === "list") {
+    if (!out) return void 0;
+    const rel = relToRoot(scope, abs);
+    if (scope.deny?.some((g) => globMatchesPath(g, rel, abs))) return out;
+    return leadsToAllowed(scope, abs) ? void 0 : out;
+  }
+  if (!isDirectory(abs)) return out;
+  const v = treeViolation(scope, abs);
+  return v ? `${v}, and it is below '${describe(relToRoot(scope, abs), abs)}'` : void 0;
+}
+var STATE_ENTRIES = [
+  "config.json",
+  "allowlist.json",
+  "disabled.json",
+  "sessions.json",
+  "trusted.json",
+  "vault.json",
+  "vault.key",
+  "salt",
+  "bin",
+  "stopped-sessions",
+  "shell-rc.json",
+  "pending",
+  "run",
+  "scrub-state.json",
+  "scrub"
+];
+function isSecretgateState(abs) {
+  const home = defaultVaultHome();
+  return STATE_ENTRIES.some((entry) => covers(join10(home, entry), abs));
+}
+var agentRoots;
+function agentConfigRoots() {
+  const home = homedir8();
+  const key = [home, process.env.CODEX_HOME, process.env.XDG_CONFIG_HOME, process.env.OPENCODE_CONFIG_DIR].join("\0");
+  if (agentRoots?.key !== key) {
+    const roots = [process.env.CODEX_HOME ?? join10(home, ".codex"), join10(process.env.XDG_CONFIG_HOME ?? join10(home, ".config"), "opencode")];
+    if (process.env.OPENCODE_CONFIG_DIR) roots.push(process.env.OPENCODE_CONFIG_DIR);
+    agentRoots = { key, roots };
+  }
+  return agentRoots.roots;
+}
+function isPolicyFile(abs, projectRoot) {
+  if (installedRcPaths().some((path) => canonical(path) === canonical(abs))) return true;
+  const name = fold(basename6(abs));
+  if (name === ".secretgate.json" || name === "opencode.json" || name === "opencode.jsonc") return true;
+  if (fold(basename6(dirname7(abs))) === ".claude" && /^settings(?:\.[\w-]+)?\.json$/.test(name)) return true;
+  const roots = projectRoot ? [...agentConfigRoots(), join10(projectRoot, ".codex"), join10(projectRoot, ".opencode")] : agentConfigRoots();
+  return isSecretgateState(abs) || roots.some((root) => covers(root, abs));
+}
+function isControlFile(scope, path, cwd) {
+  return isPolicyFile(absolute(path, cwd), scope.root);
+}
+function controlViolation(scope, path, cwd) {
+  return isControlFile(scope, path, cwd) ? `'${path}' configures secretgate or the agent and is read-only while a scope is active (edit it yourself outside the agent)` : void 0;
+}
+var SAFE_READERS = /* @__PURE__ */ new Set([
+  "cat",
+  "head",
+  "tail",
+  "less",
+  "more",
+  "bat",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "jq",
+  "wc",
+  "ls",
+  "stat",
+  "file",
+  "diff",
+  "cmp",
+  "nl",
+  "tree",
+  "fd",
+  // In-place edits (`sed -i`, `awk -i inplace`) are classified as writes by
+  // the analyser, so what reaches here as a read really is one.
+  "sed",
+  "awk",
+  "gawk"
+]);
+var GIT_READ_ONLY = /^git (?:diff|show|log|blame|annotate|status|grep|ls-files|cat-file|whatchanged|shortlog|add|commit|check-ignore)$/;
+function mayModify(ref) {
+  return ref.kind === "write" || !(SAFE_READERS.has(ref.command) || GIT_READ_ONLY.test(ref.command));
+}
+function searchAdvice(scope, refused) {
+  const refusedRel = relToRoot(scope, canonical(refused));
+  const targets = [...new Set((scope.allow ?? []).map((g) => staticSegments(g).join("/")).filter((p) => p.length > 0 && p !== refusedRel))];
+  const usable = targets.filter((t) => isDirectory(join10(scope.root, t)) && !treeViolation(scope, join10(scope.root, t)));
+  if (usable.length > 0)
+    return ` \u2014 point it at an in-scope directory explicitly (e.g. ${usable.slice(0, 3).map((t) => `${t}/`).join(", ")})`;
+  return " \u2014 narrow it to files or subdirectories that are entirely in scope";
+}
+function shellViolation(scope, cwd, workdir, analysis) {
+  const base = workdir ? resolve6(cwd, expandHome(workdir)) : cwd;
+  if (workdir) {
+    const v = accessViolation(scope, base, cwd, "list");
+    if (v) return `working directory ${v}`;
+  }
+  if (analysis.commands.some((argv) => secretgateInvocation(argv) === "uninstall")) return "uninstalling secretgate is not allowed while a scope is active";
+  if (scope.bash === "strict" && analysis.dynamic.length > 0) {
+    return `scope.bash is "strict" and this command uses ${analysis.dynamic.slice(0, 3).join(", ")}, which cannot be checked statically \u2014 spell the paths out`;
+  }
+  if (analysis.unknownCwd) return "this command changes to a directory that cannot be resolved statically, so its relative paths cannot be checked";
+  for (const ref of analysis.refs) {
+    const v = refViolation(scope, ref, base);
+    if (v) return v;
+  }
+  return void 0;
+}
+function refViolation(scope, ref, cwd) {
+  if (isControlFile(scope, ref.path, cwd) && mayModify(ref)) {
+    return `'${ref.raw}' configures secretgate or the agent and is read-only while a scope is active (edit it yourself outside the agent)`;
+  }
+  if (!ref.explicit) return void 0;
+  const strict = scope.bash === "strict";
+  let kind;
+  if (ref.kind === "exec") {
+    if (/^secretgate(?:-opencode)?\.mjs$/.test(basename6(ref.path))) return void 0;
+    if (!strict)
+      return scope.deny?.some((g) => globMatchesPath(g, relToRoot(scope, absolute(ref.path, cwd)), absolute(ref.path, cwd))) ? pathOutOfScope(scope, ref.path, cwd) : void 0;
+    kind = "read";
+  } else if (ref.kind === "read" && isDirectory(absolute(ref.path, cwd))) {
+    kind = strict ? "search" : "list";
+  } else kind = ref.kind;
+  const v = accessViolation(scope, ref.path, cwd, kind);
+  if (!v) return void 0;
+  if (kind === "search")
+    return `\`${ref.command}\` would read everything under ${ref.raw === "." ? "the working directory" : `'${ref.raw}'`}: ${v}${searchAdvice(scope, ref.path)}`;
+  return v;
+}
+function searchRootOf(call2, cwd) {
+  const root = resolve6(cwd, expandHome(call2.searchRoot ?? "."));
+  const pattern = call2.pattern ? expandHome(call2.pattern) : "";
+  if (!/[*?[{]/.test(pattern) || !pattern.slice(0, pattern.search(/[*?[{]/)).includes("/")) return root;
+  return resolve6(root, globStaticDir(pattern) || "/");
+}
+function toolCallScopeViolation(scopes, call2, cwd, analysis) {
+  if (scopes.length === 0) return void 0;
+  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve6(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
+  for (const scope of scopes) {
+    const v = oneScope(scope, call2, cwd, shell);
+    if (v) return `secretgate scope (${scope.file}): ${v}.`;
+  }
+  return void 0;
+}
+function oneScope(scope, call2, cwd, shell) {
+  switch (call2.kind) {
+    case "read":
+      for (const p of call2.paths) {
+        const v = accessViolation(scope, p, cwd, isDirectory(absolute(p, cwd)) ? "list" : "read");
+        if (v) return v;
+      }
+      return void 0;
+    case "write":
+    case "patch":
+      for (const p of call2.paths) {
+        const v = controlViolation(scope, p, cwd) ?? accessViolation(scope, p, cwd, "write");
+        if (v) return v;
+      }
+      return void 0;
+    case "list":
+      for (const p of call2.paths.length > 0 ? call2.paths : ["."]) {
+        const v = accessViolation(scope, p, cwd, "list");
+        if (v) return v;
+      }
+      return void 0;
+    case "search": {
+      const root = searchRootOf(call2, cwd);
+      return accessViolation(scope, root, cwd, "list");
+    }
+    case "shell":
+      return call2.command === void 0 || !shell ? void 0 : shellViolation(scope, cwd, call2.workdir, shell);
+    default:
+      for (const p of call2.paths) {
+        const abs = resolve6(cwd, expandHome(p));
+        if (!exists(abs)) continue;
+        const v = accessViolation(scope, p, cwd, isDirectory(abs) ? "list" : "read");
+        if (v) return v;
+      }
+      return void 0;
+  }
+}
+function entryOutOfScope(scopes, abs, cwd) {
+  const kind = isDirectory(abs) ? "list" : "read";
+  return scopes.some((s) => accessViolation(s, abs, cwd, kind) !== void 0);
+}
+var lineMemo;
+function pathOfLine(line, cwd) {
+  const key = `${cwd}\0${line}`;
+  if (lineMemo?.has(key)) return lineMemo.get(key);
+  const found = findPathOfLine(line, cwd);
+  lineMemo?.set(key, found);
+  return found;
+}
+function findPathOfLine(line, cwd) {
+  const trimmed = line.trim().replace(/^[-*]\s+/, "");
+  if (trimmed === "" || trimmed === "--" || trimmed.length > 4096) return void 0;
+  const cuts = [trimmed.length];
+  for (const m of trimmed.matchAll(/:|-(?=\d+-)/g)) {
+    cuts.push(m.index);
+    if (cuts.length > 64) break;
+  }
+  for (const cut of cuts.sort((a, b) => b - a)) {
+    const candidate = trimmed.slice(0, cut).trim();
+    if (!candidate) continue;
+    const abs = resolve6(cwd, expandHome(candidate));
+    if (exists(abs)) return abs;
+  }
+  return void 0;
+}
+function lineOutOfScope(scopes, line, cwd) {
+  const abs = pathOfLine(line, cwd);
+  return abs === void 0 ? void 0 : entryOutOfScope(scopes, abs, cwd);
+}
+function filterTree(scopes, lines, cwd) {
+  const head = lines.findIndex((l) => l.trim() !== "");
+  if (head === -1) return void 0;
+  const rootText = lines[head].trim().replace(/^[-*]\s+/, "");
+  if (!isAbsolute5(rootText) || !isDirectory(rootText)) return void 0;
+  const kept = lines.slice(0, head + 1);
+  const stack = [{ indent: lines[head].search(/\S/), path: rootText }];
+  let dropBelow;
+  for (const line of lines.slice(head + 1)) {
+    if (line.trim() === "") {
+      kept.push(line);
+      continue;
+    }
+    const indent = line.search(/\S/);
+    if (dropBelow !== void 0 && indent > dropBelow) continue;
+    dropBelow = void 0;
+    while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
+    const name = line.trim().replace(/^[-*]\s+/, "").replace(/\/$/, "");
+    const path = isAbsolute5(name) ? name : join10(stack[stack.length - 1].path, name);
+    if (exists(path) && entryOutOfScope(scopes, path, cwd)) {
+      dropBelow = indent;
+      continue;
+    }
+    kept.push(line);
+    stack.push({ indent, path });
+  }
+  return kept;
+}
+function searchTextCounts(text, cwd) {
+  let matches = 0;
+  const files = /* @__PURE__ */ new Set();
+  for (const line of text.split("\n")) {
+    if (/^\s+Line \d+:/.test(line)) matches++;
+    else if (!/^\s/.test(line)) {
+      const abs = pathOfLine(line, cwd);
+      if (abs === void 0) continue;
+      files.add(abs);
+      if (/:\d+:/.test(line)) matches++;
+    }
+  }
+  return { matches, files: files.size };
+}
+function restateCounts(lines, cwd) {
+  const { matches, files } = searchTextCounts(lines.join("\n"), cwd);
+  const out = [];
+  for (const line of lines) {
+    const header = /^Found \d+ (matches|files?)\b(.*)$/.exec(line);
+    if (header) {
+      if (header[2].trim() !== "") continue;
+      if (header[1] === "matches") out.push(matches > 0 ? `Found ${matches} matches` : "No matches found");
+      else out.push(files > 0 ? `Found ${files} ${files === 1 ? "file" : "files"}` : "No files found");
+      continue;
+    }
+    out.push(line.replace(/^\(Results are truncated: showing first \d+ /, `(Results are truncated: showing first ${matches > 0 ? matches : files} `));
+  }
+  return out;
+}
+function filterSearchText(scopes, text, cwd) {
+  const lines = text.split("\n");
+  const tree = filterTree(scopes, lines, cwd);
+  if (tree) return tree.join("\n");
+  let dropping = false;
+  const kept = [];
+  for (const line of lines) {
+    const indented = /^\s/.test(line) && line.trim() !== "";
+    if (!indented) {
+      const out = lineOutOfScope(scopes, line, cwd);
+      dropping = out === true;
+    }
+    if (!dropping) kept.push(line);
+  }
+  return (kept.length < lines.length ? restateCounts(kept, cwd) : kept).join("\n");
+}
+function filterSearchOutput(scopes, value, cwd) {
+  if (scopes.length === 0) return { value, changed: false };
+  if (lineMemo) return filterValue(scopes, value, cwd);
+  lineMemo = /* @__PURE__ */ new Map();
+  try {
+    return withPathCache(() => filterValue(scopes, value, cwd));
+  } finally {
+    lineMemo = void 0;
+  }
+}
+function filterValue(scopes, value, cwd) {
+  if (typeof value === "string") {
+    const filtered = filterSearchText(scopes, value, cwd);
+    return { value: filtered, changed: filtered !== value };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = [];
+    for (const item of value) {
+      const whole = typeof item === "string" ? resolve6(cwd, expandHome(item)) : void 0;
+      const out = whole !== void 0 && exists(whole) ? entryOutOfScope(scopes, whole, cwd) : typeof item === "string" && lineOutOfScope(scopes, item, cwd) === true;
+      if (out) {
+        changed = true;
+        continue;
+      }
+      const r = filterValue(scopes, item, cwd);
+      changed ||= r.changed;
+      next.push(r.value);
+    }
+    return { value: next, changed };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const next = {};
+    for (const [k, v] of Object.entries(value)) {
+      const r = filterValue(scopes, v, cwd);
+      changed ||= r.changed;
+      next[k] = r.value;
+    }
+    if (changed && Array.isArray(next.filenames) && typeof next.numFiles === "number") next.numFiles = next.filenames.length;
+    return { value: changed ? next : value, changed };
+  }
+  return { value, changed: false };
+}
+function promptMentions(prompt, cwd) {
+  const out = [];
+  for (const m of prompt.matchAll(/(?:^|[\s(])@("[^"]+"|[^\s,;)'"`]+)/g)) {
+    const raw = m[1].replace(/^"|"$/g, "").replace(/[.:]+$/, "");
+    const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
+    const abs = resolve6(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
+    if (!explicit && !exists(abs)) continue;
+    if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
+    out.push({ raw, abs });
+  }
+  return out;
+}
+function promptScopeViolation(scopes, prompt, cwd) {
+  if (scopes.length === 0) return void 0;
+  for (const { raw, abs } of promptMentions(prompt, cwd)) {
+    for (const scope of scopes) {
+      const v = accessViolation(scope, abs, cwd, isDirectory(abs) ? "list" : "read");
+      if (v) return `secretgate scope (${scope.file}): @${raw} \u2014 ${v}. Mention an in-scope file instead.`;
+    }
+  }
+  return void 0;
+}
+
+// src/hooks/policy.ts
+function touchesOnly(call2, file, cwd) {
+  if (call2.kind !== "read" && call2.kind !== "write" && call2.kind !== "patch") return false;
+  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve7(cwd, expandHome(p))) === canonical(file));
+}
+var GUARDED = /* @__PURE__ */ new Set(["disable", "allow", "uninstall", "trust", "vault clear", "verifier on", "verifier off", "verifier fetch"]);
+function tamperReason(call2, cwd, analysis) {
+  if (analysis) {
+    for (const argv of analysis.commands) {
+      const verb = secretgateInvocation(argv);
+      if (verb && GUARDED.has(verb.replace(/^\?/, ""))) {
+        return verb.startsWith("?") ? `this runs a program named by a variable with \`${verb.slice(1)}\` \u2014 it may be secretgate, and changing what secretgate protects is your call, not the agent's` : `this runs \`secretgate ${verb}\`, which changes what secretgate protects \u2014 that is your call, not the agent's`;
+      }
+    }
+    for (const ref of analysis.refs) {
+      if (ref.kind !== "list" && mayModify(ref) && isPolicyFile(canonical(ref.path), cwd))
+        return `this command may change '${ref.raw}', which configures secretgate or its hooks`;
+    }
+    return void 0;
+  }
+  if (call2.kind === "write" || call2.kind === "patch") {
+    for (const p of call2.paths)
+      if (isPolicyFile(canonical(resolve7(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
+  }
+  return void 0;
+}
+function patternLooksSensitive(pattern, root, allowlist, cwd) {
+  const name = basename7(pattern);
+  for (const probe of [name.replace(/[*?]/g, ""), name.replace(/[*?]/g, "x")]) {
+    if (probe && sensitivePathMatch(resolve7(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
+  }
+  return void 0;
+}
+function sensitiveReason(call2, cfg, cwd, analysis) {
+  const deny = (target, hit) => `secretgate: '${target}' looks sensitive (${hit}); its content must not enter the model. If the agent needs a value from it, reference it as an env var instead \u2014 or allow the file with \`secretgate allow --path '${target}'\`.`;
+  switch (call2.kind) {
+    case "read":
+    case "other":
+      for (const p of call2.paths) {
+        const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
+        if (hit) return deny(p, hit);
+      }
+      return void 0;
+    case "search": {
+      if (!call2.content) return void 0;
+      for (const p of call2.paths) {
+        const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
+        if (hit) return deny(p, hit);
+      }
+      const pattern = call2.pattern ? patternLooksSensitive(call2.pattern, call2.searchRoot ?? ".", cfg.allowlist, cwd) : void 0;
+      return pattern ? deny(pattern, "search pattern naming sensitive files") : void 0;
+    }
+    case "shell": {
+      if (!analysis) return void 0;
+      const base = shellCwd(call2, cwd);
+      const hit = sensitiveShellRead(analysis, cfg.allowlist, base);
+      if (!hit) return void 0;
+      if (hit.tooMany)
+        return `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}). Narrow it to a subdirectory, or exclude what it does not need.`;
+      if (hit.below)
+        return `secretgate: this command reads everything under '${hit.raw}', including '${relative5(base, hit.below) || hit.below}', which looks sensitive. Its content must not enter the model \u2014 narrow the command, or exclude that file.`;
+      return `secretgate: this command reads '${hit.raw}', which looks sensitive. Its content must not enter the model.`;
+    }
+    default:
+      return void 0;
+  }
+}
+var shellCwd = (call2, cwd) => call2.workdir ? resolve7(cwd, expandHome(call2.workdir)) : cwd;
+function preToolPolicy(call2, cfg, cwd, opts) {
+  return withPathCache(() => {
+    if (cfg.error && !touchesOnly(call2, cfg.error.file, cwd)) {
+      return {
+        action: "deny",
+        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). Tool calls are refused until it is fixed, because it may declare a scope. Fix it yourself, or let the agent edit it (you will be asked to approve).`
+      };
+    }
+    const analysis = call2.kind === "shell" && call2.command !== void 0 ? analyzeShell(call2.command, { cwd: shellCwd(call2, cwd) }) : void 0;
+    const scope = toolCallScopeViolation(cfg.scopes, call2, cwd, analysis);
+    if (scope) return { action: "deny", reason: scope };
+    const tamper = tamperReason(call2, cwd, analysis);
+    if (tamper) return { action: "ask", reason: `secretgate: ${tamper}. Approve only if you asked for it.` };
+    if (opts.disabled) return void 0;
+    const sensitive = sensitiveReason(call2, cfg, cwd, analysis);
+    if (sensitive) return { action: "deny", reason: sensitive };
+    return void 0;
+  });
+}
+
 // src/hooks/scan-budget.ts
 var SCAN_CAP = 2 * 1024 * 1024;
 var SCAN_DEADLINE_MS = 5e3;
@@ -9515,6 +11071,19 @@ function redactionMemo() {
   };
 }
 var WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
+var SCRUB_DELAY_MS = 100;
+var IN_PROCESS_DETECT_MS = 2e3;
+var IN_PROCESS_WALL_MS = 5e3;
+var BAKED = { invocation: "@@SECRETGATE_INVOCATION@@" };
+function bakedInvocation() {
+  if (BAKED.invocation.startsWith("@@SECRETGATE_")) return void 0;
+  try {
+    const inv = JSON.parse(BAKED.invocation);
+    if (typeof inv.file === "string" && Array.isArray(inv.args) && inv.args.every((a) => typeof a === "string")) return { file: inv.file, args: inv.args };
+  } catch {
+  }
+  return void 0;
+}
 function restateMetadataCounts(metadata, matches, files) {
   if (!metadata || typeof metadata !== "object") return;
   const m = metadata;
@@ -9534,6 +11103,12 @@ function filterListingResult(scopes, result, cwd, search) {
     return !scopes.some((s) => accessViolation(s, entry.path, cwd, kind));
   });
   if (search && result.output.length < before) restateMetadataCounts(result.metadata, result.output.length, result.output.length);
+}
+var DRAIN = /* @__PURE__ */ Symbol.for("secretgate.opencode.drain");
+function drainRegistry() {
+  const g = globalThis;
+  g[DRAIN] ??= /* @__PURE__ */ new Set();
+  return g[DRAIN];
 }
 var SecretgatePlugin = {
   id: "secretgate",
@@ -9633,7 +11208,107 @@ var SecretgatePlugin = {
         throw new Error("secretgate: prompt could not be scanned safely; shorten it and retry.");
       }
     };
+    const scrubber = bakedInvocation();
+    let disposed = false;
+    const timers = /* @__PURE__ */ new Set();
+    const children = /* @__PURE__ */ new Set();
+    let running;
+    let next;
+    const jobFor = (sessionID) => {
+      try {
+        if (disposed || isOff(sessionID) || historyScrubDisabled()) return void 0;
+        const home = defaultVaultHome();
+        return { env: { ...process.env }, home, allowlist: loadUserAllowlist(home) };
+      } catch {
+        return void 0;
+      }
+    };
+    const inProcess = (job) => {
+      next = job;
+      if (running) return;
+      running = (async () => {
+        while (next) {
+          const j = next;
+          next = void 0;
+          try {
+            await scrubHistoryAsync(
+              ["opencode"],
+              { budgetMs: IN_PROCESS_DETECT_MS, maskBudgetMs: IN_PROCESS_WALL_MS, holdMs: IN_PROCESS_WALL_MS, home: j.home, allowlist: j.allowlist },
+              j.env
+            );
+          } catch {
+          }
+        }
+        running = void 0;
+      })();
+    };
+    const scrub = (job) => {
+      if (!job || disposed) return;
+      if (!scrubber || ![scrubber.file, ...scrubber.args].every((p) => !isAbsolute6(p) || existsSync5(p))) {
+        inProcess(job);
+        return;
+      }
+      let fellBack = false;
+      const fallBack = () => {
+        if (fellBack) return;
+        fellBack = true;
+        inProcess(job);
+      };
+      try {
+        const child = spawn2(scrubber.file, [...scrubber.args, "scrub-history", "--background"], {
+          cwd,
+          env: job.env,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true
+        });
+        const exited = new Promise((resolve8) => {
+          child.on("error", () => {
+            fallBack();
+            resolve8();
+          });
+          child.on("exit", (code) => {
+            if (code !== 0 && code !== null) fallBack();
+            resolve8();
+          });
+        });
+        children.add(exited);
+        void exited.then(() => children.delete(exited));
+        child.unref();
+      } catch {
+        fallBack();
+      }
+    };
+    const later = (job) => {
+      if (!job) return;
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        scrub(job);
+      }, SCRUB_DELAY_MS);
+      timers.add(timer);
+      timer.unref?.();
+    };
+    drainRegistry().add(async () => {
+      disposed = true;
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+      const until = Date.now() + 1e4;
+      while ((children.size > 0 || running) && Date.now() < until) {
+        await Promise.race([Promise.all([...children, running]), new Promise((r) => setTimeout(r, 50))]);
+      }
+    });
+    try {
+      await ctx.session.hook("experimental.idle", (event) => scrub(jobFor(event?.sessionID)));
+    } catch {
+    }
     await ctx.session.hook("prompt", async (event) => {
+      try {
+        await redactPrompt(event);
+      } finally {
+        later(jobFor(event?.sessionID));
+      }
+    });
+    const redactPrompt = async (event) => {
       const prompt = event && typeof event === "object" ? event.prompt ?? {} : {};
       const files = Array.isArray(prompt.files) ? prompt.files : [];
       const original = typeof prompt.text === "string" ? prompt.text : "";
@@ -9660,7 +11335,7 @@ ${notes.join("\n\n")}`;
       if (text !== original) {
         for (const file of kept) delete file.mention;
       }
-    });
+    };
     await ctx.tool.hook("execute.before", async (event) => {
       const tool = String(event?.tool ?? "").toLowerCase();
       const args = event?.input ?? {};

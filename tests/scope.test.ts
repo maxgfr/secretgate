@@ -62,7 +62,8 @@ describe("pathOutOfScope", () => {
 
   it("resolves .. and ~ before matching", () => {
     expect(pathOutOfScope(std(), "src/../secret/plan.md", root)).toBeDefined();
-    expect(pathOutOfScope(std(), "~/anything", root)).toMatch(/outside the project root/);
+    // Scratch space off: wherever the test home lives (under /tmp in a checkout there), `~` is outside the root.
+    expect(pathOutOfScope({ ...std(), temp: false }, "~/anything", root)).toMatch(/outside the project root/);
   });
 
   it("follows symlinks: an in-scope name pointing outside is out", () => {

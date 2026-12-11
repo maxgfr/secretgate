@@ -11,7 +11,13 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
   // `systemMessage`, a Claude Code output field. Codex has no equivalent, so it
   // stays silent there rather than handing Codex JSON it has no field for.
   // Codex also rejects the Claude-only suppressOriginalPrompt field.
-  const r = await handleClaudeCode(event, rawStdin, { notices: false, blockFallback: true, suppressOriginalPrompt: false, autoResendMultiline: true });
+  // Stop answers with empty stdout: Codex validates hook output strictly.
+  const r = await handleClaudeCode(event, rawStdin, {
+    notices: false,
+    blockFallback: true,
+    suppressOriginalPrompt: false,
+    autoResendMultiline: true,
+  });
   if (event === "pre-tool-use" && r.stdout.trim()) {
     const output = JSON.parse(r.stdout);
     if (output.hookSpecificOutput?.permissionDecision === "ask") {

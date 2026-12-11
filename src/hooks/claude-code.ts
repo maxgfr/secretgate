@@ -1,6 +1,7 @@
 import { loadConfig, type SecretgateConfig } from "../config.js";
 import { type DisableState, describeDisable, disableState, recordSession } from "../disable.js";
 import { clearPendingPrompt, savePendingPrompt, takePendingPrompt } from "../pending-prompt.js";
+import { requestBackgroundScrub } from "../history/agents.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
 import { type RedactResult, redactReason, redactText, redactTextSafely } from "../redact.js";
 import { restorePlaceholders } from "../redact.js";
@@ -151,6 +152,32 @@ interface HookOptions {
 export async function handleClaudeCode(event: string, rawStdin: string, opts: HookOptions = {}): Promise<HookResult> {
   // Parse best-effort so explicit pauses also apply to malformed events.
   const parsed = parseOrUndefined(rawStdin);
+  // The host may have saved the prompt as typed before this hook ran (Codex
+  // does in its prompt history; Claude Code in the session's transcript, a
+  // `queue-operation` record): once the decision is made, a detached
+  // background pass masks it in the local prompt history and in this
+  // session's transcript, queued for it. Stop catches what is written after
+  // the hook, at the end of every turn. The hook never waits for that pass.
+  let scrub = false;
+  try {
+    return await decide(event, rawStdin, parsed, opts, (on) => {
+      scrub = on && (event === "user-prompt-submit" || event === "stop");
+    });
+  } finally {
+    if (scrub) {
+      const transcript = str(parsed?.transcript_path);
+      requestBackgroundScrub(str(parsed?.cwd), process.env, transcript ? [transcript] : []);
+    }
+  }
+}
+
+async function decide(
+  event: string,
+  rawStdin: string,
+  parsed: Record<string, any> | undefined,
+  opts: HookOptions,
+  enabled: (on: boolean) => void,
+): Promise<HookResult> {
   try {
     // `/secretgate off` typed by the user pauses this session, and it
     // takes effect for this very prompt.
@@ -162,6 +189,10 @@ export async function handleClaudeCode(event: string, rawStdin: string, opts: Ho
     }
     const withNotice = (r: HookResult): HookResult => (notice && opts.notices !== false ? addSystemMessage(r, notice) : r);
     const state = disableState({ cwd: str(parsed?.cwd), sessionId: str(parsed?.session_id) });
+    // A pause covers the history too: nothing it lets through is masked.
+    enabled(!state.disabled);
+    // Stop only scrubs: it never holds the turn back.
+    if (event === "stop") return PASS;
     const session = str(parsed?.session_id);
     if (event === "user-prompt-submit" && session && (state.disabled || !isResend(String(parsed?.prompt ?? "")))) {
       // A different prompt (including a pause directive) supersedes the copy.

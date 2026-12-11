@@ -316,6 +316,18 @@ export function currentSession(cwd: string): string | undefined {
   return process.env.CLAUDE_CODE_SESSION_ID?.trim() || sessionForCwd(cwd);
 }
 
+/**
+ * The agent session this process runs in, exactly as its environment names
+ * it: Claude Code's CLAUDE_CODE_SESSION_ID, Codex's CODEX_THREAD_ID (the same
+ * id Codex's hooks receive as session_id, measured on Codex 0.175). Nothing
+ * else: the last session recorded in this directory is another run (pausing
+ * Codex session B must not reach session A), and from a plain shell there is
+ * none.
+ */
+export function envSessions(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [...new Set([env.CLAUDE_CODE_SESSION_ID, env.CODEX_THREAD_ID].map((s) => s?.trim()).filter((s): s is string => !!s))];
+}
+
 /** One-line summary used by hook system messages and by `status`. */
 export function describeDisable(state: DisableState): string {
   if (!state.disabled) return "";

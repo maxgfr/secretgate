@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setTrust } from "../../src/config.js";
 import { addPause } from "../../src/disable.js";
 import { privateCodexArgv } from "../../src/run/codex.js";
 import { machineProtocol, runWrapped } from "../../src/run/run.js";
@@ -307,4 +308,70 @@ it.each(["SIGHUP", "SIGINT"] as const)("bounds shutdown when the plain child ign
       } catch {}
     child.kill("SIGKILL");
   }
+});
+
+describe("the final history pass", () => {
+  // A stand-in agent that saves the prompt as typed, the way Codex does, then exits.
+  const agent = (name: string) => {
+    const command = join(home, name);
+    const line = JSON.stringify({ session_id: "s1", ts: 1, text: `deploy with ${FAKE.githubPat}` });
+    writeFileSync(command, `#!/bin/sh\nmkdir -p "$CODEX_HOME"\nprintf '%s\\n' '${line}' >> "$CODEX_HOME/history.jsonl"\n`, { mode: 0o755 });
+    return command;
+  };
+
+  beforeEach(() => vi.stubEnv("SECRETGATE_NO_HISTORY_SCRUB", ""));
+
+  it("scrubs the wrapped agent's history once it exits", async () => {
+    vi.stubEnv("CODEX_HOME", join(home, "codex-home"));
+    expect(await runWrapped([agent("codex")], capture())).toBe(0);
+    const history = readFileSync(join(home, "codex-home", "history.jsonl"), "utf8");
+    expect(history).not.toContain(FAKE.githubPat);
+    expect(history).toMatch(/deploy with \*{40}/);
+  });
+
+  it("leaves it alone while secretgate is paused here", async () => {
+    vi.stubEnv("CODEX_HOME", join(home, "codex-home"));
+    addPause({ scope: "path", target: process.cwd(), minutes: 60 });
+    expect(await runWrapped([agent("codex")], capture())).toBe(0);
+    expect(readFileSync(join(home, "codex-home", "history.jsonl"), "utf8")).toContain(FAKE.githubPat);
+  });
+
+  it("leaves it alone under SECRETGATE_NO_HISTORY_SCRUB=1", async () => {
+    vi.stubEnv("CODEX_HOME", join(home, "codex-home"));
+    vi.stubEnv("SECRETGATE_NO_HISTORY_SCRUB", "1");
+    expect(await runWrapped([agent("codex")], capture())).toBe(0);
+    expect(readFileSync(join(home, "codex-home", "history.jsonl"), "utf8")).toContain(FAKE.githubPat);
+  });
+
+  it("scrubs the CHILD's profile, as `--env` set it, not the parent's", async () => {
+    const parent = join(home, "parent-codex");
+    const child = join(home, "child-codex");
+    vi.stubEnv("CODEX_HOME", parent);
+    // The parent's history holds a raw value of its own, which this run must not touch.
+    mkdirSync(parent, { recursive: true });
+    const before = `${JSON.stringify({ text: `old ${FAKE.slackBotToken}` })}\n`;
+    writeFileSync(join(parent, "history.jsonl"), before);
+    expect(await runWrapped(["--env", `CODEX_HOME=${child}`, agent("codex")], capture())).toBe(0);
+    const history = readFileSync(join(child, "history.jsonl"), "utf8");
+    expect(history).not.toContain(FAKE.githubPat);
+    expect(history).toMatch(/deploy with \*{40}/);
+    expect(readFileSync(join(parent, "history.jsonl"), "utf8")).toBe(before);
+  });
+
+  it("ignores the allowlist of the project it runs in: the history is no project's", async () => {
+    vi.stubEnv("CODEX_HOME", join(home, "codex-home"));
+    const project = join(home, "project");
+    mkdirSync(project);
+    const policy = join(project, ".secretgate.json");
+    writeFileSync(policy, JSON.stringify({ allowlist: { rules: ["github-pat"] } }));
+    setTrust([policy]);
+    const back = process.cwd();
+    process.chdir(project);
+    try {
+      expect(await runWrapped([agent("codex")], capture())).toBe(0);
+    } finally {
+      process.chdir(back);
+    }
+    expect(readFileSync(join(home, "codex-home", "history.jsonl"), "utf8")).toMatch(/deploy with \*{40}/);
+  });
 });

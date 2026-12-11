@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -15,6 +15,7 @@ import {
   describeDisable,
   disableState,
   envDisabled,
+  envSessions,
   removePause,
 } from "./disable.js";
 import { isAllowedValue, isDisabledRule, pathMatchesGlob, sha256, type UserAllowlist } from "./engine/allowlist.js";
@@ -22,6 +23,18 @@ import { shannonEntropy } from "./engine/entropy.js";
 import { gitleaksPath, scanWithGitleaks } from "./engine/gitleaks-bin.js";
 import type { Finding } from "./engine/scanner.js";
 import { isNonSecret, isNonSecretInContext, scan, sensitiveFileNameRule } from "./engine/scanner.js";
+import {
+  type HistoryScrubOutcome,
+  backgroundScrub,
+  claudeProjectsDir,
+  claudeTranscripts,
+  HISTORY_AGENTS,
+  type HistoryAgent,
+  historyFiles,
+  historyScrubDisabled,
+  scrubHistory,
+} from "./history/agents.js";
+import { readScrubState } from "./history/scrub.js";
 import { failClosed, type HookResult, handleClaudeCode } from "./hooks/claude-code.js";
 import { handleCodex } from "./hooks/codex.js";
 import { AllowlistFileError, writeAllow } from "./install/allow-store.js";
@@ -43,7 +56,20 @@ import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, un
 import { runWrapped } from "./run/run.js";
 import { redactText } from "./redact.js";
 import { readHiddenLine } from "./secret-prompt.js";
-import { findTrustedExecutable, commandLine, hookProgram, hookRuntime, pinSelf, pinnedBinaryPath, pinnedBundlePath, runningInvocation } from "./self.js";
+import {
+  commandLine,
+  currentContext,
+  hookProgram,
+  hookRuntime,
+  type Invocation,
+  pinnedBinaryPath,
+  pinnedBundlePath,
+  pinSelf,
+  runningInvocation,
+  selfForm,
+  trustedExecutable,
+  trustedPackageVersion,
+} from "./self.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
 import { Vault, defaultVaultHome } from "./vault/vault.js";
 import { VERSION } from "./version.js";
@@ -74,6 +100,7 @@ Commands:
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path…>\` exits 1 if a path is outside it
   vault       Manage the placeholder vault (list | clear) — never prints secrets
+  scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run)
   verifier    The experimental, opt-in ML verifier (status | fetch | on [--threshold f1|f05|f2] | off)
   disable     Turn the firewall off for this run (--minutes N | --forever | --session, --project, --session <id>; --scope also lifts the project scope)
   enable      Turn it back on (--project, --session [id], --all)
@@ -831,6 +858,18 @@ function wireShell(flags: AgentFlags, io: Io): boolean {
   }
 }
 
+// The program the OpenCode plugin starts its background history scrubber
+// with: the pinned copy, as the hooks run it. From the sources (tests, a
+// checkout) there is none to pin, and the plugin scrubs in-process instead.
+function opencodeScrubber(): { invocation?: Invocation } {
+  if (selfForm(currentContext().modulePath) === "dev") return {};
+  try {
+    return { invocation: pinSelf() };
+  } catch {
+    return {};
+  }
+}
+
 function opencodePlugin(): { pluginContent: string } | { pluginSource: string } {
   if (embeddedOpencodePlugin !== undefined) return { pluginContent: embeddedOpencodePlugin };
   const selfDir = dirname(fileURLToPath(import.meta.url));
@@ -863,35 +902,44 @@ interface InstallOutcome {
   errors: string[];
 }
 
-// Install each requested agent INDEPENDENTLY: one agent failing (e.g. its
-// plugin bundle is missing, or its config is corrupt) must not abort the others
-// or the self-test. Errors are collected and reported, never thrown out.
-// The `claude` whose version decides what is written. `npm exec` and `pnpm
-// exec` put the project's `node_modules/.bin` first on PATH, and a repository
-// can ship a `claude` there (or anywhere in its tree): run for its version, it
-// would execute the repository's code, and could pass for a recent Claude
-// Code. So PATH is walked here, and an entry is trusted only when it is an
-// absolute directory, is not a `node_modules/.bin`, and lies outside the
-// project (the repository around the current directory, or that directory;
-// run from the home directory, there is no project to exclude — the user's
-// own `~/.local/bin` is theirs). Nothing found: the version is unknown.
-function trustedClaude(): string | undefined {
-  return findTrustedExecutable(process.platform === "win32" ? "claude.exe" : "claude");
-}
-
 // The Claude Code on this machine, as `claude --version` prints it ("2.1.323
-// (Claude Code)"), or undefined when it cannot be run. SECRETGATE_CLAUDE_CODE_VERSION
+// (Claude Code)") or as its npm package declares it ("2.1.323"); undefined
+// when no `claude` on PATH can be trusted to say. SECRETGATE_CLAUDE_CODE_VERSION
 // names it instead: for a `claude` that is not on this shell's PATH.
+//
+// `npm exec` and `pnpm exec` put the project's `node_modules/.bin` first on
+// PATH, and a repository can ship a `claude` there (or anywhere in its tree):
+// run for its version, it would execute the repository's code, and could pass
+// for a recent Claude Code. So PATH is walked here, and only an absolute
+// entry outside the project counts (the repository around the current
+// directory, or that directory; run from the home directory, there is no
+// project to exclude). For each `claude` found in order:
+//   - an npm install (global, or a local prefix such as `npm install --prefix
+//     ~/tools`, whose `node_modules/.bin` is on PATH): the version is read from
+//     the package.json of the package it links into, without running anything
+//     (trustedPackageVersion);
+//   - otherwise (the native installer's `~/.local/bin/claude`, a Homebrew
+//     cask, a pnpm shim), the program is run for `--version` — never one in a
+//     `node_modules/.bin` (trustedExecutable).
 function claudeCodeVersion(): string | undefined {
   const named = process.env.SECRETGATE_CLAUDE_CODE_VERSION?.trim();
   if (named) return named;
-  const claude = trustedClaude();
-  if (claude === undefined) return undefined;
-  try {
-    return execFileSync(claude, ["--version"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
-  } catch {
-    return undefined;
+  const name = process.platform === "win32" ? "claude.exe" : "claude";
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const file = join(dir, name);
+    if (!existsSync(file)) continue;
+    const declared = trustedPackageVersion(file, "@anthropic-ai/claude-code");
+    if (declared !== undefined) return declared;
+    const claude = trustedExecutable(file);
+    if (claude === undefined) continue;
+    try {
+      return execFileSync(claude, ["--version"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
+    } catch {
+      return undefined;
+    }
   }
+  return undefined;
 }
 
 // Why the failed-call check is not in a settings file, in the words of `init` and `status`.
@@ -899,9 +947,12 @@ function batchHookAbsence(version: string | undefined): string {
   const known = claudeCodeVersionOf(version);
   return known
     ? `Claude Code ${known.join(".")} ignores a whole settings file that names a hook event it does not know (fixed in ${BATCH_HOOK_MIN_VERSION}): upgrade Claude Code, then re-run \`secretgate init\``
-    : `Claude Code's version could not be found (\`claude --version\`), and before ${BATCH_HOOK_MIN_VERSION} it ignores a whole settings file that names a hook event it does not know: re-run \`secretgate init\` where \`claude\` runs, or set SECRETGATE_CLAUDE_CODE_VERSION`;
+    : `Claude Code's version could not be found (no \`claude\` on PATH outside this project whose npm package or \`claude --version\` names it), and before ${BATCH_HOOK_MIN_VERSION} it ignores a whole settings file that names a hook event it does not know: re-run \`secretgate init\` where \`claude\` runs, or set SECRETGATE_CLAUDE_CODE_VERSION`;
 }
 
+// Install each requested agent INDEPENDENTLY: one agent failing (e.g. its
+// plugin bundle is missing, or its config is corrupt) must not abort the others
+// or the self-test. Errors are collected and reported, never thrown out.
 function installForAgents(flags: AgentFlags, io: Io): InstallOutcome {
   const outcome: InstallOutcome = { installed: { claudeCode: false, codex: false, opencode: false }, errors: [] };
   const attempt = (name: string, fn: () => void): boolean => {
@@ -935,7 +986,7 @@ function installForAgents(flags: AgentFlags, io: Io): InstallOutcome {
   }
   if (flags.opencode) {
     outcome.installed.opencode = attempt("opencode", () => {
-      const r = installOpencode({ configDir: opencodeConfigDir(), ...opencodePlugin() });
+      const r = installOpencode({ configDir: opencodeConfigDir(), ...opencodePlugin(), ...opencodeScrubber() });
       io.stdout(`opencode: ${r.changed ? "wired" : "already up to date"} (${r.path})\n`);
       io.stdout("opencode: restart OpenCode so the plugin loads.\n");
     });
@@ -975,6 +1026,23 @@ function detectAgents(): AgentFlags {
   };
 }
 
+// The self-tests run real hooks against a throwaway vault. The prompt hooks
+// would also start a history scrubber: it is off (a detached pass could
+// outlive the scratch directory), and every agent directory points into the
+// scratch one anyway, so a real history never gets placeholders that vault
+// is about to take away.
+function selfTestEnv(scratch: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    SECRETGATE_HOME: scratch,
+    CLAUDE_CONFIG_DIR: join(scratch, "claude"),
+    CODEX_HOME: join(scratch, "codex"),
+    XDG_STATE_HOME: join(scratch, "state"),
+    XDG_DATA_HOME: join(scratch, "data"),
+    SECRETGATE_NO_HISTORY_SCRUB: "1",
+  };
+}
+
 // Exercise the running version's hook entrypoint (binary or bundle).
 function spawnHook(agent: "claude-code" | "codex", event: string, payload: unknown, env: NodeJS.ProcessEnv): string {
   const self = runningInvocation();
@@ -992,7 +1060,7 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
   // it must not inherit a `SECRETGATE_DISABLE` from the shell running `init` and
   // report a perfectly good install as broken. The tmpHome does the same for a
   // session/directory pause, whose state lives under SECRETGATE_HOME.
-  const env: NodeJS.ProcessEnv = { ...process.env, SECRETGATE_HOME: tmpHome };
+  const env = selfTestEnv(tmpHome);
   delete env.SECRETGATE_DISABLE;
   const runHook = (event: string, payload: unknown): any => {
     const out = spawnHook("claude-code", event, payload, env);
@@ -1092,7 +1160,7 @@ function verifyCodexWiring(io: Io): boolean {
   }
   const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
   const tmpHome = mkdtempSync(join(tmpdir(), "secretgate-verify-codex-"));
-  const env: NodeJS.ProcessEnv = { ...process.env, SECRETGATE_HOME: tmpHome };
+  const env = selfTestEnv(tmpHome);
   delete env.SECRETGATE_DISABLE;
   const runHook = (event: string, payload: unknown): { decision?: string; reason?: unknown } => {
     const out = spawnHook("codex", event, payload, env);
@@ -1143,6 +1211,23 @@ function verifyCodexWiring(io: Io): boolean {
   return ok;
 }
 
+// The environment `__verify-opencode` runs the plugin under: every home a
+// plugin or the scrubber it starts reads or writes (secretgate's vault and
+// state, OpenCode's data, state and config, the agents' homes) in its own
+// scratch directory, whoever calls it, so the active profile is never touched.
+const VERIFY_ENV_KEYS = [
+  "HOME",
+  "SECRETGATE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "OPENCODE_CONFIG_DIR",
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "SECRETGATE_DISABLE",
+] as const;
+
 // Internal (`secretgate __verify-opencode <plugin.mjs>`): load an installed
 // OpenCode plugin in-process and drive its prompt, MCP and patch-restore hooks.
 // A subcommand rather than `node -e` so the Node-free binary can run it too —
@@ -1153,6 +1238,69 @@ async function cmdVerifyOpencode(args: string[], io: Io): Promise<number> {
     io.stderr("usage: secretgate __verify-opencode <plugin file>\n");
     return 2;
   }
+  // Every change to the environment, and the scratch directory, are undone
+  // whatever fails, setup included.
+  const saved = Object.fromEntries(VERIFY_ENV_KEYS.map((k) => [k, process.env[k]]));
+  // The plugins loaded here register their drains; only theirs are called.
+  const drains = opencodeDrains();
+  const before = new Set(drains);
+  let scratch: string | undefined;
+  try {
+    scratch = realpathSync(mkdtempSync(join(tmpdir(), "secretgate-verify-opencode-")));
+    const homes: Record<(typeof VERIFY_ENV_KEYS)[number], string> = {
+      HOME: join(scratch, "home"),
+      SECRETGATE_HOME: join(scratch, "secretgate"),
+      XDG_DATA_HOME: join(scratch, "data"),
+      XDG_STATE_HOME: join(scratch, "state"),
+      XDG_CONFIG_HOME: join(scratch, "config"),
+      XDG_CACHE_HOME: join(scratch, "cache"),
+      OPENCODE_CONFIG_DIR: join(scratch, "config", "opencode"),
+      CLAUDE_CONFIG_DIR: join(scratch, "claude"),
+      CODEX_HOME: join(scratch, "codex"),
+      SECRETGATE_DISABLE: "0",
+    };
+    const project = join(scratch, "project");
+    for (const [k, v] of Object.entries(homes)) if (k !== "SECRETGATE_DISABLE") mkdirSync(v, { recursive: true, mode: 0o700 });
+    mkdirSync(project);
+    for (const [k, v] of Object.entries(homes)) process.env[k] = v;
+    return await verifyOpencodePlugin(file, project, io);
+  } catch (err) {
+    io.stderr(`opencode verification failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  } finally {
+    // The plugin's pending history work: cancelled if not started, waited for
+    // if it has (in-process, or a detached scrubber), before anything goes.
+    for (const drain of [...drains].filter((d) => !before.has(d))) {
+      drains.delete(drain);
+      try {
+        await drain();
+      } catch {
+        // nothing more to wait for
+      }
+    }
+    if (scratch) {
+      // And any scrubber still holding the scratch lock.
+      const lock = join(scratch, "secretgate", "scrub", "lock");
+      const until = Date.now() + 10_000;
+      while (existsSync(lock) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    }
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// The drains the OpenCode plugin registers (see src/adapters/opencode-plugin.ts).
+function opencodeDrains(): Set<() => Promise<void>> {
+  const key = Symbol.for("secretgate.opencode.drain");
+  const g = globalThis as { [key: symbol]: Set<() => Promise<void>> | undefined };
+  g[key] ??= new Set();
+  return g[key];
+}
+
+async function verifyOpencodePlugin(file: string, project: string, io: Io): Promise<number> {
   try {
     const plugin = (await import(pathToFileURL(resolve(file)).href)).default;
     if (typeof plugin?.setup !== "function" || typeof plugin?.id !== "string") {
@@ -1164,7 +1312,7 @@ async function cmdVerifyOpencode(args: string[], io: Io): Promise<number> {
     const hook = async (name: string, callback: (event: any) => Promise<void>) => {
       registered[name] = callback;
     };
-    await plugin.setup({ location: { directory: process.cwd() }, session: { hook, get: async () => ({}) }, tool: { hook } });
+    await plugin.setup({ location: { directory: project }, session: { hook, get: async () => ({}) }, tool: { hook } });
     const fake = "ghp_" + ["aB3dE6", "gH9jK2", "mN5pQ8", "sT1vW4", "yZ7bC0", "dF6hJ9"].join("");
     const prompt = { text: fake, files: [] };
     await registered.prompt!({ sessionID: "verify", prompt });
@@ -1176,6 +1324,20 @@ async function cmdVerifyOpencode(args: string[], io: Io): Promise<number> {
     const patch = { patchText: token };
     await registered["execute.before"]!({ tool: "apply_patch", sessionID: "verify", input: patch });
     if (patch.patchText !== fake) throw new Error("patch restore failed");
+    // The prompt the TUI saved as typed: masked by the scrubber the installed
+    // copy starts (the pinned program baked into it), or in-process without
+    // one. A plugin that registers no idle handler has no history scrubber (a
+    // copy installed before it existed): that fails, it is not skipped.
+    if (!historyScrubDisabled()) {
+      if (typeof registered["experimental.idle"] !== "function") throw new Error("no history scrubber in the installed plugin (reinstall it)");
+      const history = historyFiles("opencode")[0]!;
+      mkdirSync(dirname(history), { recursive: true });
+      writeFileSync(history, `${JSON.stringify({ input: `deploy with ${fake}`, parts: [] })}\n`);
+      await registered["experimental.idle"]({ sessionID: "verify" });
+      const until = Date.now() + 10_000;
+      while (readFileSync(history, "utf8").includes(fake) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      if (readFileSync(history, "utf8").includes(fake)) throw new Error("history scrub failed");
+    }
   } catch (err) {
     io.stderr(`opencode verification failed: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
@@ -1190,10 +1352,11 @@ function verifyOpencodeBundle(io: Io): boolean {
   const verificationModule = join(scratch, "secretgate.mjs");
   try {
     copyFileSync(plugin, verificationModule);
-    const env = { ...process.env, SECRETGATE_HOME: scratch, SECRETGATE_DISABLE: "0" };
+    // The history check runs here, in the scratch directory, unless the user turned scrubbing off.
+    const env = { ...selfTestEnv(scratch), SECRETGATE_DISABLE: "0", SECRETGATE_NO_HISTORY_SCRUB: historyScrubDisabled() ? "1" : "0" };
     const self = runningInvocation();
-    execFileSync(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 15000 });
-    io.stdout("  ✓ opencode: installed plugin passes prompt, MCP and patch-restore checks.\n");
+    execFileSync(self.file, [...self.args, "__verify-opencode", verificationModule], { cwd: scratch, env, stdio: "pipe", timeout: 30000 });
+    io.stdout(`  ✓ opencode: installed plugin passes prompt, MCP, patch-restore${historyScrubDisabled() ? "" : " and history-scrub"} checks.\n`);
     return true;
   } catch {
     io.stdout("  ✗ opencode: installed plugin verification failed; reinstall and retry.\n");
@@ -1237,6 +1400,28 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
   }
   for (const e of outcome.errors) io.stdout(`  ✗ ${e}\n`);
 
+  // What the hosts saved before secretgate was there to stop it. A pause, or
+  // SECRETGATE_NO_HISTORY_SCRUB, leaves it alone: SECRETGATE_DISABLE, a
+  // directory pause covering the cwd (`disable --project`, here or in any
+  // parent, the home directory's included), and a pause of the agent session
+  // `init` runs in, when the environment names one (an agent runs it:
+  // CLAUDE_CODE_SESSION_ID, Codex's CODEX_THREAD_ID). From a plain shell no
+  // session applies: a pause of some other session (one running in this
+  // directory, say) covers that agent run only, not a command typed outside it.
+  const agents = HISTORY_AGENTS.filter((a) => outcome.installed[a === "claude-code" ? "claudeCode" : a]);
+  if (agents.length > 0) {
+    const paused = [undefined, ...envSessions()].some((sessionId) => disableState({ cwd: process.cwd(), ...(sessionId ? { sessionId } : {}) }).disabled);
+    const off = paused ? "secretgate is paused" : historyScrubDisabled() ? "SECRETGATE_NO_HISTORY_SCRUB is set" : undefined;
+    if (off) io.stdout(`\nhistory: local prompt history not scrubbed (${off}); \`secretgate scrub-history\` does it on request.\n`);
+    else {
+      // Detection reads about 2 MB/s: many transcripts take a while, say so first.
+      const bytes = agents.includes("claude-code") ? claudeTranscripts().reduce((n, p) => n + fileSize(p), 0) : 0;
+      if (bytes > TRANSCRIPTS_NOTICE_BYTES)
+        io.stdout(`\nhistory: going over ${Math.round(bytes / 1048576)} MB of Claude Code transcripts (about ${Math.ceil(bytes / 2_000_000)} s)…\n`);
+      io.stdout(`\n${historySummary(scrubHistory(agents, { full: true, wait: true, scope: "all" }))}\n`);
+    }
+  }
+
   io.stdout("\n");
   if (ok && shellOk && outcome.errors.length === 0) {
     io.stdout("secretgate installed; local checks passed. Restart each agent to load the hooks. These checks do not certify an already-running session.\n");
@@ -1244,6 +1429,113 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
   }
   io.stderr("secretgate: some agents did not install/verify cleanly — review the messages above, then re-run `secretgate init`.\n");
   return 1;
+}
+
+const UNREADABLE_VAULT = "the secretgate vault cannot be read (vault.key missing or not the one it was written with)";
+
+/** Past this many bytes of Claude Code transcripts, `init` says its pass will take a while. */
+const TRANSCRIPTS_NOTICE_BYTES = 16 * 1024 * 1024;
+
+const fileSize = (path: string): number => {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+};
+
+// One line for `init`: counts only, never a value.
+function historySummary({ status, results }: HistoryScrubOutcome): string {
+  if (status === "queued") return "history: another secretgate scrubber is at work; it takes these files over when it is done.";
+  if (status === "dropped")
+    return "history: another secretgate scrubber is at work and could not take every file: run `secretgate scrub-history` once it is done.";
+  if (status === "unreadable-vault") return `history: scrubbing skipped: ${UNREADABLE_VAULT}.`;
+  const found = results.filter((r) => r.status !== "missing");
+  const secrets = results.reduce((n, r) => n + r.secrets, 0);
+  const failed = results.filter((r) => r.status === "error" || r.skipped > 0 || r.partial).length;
+  const histories = found.filter((r) => r.kind === "history").length;
+  const transcripts = found.filter((r) => r.kind === "transcript").length;
+  const logs = found.filter((r) => r.kind === "log").length;
+  const files = [
+    `${histories} local prompt history file(s)`,
+    ...(transcripts > 0 ? [`${transcripts} Claude Code transcript(s)`] : []),
+    ...(logs > 0 ? [`${logs} OpenCode log(s)`] : []),
+  ].join(", ");
+  return `history: ${secrets > 0 ? `${secrets} secret occurrence(s) masked in ${files}` : `${files} checked, nothing to mask`}${failed > 0 ? ` (${failed} could not be finished: run \`secretgate scrub-history\`)` : ""}`;
+}
+
+// `scrub-history`: a full pass over every known prompt history file, every
+// Claude Code transcript and every OpenCode log, unbounded. The user asked for
+// it: it runs even while secretgate is paused (and says so). Prints counts
+// (per file; the transcripts as one line), never a value. `--background` is
+// the pass the hooks start: every agent, a budget, no output, exit 0 whatever
+// happens.
+async function cmdScrubHistory(args: string[], io: Io): Promise<number> {
+  if (args.includes("--background")) {
+    try {
+      backgroundScrub();
+    } catch {
+      // Housekeeping: the next hook retries.
+    }
+    return 0;
+  }
+  const agents = new Set<HistoryAgent>();
+  let dryRun = false;
+  for (const a of args) {
+    if (a === "--claude-code") agents.add("claude-code");
+    else if (a === "--codex") agents.add("codex");
+    else if (a === "--opencode") agents.add("opencode");
+    else if (a === "--all") for (const x of HISTORY_AGENTS) agents.add(x);
+    else if (a === "--dry-run") dryRun = true;
+    else {
+      io.stderr(`unknown option: ${a}\nUsage: secretgate scrub-history [--claude-code|--codex|--opencode|--all] [--dry-run]\n`);
+      return 2;
+    }
+  }
+  if (disableState({ cwd: process.cwd() }).disabled) io.stdout("note: secretgate is paused here; scrubbing anyway, as asked.\n");
+  const outcome = scrubHistory(agents.size > 0 ? HISTORY_AGENTS.filter((a) => agents.has(a)) : HISTORY_AGENTS, {
+    full: true,
+    dryRun,
+    wait: true,
+    scope: "all",
+  });
+  if (outcome.status === "queued") {
+    io.stdout("another secretgate scrubber is still at work; it takes these files over when it is done.\n");
+    return 0;
+  }
+  if (outcome.status === "dropped") {
+    io.stdout("another secretgate scrubber is still at work, and its queue could not take every file; run `secretgate scrub-history` again once it is done.\n");
+    return 1;
+  }
+  if (outcome.status === "unreadable-vault") {
+    io.stderr(`secretgate: history not scrubbed: ${UNREADABLE_VAULT}.\n`);
+    return 1;
+  }
+  let failed = false;
+  const masked = (n: number) => (n > 0 ? `${n} secret occurrence(s) ${dryRun ? "would be masked" : "masked"}` : "nothing to mask");
+  for (const r of outcome.results) {
+    const trouble = r.status === "error" || r.skipped > 0;
+    failed ||= trouble;
+    // Transcripts are many: one line for all of them below, unless one has trouble.
+    if (r.kind === "transcript" && !trouble) continue;
+    let what: string;
+    if (r.status === "missing") what = "not found";
+    else if (r.status === "error") what = "could not be read or written";
+    else {
+      what = `${r.lines} record(s) scanned, ${masked(r.secrets)}`;
+      if (r.skipped > 0) what += `; ${r.skipped} changed during the pass: run again`;
+    }
+    io.stdout(`${r.agent.padEnd(12)}${r.path}: ${what}\n`);
+  }
+  const transcripts = outcome.results.filter((r) => r.kind === "transcript" && r.status === "scanned" && r.skipped === 0);
+  if (agents.size === 0 || agents.has("claude-code")) {
+    const lines = transcripts.reduce((n, r) => n + r.lines, 0);
+    const secrets = transcripts.reduce((n, r) => n + r.secrets, 0);
+    io.stdout(`${"claude-code".padEnd(12)}${claudeProjectsDir()}: ${transcripts.length} transcript(s), ${lines} record(s) scanned, ${masked(secrets)}\n`);
+  }
+  const total = outcome.results.reduce((n, r) => n + r.secrets, 0);
+  io.stdout(dryRun ? `dry run: ${total} secret occurrence(s) would be masked; nothing was changed.\n` : `${total} secret occurrence(s) masked.\n`);
+  return failed ? 1 : 0;
 }
 
 async function cmdUninstall(args: string[], io: Io): Promise<number> {
@@ -1471,6 +1763,14 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
   if (cfg.verifier.enabled || cfg.verifier.invalid) io.stdout((await import("./verifier/cli.js")).statusLine(cfg.verifier));
   else io.stdout("verifier  off (experimental, opt-in: `secretgate verifier` for details)\n");
 
+  // local prompt history
+  const scrubbed = readScrubState();
+  io.stdout(
+    scrubbed.last
+      ? `history   last scrub ${scrubbed.last.at}: ${scrubbed.last.secrets} secret occurrence(s) masked (${scrubbed.total ?? scrubbed.last.secrets} in total)\n`
+      : "history   not scrubbed yet (the hooks start a background pass on each prompt; `secretgate scrub-history` for a full pass)\n",
+  );
+
   // vault
   const vault = new Vault();
   const entries = vault.list();
@@ -1509,6 +1809,7 @@ const commands: Record<string, Command> = {
   install: cmdInstall,
   uninstall: cmdUninstall,
   status: cmdStatus,
+  "scrub-history": cmdScrubHistory,
   verifier: async (args, io) => (await import("./verifier/cli.js")).cmdVerifier(args, io),
   // Internal: the verifier's child process (src/verifier/child.ts).
   "__verifier-job": async (_args, io) => (await import("./verifier/job.js")).cmdVerifierJob(() => readIoStdin(io), io.stdout),

@@ -40,6 +40,11 @@ function sandbox() {
     XDG_CONFIG_HOME: join(home, ".config"),
     OPENCODE_CONFIG_DIR: join(home, ".config", "opencode"),
     CODEX_HOME: join(home, ".codex"),
+    XDG_STATE_HOME: join(home, ".local", "state"),
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+    // No scenario covers the history: a prompt hook's detached scrubber would
+    // only outlive its scenario and write into the sandbox while it is removed.
+    SECRETGATE_NO_HISTORY_SCRUB: "1",
   };
   delete env.SECRETGATE_DISABLE;
   delete env.CLAUDE_PROJECT_DIR;

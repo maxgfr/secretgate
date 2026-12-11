@@ -65,6 +65,12 @@ for (const agent of agents) {
     XDG_DATA_HOME: join(scratch, "data"),
     XDG_CACHE_HOME: join(scratch, "cache"),
     XDG_STATE_HOME: join(scratch, "state"),
+    // HOME stays the user's here. The hooks start a history scrubber that
+    // covers EVERY agent's files: each agent's directory points into the
+    // scratch one, so it never reaches a real ~/.claude, ~/.codex or
+    // ~/.local/state/opencode with a vault this run throws away.
+    CLAUDE_CONFIG_DIR: join(scratch, "claude"),
+    CODEX_HOME: join(scratch, "codex"),
   };
   for (const key of ["ANTHROPIC_AUTH_TOKEN", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"]) delete env[key];
   let phase = "prompt",
@@ -450,3 +456,6 @@ for (const agent of agents) {
     }
   }
 }
+
+// Another tool's trusted Codex hook survives upgrade, reinstall and uninstall (real Codex).
+if (agents.includes("codex")) execFileSync(process.execPath, [join(root, "tests/e2e/codex-foreign-hook.mjs")], { stdio: "inherit" });

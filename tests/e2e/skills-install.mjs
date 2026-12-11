@@ -22,6 +22,8 @@ for (const agent of agents) {
       CODEX_HOME: join(temp, ".codex"),
       SECRETGATE_HOME: join(temp, ".secretgate"),
       XDG_CONFIG_HOME: join(temp, ".config"),
+      XDG_STATE_HOME: join(temp, ".local", "state"),
+      CLAUDE_CONFIG_DIR: join(temp, ".claude"),
       SECRETGATE_DISABLE: "0",
     };
     const output = execFileSync(process.execPath, [bundle, "init", "--" + agent], { cwd: temp, env, encoding: "utf8" });

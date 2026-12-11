@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { applyEdits, modify, type ParseError, parse as parseJsonc, printParseErrorCode } from "jsonc-parser";
 import { rewriteFileAtomic, writeFileAtomic } from "../fs-atomic.js";
+import type { Invocation } from "../self.js";
 import { assertWithin, type EditReport, SettingsParseError } from "./json-merge.js";
 
 // OpenCode install = copy the self-contained plugin bundle to
@@ -33,7 +34,29 @@ function removeStalePlugin(configDir: string): boolean {
   return true;
 }
 
-export type OpencodeInstallOptions = { configDir: string } & (
+// The plugin starts the background history scrubber with the program the
+// installer pinned: its JSON replaces this string literal in the copy.
+const INVOCATION_SLOT = '"@@SECRETGATE_INVOCATION@@"';
+
+/** The plugin text with the scrubber's invocation baked in (unchanged without one). */
+export function bakeInvocation(content: string, invocation: Invocation | undefined): string {
+  if (!invocation || !content.includes(INVOCATION_SLOT)) return content;
+  return content.replace(INVOCATION_SLOT, () => JSON.stringify(JSON.stringify({ file: invocation.file, args: invocation.args })));
+}
+
+/** The invocation an installed plugin carries, if any. */
+export function bakedInvocation(content: string): Invocation | undefined {
+  const m = /\bBAKED\d* = \{\s*invocation: ("(?:[^"\\]|\\.)*")\s*\}/.exec(content);
+  if (!m || m[1] === INVOCATION_SLOT) return undefined;
+  try {
+    const inv = JSON.parse(JSON.parse(m[1]!)) as Invocation;
+    return typeof inv?.file === "string" && Array.isArray(inv.args) ? inv : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export type OpencodeInstallOptions = { configDir: string; invocation?: Invocation } & (
   | /** path to the built scripts/secretgate-opencode.mjs to copy */
   { pluginSource: string }
   /** the plugin text itself (the standalone binary embeds it) */
@@ -43,7 +66,7 @@ export type OpencodeInstallOptions = { configDir: string } & (
 export function installOpencode(options: OpencodeInstallOptions): EditReport {
   const { configDir } = options;
   const target = opencodePluginFile(configDir);
-  const content = "pluginContent" in options ? options.pluginContent : readFileSync(options.pluginSource, "utf8");
+  const content = bakeInvocation("pluginContent" in options ? options.pluginContent : readFileSync(options.pluginSource, "utf8"), options.invocation);
   if (existsSync(target)) {
     const existing = readFileSync(target, "utf8");
     if (!existing.includes(OWNERSHIP_MARKER)) {

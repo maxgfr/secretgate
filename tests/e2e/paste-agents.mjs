@@ -2,12 +2,14 @@
 // Real interactive terminal clients; no real credentials, no shared agent state.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { Database } from "bun:sqlite";
 import { anthropic, fake, responses } from "./loopback.mjs";
 
 const bundle = resolve(fileURLToPath(new URL("../../scripts/secretgate.mjs", import.meta.url)));
@@ -335,7 +337,7 @@ async function fixture(agent) {
       mkdirSync(env.CODEX_HOME);
       writeFileSync(
         join(env.CODEX_HOME, "config.toml"),
-        'model = "gpt-6-sol"\nmodel_provider = "audit"\n[model_providers.audit]\nname = "Local audit"\nbase_url = "' +
+        'model = "gpt-6-sol"\ncheck_for_update_on_startup = false\nmodel_provider = "audit"\n[model_providers.audit]\nname = "Local audit"\nbase_url = "' +
           url +
           '/v1"\nwire_api = "responses"\n[projects.' +
           JSON.stringify(cwd) +
@@ -478,6 +480,123 @@ async function fixture(agent) {
       }
     }
     const pass = (scenario) => console.log("PASS " + agent + " " + scenario);
+    // The records that hold the raw synthetic secret, each as a hash of its
+    // content: the lines of a text file; the rows of a SQLite database
+    // (Codex's thread store), each as its table and the values in it that hold
+    // the raw value. A row counts, not its bytes: rewriting a page that holds
+    // an old row (a checkpoint, a new row in the same page) copies that row
+    // again in the write-ahead log, which is no new record. The database file
+    // and its -wal and -shm are one. The same record twice is two keys
+    // (`<hash>#1`, `<hash>#2`), so a duplicate is a new record too.
+    const SQLITE = /\.sqlite(?:-wal|-shm)?$/;
+    const keyed = (records) => {
+      const seen = new Map();
+      return records.map((record) => {
+        const h = createHash("sha256").update(record).digest("hex");
+        const n = (seen.get(h) ?? 0) + 1;
+        seen.set(h, n);
+        return h + "#" + n;
+      });
+    };
+    const lineRecords = (bytes) =>
+      keyed(
+        bytes
+          .toString("latin1")
+          .split("\n")
+          .filter((line) => line.includes(fake)),
+      );
+    const rowRecords = (db) => {
+      const sqlite = new Database(db, { readonly: true });
+      try {
+        const records = [];
+        for (const { name } of sqlite.query("SELECT name FROM sqlite_master WHERE type = 'table'").all())
+          for (const row of sqlite.query(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all()) {
+            const raw = Object.entries(row)
+              .map(([column, value]) => [
+                column,
+                typeof value === "string" ? value : value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : undefined,
+              ])
+              .filter(([, value]) => value?.includes(fake));
+            if (raw.length > 0) records.push(JSON.stringify([name, raw]));
+          }
+        return keyed(records);
+      } finally {
+        sqlite.close();
+      }
+    };
+    // Every file outside the project (where restore-on-write puts the real
+    // value on purpose) that holds the raw synthetic secret, with the records
+    // that hold it.
+    const rawOnDisk = () => {
+      const found = new Map();
+      const databases = new Set();
+      const walk = (dir) => {
+        let entries = [];
+        try {
+          entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          const path = join(dir, entry.name);
+          if (path === cwd) continue;
+          if (entry.isDirectory()) walk(path);
+          else if (entry.isFile()) {
+            try {
+              if (SQLITE.test(path)) databases.add(path.replace(/-(?:wal|shm)$/, ""));
+              else {
+                const records = lineRecords(readFileSync(path));
+                if (records.length > 0) found.set(path.slice(scratch.length + 1), records);
+              }
+            } catch {
+              // Gone in between: a lock or temporary file.
+            }
+          }
+        }
+      };
+      walk(scratch);
+      for (const db of databases) {
+        let records;
+        try {
+          records = existsSync(db) ? rowRecords(db) : [];
+        } catch {
+          // Unreadable as a database right now: its files' lines.
+          records = lineRecords(Buffer.concat(["", "-wal", "-shm"].map((ext) => (existsSync(db + ext) ? readFileSync(db + ext) : Buffer.alloc(0)))));
+        }
+        if (records.length > 0) found.set(db.slice(scratch.length + 1), records);
+      }
+      return found;
+    };
+    // The hosts' local prompt history, wherever each keeps it.
+    const histories = [
+      join(env.CODEX_HOME ?? join(scratch, "none"), "history.jsonl"),
+      join(env.XDG_STATE_HOME, "opencode", "prompt-history.jsonl"),
+      join(env.XDG_STATE_HOME, "opencode", "prompt-stash.jsonl"),
+      join(env.CLAUDE_CONFIG_DIR ?? join(home, ".claude"), "history.jsonl"),
+    ].map((path) => path.slice(scratch.length + 1));
+    // Restore-on-write puts the real value in a file on purpose, and the host
+    // logs that write in the restore turn's own transcript (Claude Code's
+    // session file, Codex's rollout and thread store). Those records are
+    // taken once, each by the hash of its content; any other record holding
+    // the raw value fails the run, whatever the counts: one in another file (a
+    // later turn's transcript, any prompt history), and a new one in a
+    // recorded file, even one that took the place of a recorded record.
+    let restoreTranscripts = new Map();
+    const rawLeft = () => {
+      const found = rawOnDisk();
+      return {
+        history: [...found.keys()].filter((path) => histories.includes(path)),
+        other: [...found]
+          .map(([path, records]) => [path, records.filter((r) => !restoreTranscripts.get(path)?.has(r)).length])
+          .filter(([, n]) => n > 0)
+          .map(([path, n]) => path + " (" + n + " new record(s))"),
+      };
+    };
+    const noRawOnDisk = (label) => {
+      const { history, other } = rawLeft();
+      assert.deepEqual(history, [], label + ": raw secret in local prompt history");
+      assert.deepEqual(other, [], label + ": raw secret in a history or transcript file");
+    };
 
     reset(true);
     await tui(true, async (send, screen) => {
@@ -485,7 +604,9 @@ async function fixture(agent) {
       await pause(200);
       send("\r");
       await waitFor(check, "masked paste request");
-      assert(!screen().includes(fake), "raw paste reached the agent input");
+      // The restore below writes the bare value, and Codex may already be
+      // showing that diff; a raw paste would show up with its own words.
+      assert(!screen().includes("with " + fake), "raw paste reached the agent input");
       assert(!/nothing\s*was\s*sent/i.test(screen()), "paste fell through to the prompt hook");
       exact(1, 0);
       pass("paste firewall");
@@ -497,9 +618,23 @@ async function fixture(agent) {
       exact(1, 0);
       pass("restore");
     });
+    // The only exception: the records of the restore turn itself, taken once,
+    // here. The host logs the tool call the PreToolUse hook restored (the real
+    // value, on purpose) in that turn's transcript and, for Codex, that
+    // thread's database. Any file holding the raw value later, a new thread
+    // database included, fails the run.
+    restoreTranscripts = new Map([...rawOnDisk()].map(([path, records]) => [path, new Set(records)]));
+    console.log(
+      "INFO " + agent + " restore turn records: " + ([...restoreTranscripts].map(([path, records]) => path + " (" + records.size + ")").join(", ") || "none"),
+    );
+    for (const path of restoreTranscripts.keys())
+      assert.match(
+        path,
+        /\/projects\/.*\.jsonl$|\/sessions\/.*\/rollout-.*\.jsonl$|\/thread_history_\d+\.sqlite(-wal|-shm)?$/,
+        "raw value outside the restore turn's transcript",
+      );
+    noRawOnDisk("paste firewall");
 
-    // Check only the wrapped paste: a typed/unwrapped prompt can be stored
-    // locally by the host before its hook runs.
     const history =
       agent === "codex"
         ? join(env.CODEX_HOME, "history.jsonl")
@@ -528,7 +663,14 @@ async function fixture(agent) {
       await waitFor(check, "masked prompt request");
       exact(agent === "opencode" ? 1 : 0, agent === "opencode" ? 0 : 1);
       pass(agent === "opencode" ? "in-place prompt redaction" : "two-step");
+      // Without the wrapper the raw paste reaches the host's composer, and
+      // Codex and OpenCode save it before any hook runs: the hooks alone
+      // must have rewritten it by the end of the turn.
+      await waitFor(() => rawLeft().other.length === 0, "hooks scrub the unwrapped prompt", 10_000).catch(() => {});
+      noRawOnDisk("unwrapped prompt, hooks only, during the session");
     });
+    noRawOnDisk("unwrapped prompt, hooks only");
+    pass("unwrapped prompt scrubbed from local history by the hooks");
 
     reset();
     expected = /Token SECRETGATE_[a-f0-9]{12,16}/;
@@ -547,9 +689,58 @@ async function fixture(agent) {
     assert(check(), "argv did not reach the model masked");
     exact(1, 0);
     pass("argv");
+    noRawOnDisk("argv");
 
-    // Isolate the typed-history check from the earlier unwrapped paste.
-    if (agent !== "claude-code") rmSync(history, { force: true });
+    // The same prompt typed on the command line WITHOUT the wrapper: the hooks
+    // and the plugin alone. Claude Code copies it into the session transcript
+    // (a queue-operation record) before its hook blocks it; OpenCode logs its
+    // command line in its log file; Codex's hook blocks it before Codex saves
+    // it. Sessions are persisted here (the wrapped case above does not need
+    // them). After the automatic passes, and a bounded wait for the
+    // scrubber's lock and queue to drain, no file under the temp homes holds
+    // the raw token.
+    reset();
+    expected = /Token SECRETGATE_[a-f0-9]{12,16} deploy/;
+    const persisted = noninteractive.filter((a) => a !== "--no-session-persistence" && a !== "--ephemeral");
+    const direct = Bun.spawn([command, ...persisted, "Token " + fake + " deploy"], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const killDirect = setTimeout(() => direct.kill("SIGKILL"), timeout);
+    const [dout, derr, dcode] = await Promise.all([new Response(direct.stdout).text(), new Response(direct.stderr).text(), direct.exited]).finally(() =>
+      clearTimeout(killDirect),
+    );
+    assert.equal(dcode, 0, (dout + derr).replaceAll(fake, "[FAKE]").slice(-2000));
+    assert(!(dout + derr).includes(fake), "the unwrapped argv echoed the raw token");
+    if (agent === "opencode") {
+      assert(check(), "unwrapped argv did not reach the model masked");
+      exact(1, 0);
+    } else {
+      check();
+      assert.equal(requests.length, 0, "the hook let an unwrapped secret-bearing argv through");
+    }
+    const lock = join(state, "scrub", "lock");
+    const queued = () =>
+      existsSync(join(state, "scrub", "queue")) ? readdirSync(join(state, "scrub", "queue")).filter((n) => /^[0-9a-f]{64}$/.test(n)).length : 0;
+    await waitFor(
+      () => {
+        const { history, other } = rawLeft();
+        return history.length === 0 && other.length === 0 && !existsSync(lock) && queued() === 0;
+      },
+      "background scrub of the unwrapped argv",
+      20_000,
+    ).catch(() => {});
+    assert(!existsSync(lock) && queued() === 0, "the scrubber did not drain its lock and queue");
+    noRawOnDisk("unwrapped argv, hooks only");
+    pass("unwrapped argv scrubbed from transcripts, logs and history by the hooks");
+
+    // The record the host saves of a typed prompt, as typed, once the
+    // scrubber has masked it: its own words, `*` where the token was.
+    const typedRecord = new RegExp("deploy with \\*{" + fake.length + "} please");
+    const typedRecords = () =>
+      existsSync(history)
+        ? readFileSync(history, "utf8")
+            .split("\n")
+            .filter((line) => typedRecord.test(line)).length
+        : 0;
+    const typedBefore = typedRecords();
     reset();
     expected = /deploy with SECRETGATE_[a-f0-9]{12,16} please/;
     await tui(true, async (send, screen) => {
@@ -576,10 +767,18 @@ async function fixture(agent) {
       assert.equal(goCount(), agent === "opencode" ? 0 : 1, "unexpected go count");
       pass(agent === "opencode" ? "typed in-place redaction" : "auto-go");
     });
+    // The typed prompt the host saved as typed is gone once the wrapper exits;
+    // its masked form takes its place.
     if (agent !== "claude-code") {
-      assert(readFileSync(history, "utf8").includes(fake), "known limitation: typed secret remains in local prompt history");
-      pass("known limitation: typed local history");
+      // First that the typed record is there (Codex and OpenCode save it before
+      // any hook runs), masked in place; only then does the raw token's
+      // absence say anything. Claude Code saves only what its hook let
+      // through: the masked resend.
+      await waitFor(() => typedRecords() > typedBefore, "typed record masked in local history", 10_000).catch(() => {});
+      assert(typedRecords() > typedBefore, "typed prompt record missing from local history, or not masked in place");
     }
+    noRawOnDisk("typed prompt");
+    pass("typed secret absent from local history and transcripts");
     if (agent === "claude-code") {
       reset();
       await tui(true, async (send, screen) => {
@@ -610,6 +809,8 @@ async function fixture(agent) {
       });
       reset();
       await tui(true, async (send, screen) => {
+        // The unwrapped `claude -p` above left its own blocked prompt pending.
+        const pendingBefore = new Set(existsSync(join(state, "pending")) ? readdirSync(join(state, "pending")) : []);
         for (const char of "deploy with " + fake + " please") {
           send(char);
           await pause(20);
@@ -628,7 +829,7 @@ async function fixture(agent) {
         assert.equal(goCount(), 0);
         check(); // Surface any raw-request failure, even if it was rejected.
         assert.match(screen(), /second\s*line/i);
-        const pending = readdirSync(join(state, "pending"));
+        const pending = readdirSync(join(state, "pending")).filter((name) => !pendingBefore.has(name));
         assert.equal(pending.length, 1);
         const copy = JSON.parse(readFileSync(join(state, "pending", pending[0]), "utf8")).masked;
         assert.match(copy, /deploy with SECRETGATE_[a-f0-9]{12,16} please\nsecond line/);
