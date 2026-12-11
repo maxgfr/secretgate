@@ -15831,6 +15831,44 @@ function pickSecret(match, secretGroup) {
   const [s, e] = indices[0];
   return { secret: match[0], start: s, end: e };
 }
+var GATE_MIN_TEXT = 256;
+var GATE_BITS = 16;
+var gateSeen = new Uint32Array(1 << GATE_BITS);
+var gateGeneration = 0;
+var trigram = (a, b, c) => (Math.imul(a, 2654435761) ^ Math.imul(b, 2246822507) ^ Math.imul(c, 3266489909)) >>> 32 - GATE_BITS;
+var keywordTrigrams = /* @__PURE__ */ new Map();
+function trigramsOf(keyword) {
+  let out = keywordTrigrams.get(keyword);
+  if (!out) {
+    out = new Uint32Array(Math.max(0, keyword.length - 2));
+    for (let i = 2; i < keyword.length; i++) out[i - 2] = trigram(keyword.charCodeAt(i - 2), keyword.charCodeAt(i - 1), keyword.charCodeAt(i));
+    keywordTrigrams.set(keyword, out);
+  }
+  return out;
+}
+function keywordGate(lower) {
+  if (lower.length < GATE_MIN_TEXT) return (k) => lower.includes(k);
+  if (++gateGeneration === 4294967295) {
+    gateSeen.fill(0);
+    gateGeneration = 1;
+  }
+  const generation = gateGeneration;
+  let a = lower.charCodeAt(0);
+  let b = lower.charCodeAt(1);
+  for (let i = 2; i < lower.length; i++) {
+    const c = lower.charCodeAt(i);
+    gateSeen[trigram(a, b, c)] = generation;
+    a = b;
+    b = c;
+  }
+  return (k) => {
+    if (generation === gateGeneration)
+      for (const h of trigramsOf(k)) {
+        if (gateSeen[h] !== generation) return false;
+      }
+    return lower.includes(k);
+  };
+}
 function scanRaw(text, cfg, deadline, merge = true) {
   if (text.length === 0) return [];
   const subject = blanked(text);
@@ -15838,11 +15876,12 @@ function scanRaw(text, cfg, deadline, merge = true) {
   const starts = lineStarts(text);
   const pragmaLines = cfg.pragmas === false ? /* @__PURE__ */ new Set() : pragmaAllowedLines(text);
   const findings = [];
+  const holds = keywordGate(lower);
   for (const rule of COMPILED) {
-    if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
     if (isDisabledRule(rule.id, cfg.allowlist)) continue;
     if (rule.scope && cfg.sourcePath && !rule.scope.test(cfg.sourcePath)) continue;
-    if (rule.keywords.length > 0 && !rule.keywords.some((k) => lower.includes(k))) continue;
+    if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
+    if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
     rule.re.lastIndex = 0;
     for (const match of subject.matchAll(rule.re)) {
       const { start, end } = pickSecret(match, rule.secretGroup);

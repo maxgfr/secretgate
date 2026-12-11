@@ -418,6 +418,11 @@ const COMPILED: CompiledRule[] = [
   ...BUILTIN_RULES,
 ];
 
+/** Every keyword a rule asks for (lowercase), once each. */
+export function ruleKeywords(): string[] {
+  return [...new Set(COMPILED.flatMap((r) => r.keywords))];
+}
+
 /** Every rule's pattern, for development tools that need what a match looked
  *  like (scripts/rule-candidates.mjs reads the capture groups). The product
  *  does not call it. */
@@ -525,6 +530,58 @@ function pickSecret(match: RegExpExecArray, secretGroup: number | undefined): { 
   return { secret: match[0], start: s, end: e };
 }
 
+// ---------------------------------------------------------------- keyword gate
+// A rule runs only on a text that holds one of its keywords. Asking
+// `includes` for each of some 250 keywords reads a long text 250 times, and
+// that was most of the time a large scan took (a session transcript). One
+// pass over the text first marks which three-character sequences it holds
+// (hashed into a table); a keyword with a sequence the text lacks cannot be
+// in it. A keyword that passes is still confirmed with `includes`: the answer
+// is always exactly `includes`'s, a hash collision costs a search, never a
+// verdict. A short text is searched directly.
+const GATE_MIN_TEXT = 256;
+const GATE_BITS = 16;
+const gateSeen = new Uint32Array(1 << GATE_BITS);
+let gateGeneration = 0;
+const trigram = (a: number, b: number, c: number): number =>
+  (Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b) ^ Math.imul(c, 0xc2b2ae35)) >>> (32 - GATE_BITS);
+const keywordTrigrams = new Map<string, Uint32Array>();
+function trigramsOf(keyword: string): Uint32Array {
+  let out = keywordTrigrams.get(keyword);
+  if (!out) {
+    out = new Uint32Array(Math.max(0, keyword.length - 2));
+    for (let i = 2; i < keyword.length; i++) out[i - 2] = trigram(keyword.charCodeAt(i - 2), keyword.charCodeAt(i - 1), keyword.charCodeAt(i));
+    keywordTrigrams.set(keyword, out);
+  }
+  return out;
+}
+
+/** Does `lower` hold `keyword`? Exactly `lower.includes(keyword)`, faster over many keywords. */
+export function keywordGate(lower: string): (keyword: string) => boolean {
+  if (lower.length < GATE_MIN_TEXT) return (k) => lower.includes(k);
+  if (++gateGeneration === 0xffffffff) {
+    gateSeen.fill(0);
+    gateGeneration = 1;
+  }
+  const generation = gateGeneration;
+  let a = lower.charCodeAt(0);
+  let b = lower.charCodeAt(1);
+  for (let i = 2; i < lower.length; i++) {
+    const c = lower.charCodeAt(i);
+    gateSeen[trigram(a, b, c)] = generation;
+    a = b;
+    b = c;
+  }
+  return (k) => {
+    // The table is this text's only until the next gate is built.
+    if (generation === gateGeneration)
+      for (const h of trigramsOf(k)) {
+        if (gateSeen[h] !== generation) return false;
+      }
+    return lower.includes(k);
+  };
+}
+
 // One pass of every rule over `text`. The path exemptions are scan's, and so
 // is the deadline: an absolute `performance.now()` time both passes share,
 // while the error still names the budget the caller asked for. With `merge`
@@ -545,16 +602,17 @@ function scanRaw(text: string, cfg: ScanConfig, deadline: number, merge = true):
   const starts = lineStarts(text);
   const pragmaLines = cfg.pragmas === false ? new Set<number>() : pragmaAllowedLines(text);
   const findings: Finding[] = [];
+  const holds = keywordGate(lower);
 
   for (const rule of COMPILED) {
-    // Check the wall-clock budget between rules (a single rule stays linear;
-    // the aggregate over all rules is the cost we bound).
-    if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs!);
     if (isDisabledRule(rule.id, cfg.allowlist)) continue;
     // Scoped rules apply only to matching files; without a path (prompts,
     // tool output) they still run — recall over precision.
     if (rule.scope && cfg.sourcePath && !rule.scope.test(cfg.sourcePath)) continue;
-    if (rule.keywords.length > 0 && !rule.keywords.some((k) => lower.includes(k))) continue;
+    if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
+    // Check the wall-clock budget before each rule that runs (a single rule
+    // stays linear; the aggregate over all rules is the cost we bound).
+    if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs!);
 
     rule.re.lastIndex = 0;
     for (const match of subject.matchAll(rule.re)) {
