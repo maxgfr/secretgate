@@ -235,7 +235,11 @@ describe("Codex hooks", () => {
 });
 
 // The in-process pass runs in slices, after the hook returned: wait for it.
-async function settled(path: string, gone: string, ms = 5_000): Promise<string> {
+// A wait for completion, not a speed check: the deadline is generous so a slow
+// runner (macOS, coverage) does not fail it. Tests that call it run under SETTLE_TIMEOUT.
+const SETTLED_DEADLINE = 25_000;
+const SETTLE_TIMEOUT = 30_000;
+async function settled(path: string, gone: string, ms = SETTLED_DEADLINE): Promise<string> {
   const until = Date.now() + ms;
   while (readFileSync(path, "utf8").includes(gone) && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
   // And for the pass to let go of the lock.
@@ -244,43 +248,55 @@ async function settled(path: string, gone: string, ms = 5_000): Promise<string> 
 }
 
 describe("OpenCode plugin", () => {
-  it("masks prompt-history.jsonl shortly after the prompt hook, once the TUI has written", async () => {
-    const hooks = await openCodeHooks(dir);
-    vi.useFakeTimers();
-    const prompt = { text: `deploy with ${SECRET} please`, files: [] };
-    await hooks.prompt!({ sessionID: "oc1", prompt });
-    // The TUI appends its copy around the time the hook runs.
-    const path = seed("opencode");
-    expect(readFileSync(path, "utf8")).toContain(SECRET);
-    vi.runAllTimers();
-    vi.useRealTimers();
-    const out = await settled(path, SECRET);
-    expect(out).not.toContain(SECRET);
-    expect(JSON.parse(out).text).toBe(`deploy with ${"*".repeat(SECRET.length)} please`);
-  });
+  it(
+    "masks prompt-history.jsonl shortly after the prompt hook, once the TUI has written",
+    async () => {
+      const hooks = await openCodeHooks(dir);
+      vi.useFakeTimers();
+      const prompt = { text: `deploy with ${SECRET} please`, files: [] };
+      await hooks.prompt!({ sessionID: "oc1", prompt });
+      // The TUI appends its copy around the time the hook runs.
+      const path = seed("opencode");
+      expect(readFileSync(path, "utf8")).toContain(SECRET);
+      vi.runAllTimers();
+      vi.useRealTimers();
+      const out = await settled(path, SECRET);
+      expect(out).not.toContain(SECRET);
+      expect(JSON.parse(out).text).toBe(`deploy with ${"*".repeat(SECRET.length)} please`);
+    },
+    SETTLE_TIMEOUT,
+  );
 
-  it("masks on idle too, and not at all while paused or turned off", async () => {
-    const hooks = await openCodeHooks(dir);
-    const path = seed("opencode");
-    addPause({ scope: "session", target: "oc-paused", minutes: 60 });
-    await hooks["experimental.idle"]!({ sessionID: "oc-paused", background: [] });
-    expect(readFileSync(path, "utf8")).toContain(SECRET);
-    process.env.SECRETGATE_NO_HISTORY_SCRUB = "1";
-    await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
-    expect(readFileSync(path, "utf8")).toContain(SECRET);
-    delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
-    await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
-    expect(await settled(path, SECRET)).not.toContain(SECRET);
-  });
+  it(
+    "masks on idle too, and not at all while paused or turned off",
+    async () => {
+      const hooks = await openCodeHooks(dir);
+      const path = seed("opencode");
+      addPause({ scope: "session", target: "oc-paused", minutes: 60 });
+      await hooks["experimental.idle"]!({ sessionID: "oc-paused", background: [] });
+      expect(readFileSync(path, "utf8")).toContain(SECRET);
+      process.env.SECRETGATE_NO_HISTORY_SCRUB = "1";
+      await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
+      expect(readFileSync(path, "utf8")).toContain(SECRET);
+      delete process.env.SECRETGATE_NO_HISTORY_SCRUB;
+      await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
+      expect(await settled(path, SECRET)).not.toContain(SECRET);
+    },
+    SETTLE_TIMEOUT,
+  );
 
-  it("masks the prompt stash as well", async () => {
-    const hooks = await openCodeHooks(dir);
-    const stash = historyFiles("opencode")[1]!;
-    mkdirSync(join(stash, ".."), { recursive: true });
-    writeFileSync(stash, `${JSON.stringify({ text: `draft ${SECRET}`, files: [] })}\n`);
-    await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
-    expect(await settled(stash, SECRET)).not.toContain(SECRET);
-  });
+  it(
+    "masks the prompt stash as well",
+    async () => {
+      const hooks = await openCodeHooks(dir);
+      const stash = historyFiles("opencode")[1]!;
+      mkdirSync(join(stash, ".."), { recursive: true });
+      writeFileSync(stash, `${JSON.stringify({ text: `draft ${SECRET}`, files: [] })}\n`);
+      await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
+      expect(await settled(stash, SECRET)).not.toContain(SECRET);
+    },
+    SETTLE_TIMEOUT,
+  );
 
   // The installed copy, with a scrubber baked in that cannot run: the program
   // or its bundle moved away, or a file that is not executable.
@@ -312,7 +328,7 @@ describe("OpenCode plugin", () => {
       // Masked, and the in-process pass done with its lock: nothing of it runs on into the next test.
       expect(await settled(path, SECRET)).not.toContain(SECRET);
     },
-    10_000,
+    SETTLE_TIMEOUT,
   );
 
   it.skipIf(!existsSync(BUNDLE))(
@@ -553,14 +569,18 @@ describe("a project's allowlist never reaches the history", () => {
     expect(readFileSync(stash, "utf8")).not.toContain(SECRET);
   });
 
-  it("plugin: OpenCode opened on that project", async () => {
-    const hooks = await openCodeHooks(project);
-    const stash = historyFiles("opencode")[1]!;
-    mkdirSync(join(stash, ".."), { recursive: true });
-    writeFileSync(stash, `${JSON.stringify({ input: `deploy with ${SECRET}`, parts: [] })}\n`);
-    await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
-    expect(await settled(stash, SECRET)).not.toContain(SECRET);
-  });
+  it(
+    "plugin: OpenCode opened on that project",
+    async () => {
+      const hooks = await openCodeHooks(project);
+      const stash = historyFiles("opencode")[1]!;
+      mkdirSync(join(stash, ".."), { recursive: true });
+      writeFileSync(stash, `${JSON.stringify({ input: `deploy with ${SECRET}`, parts: [] })}\n`);
+      await hooks["experimental.idle"]!({ sessionID: "oc1", background: [] });
+      expect(await settled(stash, SECRET)).not.toContain(SECRET);
+    },
+    SETTLE_TIMEOUT,
+  );
 
   it("the review's sequence: a pass from the project, then passes from another one, leave nothing raw", () => {
     const other = join(dir, "project-b");

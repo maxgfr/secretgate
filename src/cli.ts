@@ -1311,7 +1311,10 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
       const shell = ["/bin/bash", "/usr/bin/bash", "/bin/zsh"].find((p) => existsSync(p));
       if (!shell) bashOk = true;
       else {
-        const ran = spawnSync(shell, ["-c", wrappedCommand], { cwd: tmpHome, env, encoding: "utf8", timeout: 30_000 });
+        // The wrapper needs mktemp/mkfifo and the command cat: with a bare PATH (the
+        // standalone binary run with no system dirs on it) the wrapper cannot mask.
+        const shellEnv = { ...env, PATH: `${env.PATH ? `${env.PATH}:` : ""}/usr/bin:/bin:/usr/sbin:/sbin` };
+        const ran = spawnSync(shell, ["-c", wrappedCommand], { cwd: tmpHome, env: shellEnv, encoding: "utf8", timeout: 30_000 });
         const shown = `${ran.stdout}${ran.stderr}`;
         bashOk = ran.status === 3 && ran.stdout.includes("SECRETGATE_") && !shown.includes(fake) && !shown.includes(VERIFY_ENV_VALUE);
       }

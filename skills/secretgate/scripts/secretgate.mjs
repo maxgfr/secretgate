@@ -26991,7 +26991,8 @@ TOKEN=${fake}` }]
       const shell = ["/bin/bash", "/usr/bin/bash", "/bin/zsh"].find((p) => existsSync19(p));
       if (!shell) bashOk = true;
       else {
-        const ran = spawnSync3(shell, ["-c", wrappedCommand], { cwd: tmpHome, env: env2, encoding: "utf8", timeout: 3e4 });
+        const shellEnv = { ...env2, PATH: `${env2.PATH ? `${env2.PATH}:` : ""}/usr/bin:/bin:/usr/sbin:/sbin` };
+        const ran = spawnSync3(shell, ["-c", wrappedCommand], { cwd: tmpHome, env: shellEnv, encoding: "utf8", timeout: 3e4 });
         const shown = `${ran.stdout}${ran.stderr}`;
         bashOk = ran.status === 3 && ran.stdout.includes("SECRETGATE_") && !shown.includes(fake) && !shown.includes(VERIFY_ENV_VALUE);
       }
