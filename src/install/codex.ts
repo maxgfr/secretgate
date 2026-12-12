@@ -242,7 +242,16 @@ function hasHandlers(hooks: HooksRoot["hooks"] | undefined): boolean {
   );
 }
 
-export function uninstallCodex({ codexDir }: { codexDir: string }): { hooks: EditReport; configChanged: boolean } {
+/**
+ * Take secretgate out of Codex. `dryRun`: write nothing; `config` and
+ * `hooksRoot` are what config.toml and hooks.json would hold afterwards.
+ */
+export function uninstallCodex({ codexDir, dryRun = false }: { codexDir: string; dryRun?: boolean }): {
+  hooks: EditReport;
+  configChanged: boolean;
+  config?: string;
+  hooksRoot?: Record<string, any>;
+} {
   const within = codexTree(codexDir);
   const hooksPath = existsSync(codexDir) ? join(realpathSync(codexDir), "hooks.json") : resolve(codexDir, "hooks.json");
   const hooksExist = existsSync(hooksPath);
@@ -284,8 +293,13 @@ export function uninstallCodex({ codexDir }: { codexDir: string }): { hooks: Edi
     assertSafeTomlEdit(current, next, [...trustKeys, ...moves.keys(), ...moves.values(), ...stale]);
   }
 
-  const hooksReport: EditReport = hooksExist ? editJsonFile(hooksPath, unwire, { within }) : { path: hooksPath, changed: false };
   const configChanged = current !== undefined && next !== current;
+  if (dryRun) {
+    assertWithin(hooksPath, within);
+    const changed = hooksExist && JSON.stringify(planned) !== JSON.stringify(readHooksRoot(hooksPath));
+    return { hooks: { path: hooksPath, changed }, configChanged, config: next, ...(hooksExist ? { hooksRoot: planned } : {}) };
+  }
+  const hooksReport: EditReport = hooksExist ? editJsonFile(hooksPath, unwire, { within }) : { path: hooksPath, changed: false };
   if (configChanged) writeTextWithBackup(configPath, next!);
-  return { hooks: hooksReport, configChanged };
+  return { hooks: hooksReport, configChanged, config: next, ...(hooksExist ? { hooksRoot: planned } : {}) };
 }

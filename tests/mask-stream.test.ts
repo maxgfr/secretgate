@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MASK_FAILED_NOTICE, MarkerFallbackVault, StreamMasker, UNRESTORABLE_MARKER, WITHHELD_STREAM_NOTICE } from "../src/mask-stream.js";
+import { MARKER_NOTICE, MASK_FAILED_NOTICE, MarkerFallbackVault, StreamMasker, UNRESTORABLE_MARKER, WITHHELD_STREAM_NOTICE } from "../src/mask-stream.js";
+import { knownSensitiveValues } from "../src/redact.js";
 import { WINDOW_CHARS, WINDOW_OVERLAP } from "../src/redact.js";
 import { Vault } from "../src/vault/vault.js";
 import { FAKE } from "./fixtures/fake-tokens.js";
@@ -49,14 +50,16 @@ describe("StreamMasker", () => {
     expect(out()).toMatch(/^one\ntwo SECRETGATE_[0-9a-f]{12,16}\n$/);
   });
 
-  it("writes a full window without waiting, never cutting a secret at its edge", () => {
+  it("writes a full window without waiting, never cutting a secret (nor the text a rule needs before it) at its edge", () => {
     const { m, out } = masker();
     // The window is cut WINDOW_OVERLAP before its end: 10 characters into the secret here.
     const filler = "x".repeat(WINDOW_CHARS - 10);
     const tail = "y".repeat(WINDOW_OVERLAP - (PAT.length - 9));
     m.push(`${filler} ${PAT} `);
     m.push(tail);
-    expect(out()).toBe(`${filler} `);
+    // Cut before the secret and the keyword context before it: part of the filler.
+    expect(out().length).toBeGreaterThan(WINDOW_CHARS / 2);
+    expect(filler.startsWith(out())).toBe(true);
     m.flush();
     expect(out().match(PLACEHOLDER)).toHaveLength(1);
     expect(out().replace(PLACEHOLDER, "P")).toBe(`${filler} P ${tail}`);
@@ -149,5 +152,48 @@ describe("StreamMasker", () => {
     m.push(`a ${PAT}\n`);
     m.flush();
     expect(out()).toBe(`a ${UNRESTORABLE_MARKER}\n`);
+    // Once the output ends, it says so, once.
+    m.end();
+    m.end();
+    expect(out()).toBe(`a ${UNRESTORABLE_MARKER}\n\n${MARKER_NOTICE}\n`);
+  });
+
+  it("adds no note when every value went to the vault", () => {
+    const { m, out } = masker("rules", new MarkerFallbackVault());
+    m.push(`a ${PAT}\n`);
+    m.end();
+    expect(out()).toMatch(/^a SECRETGATE_[0-9a-f]{12,16}\n$/);
+  });
+
+  it("masks a value sensitive mode recorded before wherever it shows up, by its placeholder", () => {
+    const vault = new Vault();
+    const placeholder = vault.recordSecret("hunter2prod", "sensitive-file", "test");
+    vault.recordSecret("localhost", "sensitive-file", "test");
+    let out = "";
+    const m = new StreamMasker({ vault, known: knownSensitiveValues(vault), source: "test", write: (t) => (out += t) });
+    m.push("+  password: hunter2prod\n+  host: localhost\n");
+    m.end();
+    expect(out).toBe(`+  password: ${placeholder}\n+  host: localhost\n`);
+  });
+});
+
+describe("StreamMasker: a long line cut between a keyword and its value", () => {
+  // One line longer than a window, as `curl` of a JSON API prints it: the
+  // window's cut falls just before, in or after the keyword the rule needs.
+  const SECRET = "Zx9Qw8Er7Ty6Ui5OpAs3Df4Gh";
+  it.each([-300, -40, -24, -18, -10, -5, -1, 0, 1, 5, 9, 10, 20])("masks the value when the cut is %i characters from it", (offset) => {
+    const { m, out } = masker();
+    const total = WINDOW_CHARS + WINDOW_OVERLAP + 100;
+    // The first cut of a single push is WINDOW_OVERLAP before its end (no line break to move it to).
+    const valueAt = total - WINDOW_OVERLAP - offset;
+    const key = '"client_secret": "';
+    const head = `{"pad": "${"lorem ipsum ".repeat(Math.ceil(valueAt / 12))}`.slice(0, valueAt - key.length - 3);
+    const line = `${head}", ${key}${SECRET}", "tail": "${"z".repeat(total)}`.slice(0, total);
+    expect(line.indexOf(SECRET)).toBe(valueAt);
+    m.push(line);
+    m.push('"}\n');
+    m.flush(false, true);
+    expect(out()).not.toContain(SECRET);
+    expect(out()).toContain(key);
   });
 });

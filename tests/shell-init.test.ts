@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,6 +92,38 @@ describe("shell wrappers", () => {
         { env: { ...process.env, PATH: join(home, "bin") }, encoding: "utf8" },
       );
       expect(actual).toBe("<run>\n<--env>\n<MODE=dev>\n<-->\n<claudfeine>\n<--flag>\n<two words>\n<hello world>\n<run>\n<-->\n<codex>\n<test>\n");
+    });
+  }
+
+  for (const shell of ["bash", "zsh"] as const) {
+    const executable = findTrustedExecutable(shell);
+    it.skipIf(!executable)(`${shell} wrappers run the command itself once secretgate's program is gone (a shell open across a purge)`, async () => {
+      const { io, text } = capture();
+      expect(await run(["shell-init", shell], io)).toBe(0);
+      writeFileSync(join(home, "bin", "claudfeine"), '#!/bin/sh\nprintf "[%s]" "$MODE" "$@"; echo\n', { mode: 0o755 });
+      writeFileSync(join(home, "bin", "codex"), '#!/bin/sh\nprintf "(%s)" "$@"; echo\n', { mode: 0o755 });
+      const script = join(home, "wrappers");
+      writeFileSync(script, text());
+      const r = spawnSync(
+        executable!,
+        [
+          "-c",
+          `
+      ${shell === "bash" ? "shopt -s expand_aliases" : ""}
+      alias claude='MODE=dev claudfeine --flag "two words"'
+      source "$1"
+      rm -f "$2"
+      claude "hello world"
+      codex test; echo "status $?"
+    `,
+          shell,
+          script,
+          pinned,
+        ],
+        { env: { ...process.env, PATH: `${join(home, "bin")}:/bin:/usr/bin` }, encoding: "utf8" },
+      );
+      expect(r.stdout).toBe("[dev][--flag][two words][hello world]\n(test)\nstatus 0\n");
+      expect(r.stderr).toContain("secretgate is no longer installed: running the command without it");
     });
   }
 

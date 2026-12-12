@@ -20,11 +20,13 @@ import { childInvocation, type Invocation } from "../self.js";
 //     the masker's `done` (all the command printed is out), at most 10 s: a
 //     job the command left in the background may hold the output open, and
 //     its later output is still masked as it comes.
+//   - The masker unlinks the FIFOs and removes their directory as soon as
+//     it holds them all open (so does the shell, when the masker does not
+//     start): nothing is left behind, whatever happens next.
 //   - A command that ends the shell itself (`exit 3`, `… || exit 1`) runs
 //     the same teardown from an EXIT trap: all it printed is out before the
-//     shell is gone, and the temp directory goes. The trap does nothing once
-//     the teardown ran. A command that sets its own EXIT trap replaces it;
-//     the masker then removes its directory itself when the output ends.
+//     shell is gone. The trap does nothing once the teardown ran. A command
+//     that sets its own EXIT trap replaces it.
 //   - The command runs in a `{ …; }` group (the current shell: `cd` and
 //     `export` still carry over) with the saved stdout and stderr (fds 8 and
 //     9) closed, so nothing it starts can write around the masker.
@@ -32,10 +34,12 @@ import { childInvocation, type Invocation } from "../self.js";
 // The wrapper itself has no backslash (Claude Code refuses a rewrite that
 // doubles them) and keeps the command's text as it is. A command whose end
 // cannot be told for sure — an unclosed quote, substitution or heredoc, a
-// trailing `&&` or `|` — is left alone, as is one that uses fds 6 to 9 (by a
-// redirection, or by name: `/dev/fd/8`, `/proc/self/fd/9`), and one that
-// replaces the shell with `exec <program>` (its output would come after the
-// shell is gone).
+// trailing `&&` or `|` — is left alone, as is one that uses fds 6 and up (by a
+// redirection, or by name: `/dev/fd/8`, `/proc/self/fd/9`), duplicates onto
+// an fd it does not name plainly (`>&$fd`), and one that replaces the shell
+// with `exec <program>` (its output would come after the shell is gone). A
+// command that sets `-u` or `-x` keeps working: the wrapper never unsets the
+// variables it reads, and traces none of its lines.
 
 let override: Invocation | undefined;
 
@@ -50,27 +54,63 @@ export function maskerInvocation(): Invocation {
 }
 
 /** Shell-quote an invocation: single quotes only, undefined for a word that holds one. */
-export function maskerCommand(inv: Invocation, mode: "rules" | "sensitive" | "withhold" = "rules"): string | undefined {
-  const words = [inv.file, ...inv.args, "mask-stream", ...(mode === "rules" ? [] : [`--${mode}`])];
+export function maskerCommand(inv: Invocation, mode: "rules" | "sensitive" | "withhold" = "rules", values?: readonly string[]): string | undefined {
+  // `values`: placeholders of a loaded file's values, masked too (see mask-stream).
+  if (values?.some((v) => !/^SECRETGATE_[0-9a-f]{12,16}$/.test(v))) return undefined;
+  const words = [inv.file, ...inv.args, "mask-stream", ...(mode === "rules" ? [] : [`--${mode}`]), ...(values?.length ? ["--values", values.join(",")] : [])];
   if (words.some((w) => w.includes("'") || w.includes("\n") || w.includes("\u0000"))) return undefined;
-  return words.map((w) => (/^[A-Za-z0-9_./:=+-]+$/.test(w) ? w : `'${w}'`)).join(" ");
+  return words.map((w) => (/^[A-Za-z0-9_./:=+,-]+$/.test(w) ? w : `'${w}'`)).join(" ");
 }
+
+// What the wrapper runs, as commands: a permission rule that names one of
+// them (Claude Code checks its deny and ask rules against the rewritten
+// command, even in bypassPermissions mode) is what makes a call unwrappable
+// (see claude-code.ts). Kept small on purpose: no `rm` (the masker removes
+// its own directory), no brace or quote the host's checks could read as an
+// obfuscated expansion (`"${…}"`, `'{`).
+export const WRAPPER_COMMANDS = [
+  "mktemp",
+  "mkfifo",
+  "unlink",
+  "rmdir",
+  "exec",
+  "read",
+  "echo",
+  "trap",
+  "set",
+  "unset",
+  "true",
+  "exit",
+  "case",
+  "if",
+  "for",
+  "[",
+];
+
+// The wrapper's directory and FIFOs, when the masker did not take them over:
+// unlinked one by one (the masker unlinks them itself as soon as it has them open).
+const CLEAN = `if [ -n "$__sg_d" ]; then for __sg_f in o e c a; do unlink "$__sg_d/$__sg_f" || true; done; rmdir "$__sg_d" || true; fi 2>/dev/null`;
 
 // The teardown when the command ends the shell: fds 8 and 9 may be closed
 // there (the group closes them), so stdout and stderr go nowhere instead.
-const EXIT_TRAP = `if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; read -t 10 -u 7 __sg_x || true; rm -rf "$__sg_d"; __sg_d=; fi`;
+// The wrapper's own lines are not traced (`set -x`); its variables are never
+// unset, only emptied, so a command that set `-u` reads them all the same.
+// (The leading space keeps a quote off the brace.)
+const EXIT_TRAP = ` { set +x; } 2>/dev/null; if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; read -t 10 -u 7 __sg_x || true; __sg_d=; fi`;
 
 const SETUP = (masker: string): string =>
   [
-    `__sg_d=$(mktemp -d "\${TMPDIR:-/tmp}/secretgate-mask.XXXXXX" 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a" || { [ -z "$__sg_d" ] || rm -rf "$__sg_d"; __sg_d=; }`,
-    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d"; echo fail >&7 ) </dev/null >&8 2>&9 & ); __sg_x=; read -t 10 -u 7 __sg_x || true; if [ "$__sg_x" != ready ]; then exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; rm -rf "$__sg_d"; __sg_d=; else trap '${EXIT_TRAP}' EXIT; fi; fi`,
+    `if __sg_d=$(mktemp -d -t secretgate-mask.XXXXXX 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a"; then :; else ${CLEAN}; __sg_d=; fi`,
+    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d"; echo fail >&7 ) </dev/null >&8 2>&9 & ); __sg_x=; read -t 10 -u 7 __sg_x || true; if [ "$__sg_x" != ready ]; then exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=; else trap '${EXIT_TRAP}' EXIT; fi; fi`,
   ].join("\n");
 
+// After the command: its status kept, tracing (`set -x`) off for the
+// wrapper's own lines and back on after them, untraced.
 const TEARDOWN = [
-  "__sg_rc=$?",
-  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; read -t 10 -u 7 __sg_x || true; exec 6>&- 7<&-; rm -rf "$__sg_d"; fi`,
-  "unset __sg_d __sg_x",
-  "(exit $__sg_rc)",
+  "{ __sg_rc=$?; __sg_xt=; case $- in *x*) __sg_xt=1; set +x;; esac; } 2>/dev/null",
+  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; read -t 10 -u 7 __sg_x || true; exec 6>&- 7<&-; fi`,
+  "__sg_d=; unset __sg_x __sg_f",
+  `if [ -n "$__sg_xt" ]; then unset __sg_xt; { set -x; (exit $__sg_rc); } 2>/dev/null; else unset __sg_xt; (exit $__sg_rc); fi`,
 ].join("\n");
 
 /**
@@ -85,14 +125,19 @@ export function wrapBashCommand(command: string, masker: string): string | undef
 
 /** Already wrapped (a second hook, a resent call): never wrapped twice. */
 export function isWrapped(command: string): boolean {
-  return command.startsWith("__sg_d=$(mktemp -d ");
+  // (And the form secretgate <= 1.12 wrote.)
+  return command.startsWith("if __sg_d=$(mktemp -d ") || command.startsWith("__sg_d=$(mktemp -d ");
 }
 
 // ── What can be wrapped ──────────────────────────────────────────────────────
 
 // fds the wrapper uses; a command that redirects them itself, or names them
-// (or the copies a shell saves them to, from fd 10 on), is left alone.
-const OWN_FDS = /(?:^|[^\w$])[6-9](?:<>|>>|>&|<&|>|<)|[<>]&[6-9](?![\w])|\/dev\/fd\/(?:[6-9]|\d{2,})(?!\d)|\/proc\/[^/\s]*\/fd(?:\/|\b)/;
+// (or the copies a shell saves them to, from fd 10 on: bash keeps the closed
+// fds 8 and 9 at 10 and 11 while the group runs), is left alone. So is a
+// duplication onto any fd but 0 to 5 or `-` (`>&10`, `>&$fd`, `>& file`):
+// what it names cannot be told.
+const OWN_FDS =
+  /(?:^|[^\w$])(?:[6-9]|\d{2,})(?:<>|>>|>&|<&|>|<)|[<>]&(?![0-5](?=$|[\s;&|<>()])|-(?=$|[\s;&|<>()]))|\/dev\/fd\/(?:[6-9]|\d{2,})(?!\d)|\/proc\/[^/\s]*\/fd(?:\/|\b)/;
 // `exec <program>`: the shell is replaced, and its output comes after it is gone.
 const EXEC_PROGRAM = /(?:^|[;&|(){}\n]|\b(?:then|else|do))[ \t]*exec[ \t]+(?!-*[ \t]*(?:\d*[<>]|$|[;&|\n]))/;
 

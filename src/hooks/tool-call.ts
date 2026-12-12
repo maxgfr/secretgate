@@ -22,7 +22,8 @@ export interface NormalizedToolCall {
   content?: boolean;
 }
 
-const SHELL = new Set(["bash", "shell", "exec", "exec_command", "local_shell", "localshell", "run_command", "container.exec", "unified_exec"]);
+// Claude Code's Monitor runs a shell command too (its `command`; a `ws` watch has none).
+const SHELL = new Set(["bash", "shell", "exec", "exec_command", "local_shell", "localshell", "run_command", "container.exec", "unified_exec", "monitor"]);
 const READ = new Set(["read", "read_file", "view", "open_file", "notebookread", "cat"]);
 const WRITE = new Set(["write", "write_file", "create_file", "edit", "multiedit", "notebookedit", "str_replace", "str_replace_editor", "edit_file"]);
 const PATCH = new Set(["apply_patch", "patch"]);

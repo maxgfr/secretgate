@@ -126,6 +126,57 @@ describe("the unscannable Agent result incident", () => {
   });
 });
 
+// A subagent's completion as Claude Code 2.1.334 to 2.1.345 writes it: a
+// `<note>`, a free-text `<result>`, a `<usage>` with nested tags.
+const subagentNotification = (result: string, extra = "") =>
+  [
+    "<task-notification>",
+    "<task-id>a1e8aa241f1d5563b</task-id>",
+    "<tool-use-id>toolu_01XU5NMmduLn48TtmJ4cQfAu</tool-use-id>",
+    "<output-file>/private/tmp/claude-501/proj/c12f/tasks/a1e8aa241f1d5563b.output</output-file>",
+    "<status>completed</status>",
+    '<summary>Agent "Map the CI config" finished</summary>',
+    "<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>",
+    `<result>${result}</result>`,
+    "<usage><subagent_tokens>86294</subagent_tokens><tool_uses>27</tool_uses><duration_ms>149334</duration_ms></usage>",
+    ...(extra ? [extra] : []),
+    "</task-notification>",
+  ].join("\n");
+
+describe("real subagent notifications", () => {
+  const submit = (prompt: string, session = "sub") =>
+    handleClaudeCode("user-prompt-submit", JSON.stringify({ session_id: session, hook_event_name: "UserPromptSubmit", cwd: "/tmp", prompt }));
+
+  it.each([
+    ["note, result and usage", subagentNotification(`Found token ${FAKE.githubPat} in ci.yml`)],
+    ["a worktree", subagentNotification(`GITHUB_TOKEN=${FAKE.githubPat}`, "<worktree>/repo/.claude/worktrees/x</worktree>")],
+    ["workflow diagnostics", subagentNotification(`token ${FAKE.githubPat}`, "<diagnostics>step 3 retried</diagnostics>")],
+  ])("never holds back one with %s, and reports its secret", async (_label, prompt) => {
+    const r = await submit(prompt);
+    expect(r.stdout).not.toContain('"decision"');
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+    expect(JSON.parse(r.stdout).systemMessage).toContain("github-pat");
+  });
+
+  it("never holds back one past the scan deadline", async () => {
+    setScanDeadlineMs(0);
+    const r = await submit(subagentNotification(`${FAKE.githubPat}\n${"x".repeat(300_000)}`));
+    expect(r.stdout).not.toContain('"decision"');
+    expect(r.stdout).not.toContain(FAKE.githubPat);
+  });
+
+  it("a notification between a hold-back and its `go` keeps the masked copy", async () => {
+    const held = JSON.parse((await submit(`deploy with token ${FAKE.githubPat}`, "keep")).stdout);
+    expect(held.decision).toBe("block");
+    expect((await submit(notification("Background command finished"), "keep")).stdout).toBe("");
+    expect((await submit(subagentNotification("done"), "keep")).stdout).toBe("");
+    const go = JSON.parse((await submit("go", "keep")).stdout);
+    const context = go.hookSpecificOutput.additionalContext as string;
+    expect(context).toMatch(/deploy with token SECRETGATE_[0-9a-f]{12,16}/);
+    expect(context).not.toContain(FAKE.githubPat);
+  });
+});
+
 // The rule itself, over a corpus of every kind of event: no output ends a
 // turn, refuses or asks about a tool call; a prompt is held back only when
 // the user typed it and it carries a secret, or it mentions a file the host
@@ -329,8 +380,10 @@ describe("nothing is let through where a refusal used to stand", () => {
   afterEach(() => rmSync(proj, { recursive: true, force: true }));
   const ev = (fields: Record<string, unknown>) => JSON.stringify({ session_id: "nl", cwd: proj, transcript_path: join(home, "t.jsonl"), ...fields });
 
-  it("a sensitive shell read is masked in its own shell in every permission mode: a failed call gets no PostToolUse", async () => {
-    for (const permission_mode of [undefined, "default", "acceptEdits", "auto", "bypassPermissions"]) {
+  it("a sensitive shell read is masked in its own shell in bypassPermissions mode, and left as it is where a rewrite would ask", async () => {
+    // Claude Code checks its rules against a rewritten command: outside
+    // bypassPermissions it would ask, and deny in `claude -p` or dontAsk mode.
+    for (const permission_mode of [undefined, "default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions"]) {
       const r = await handleClaudeCode(
         "pre-tool-use",
         ev({
@@ -342,9 +395,23 @@ describe("nothing is let through where a refusal used to stand", () => {
         }),
       );
       const out = JSON.parse(r.stdout);
-      expect(out.hookSpecificOutput.updatedInput.command, String(permission_mode)).toContain("mask-stream --sensitive --wrap");
-      expect(out.hookSpecificOutput.permissionDecision).toBeUndefined();
+      expect(out.hookSpecificOutput?.permissionDecision).toBeUndefined();
+      if (permission_mode === "bypassPermissions")
+        expect(out.hookSpecificOutput.updatedInput.command, String(permission_mode)).toContain("mask-stream --sensitive --wrap");
+      else expect(out.hookSpecificOutput, String(permission_mode)).toBeUndefined();
+      expect(out.systemMessage).toContain(".env");
     }
+  });
+
+  it("an unwrapped sensitive read that fails is reported by PostToolBatch", async () => {
+    const call = { tool_name: "Bash", tool_use_id: "dontask", tool_input: { command: "cat .env missing.txt" } };
+    const pre = await handleClaudeCode("pre-tool-use", ev({ hook_event_name: "PreToolUse", permission_mode: "dontAsk", ...call }));
+    expect(JSON.parse(pre.stdout).hookSpecificOutput).toBeUndefined();
+    const r = await handleClaudeCode(
+      "post-tool-batch",
+      ev({ hook_event_name: "PostToolBatch", tool_calls: [{ ...call, tool_response: "Exit code 1\nDB_PASSWORD=postgres" }] }),
+    );
+    expect(JSON.parse(r.stdout).systemMessage).toMatch(/output of Bash \(from a sensitive file\) could not be masked: the call failed/);
   });
 
   it("a failed call whose decision no PostToolUse took is reported, never stopped", async () => {
@@ -385,6 +452,31 @@ describe("nothing is let through where a refusal used to stand", () => {
     );
     expect(read.stdout).not.toContain("postgres");
     expect(JSON.parse(read.stdout).hookSpecificOutput.updatedToolOutput.file.content).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12}/);
+  });
+
+  it("a shell read of a decided task's output file (tail …/tasks/<id>.output) is masked too", async () => {
+    const call = { tool_name: "Bash", tool_use_id: "bg2", tool_input: { command: "cat .env; sleep 300", run_in_background: true } };
+    await handleClaudeCode("pre-tool-use", ev({ hook_event_name: "PreToolUse", ...call, permission_mode: "default" }));
+    await handleClaudeCode(
+      "post-tool-use",
+      ev({
+        hook_event_name: "PostToolUse",
+        ...call,
+        tool_response: { stdout: "", stderr: "", interrupted: false, isImage: false, backgroundTaskId: "bgtask123" },
+      }),
+    );
+    const tail = { tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "tail -n 50 /private/tmp/claude-501/x/tasks/bgtask123.output" } };
+    const pre = JSON.parse((await handleClaudeCode("pre-tool-use", ev({ hook_event_name: "PreToolUse", ...tail, permission_mode: "default" }))).stdout);
+    expect(pre.systemMessage).toMatch(/sensitive/);
+    const r = await handleClaudeCode(
+      "post-tool-use",
+      ev({ hook_event_name: "PostToolUse", ...tail, tool_response: { stdout: "DB_PASSWORD=hunter2prod\n", stderr: "", interrupted: false, isImage: false } }),
+    );
+    expect(r.stdout).not.toContain("hunter2prod");
+    expect(JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput.stdout).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12}/);
+    // Another task's file carries nothing.
+    const other = { tool_name: "Bash", tool_use_id: "t2", tool_input: { command: "tail /private/tmp/claude-501/x/tasks/other9.output" } };
+    expect(JSON.parse((await handleClaudeCode("pre-tool-use", ev({ hook_event_name: "PreToolUse", ...other }))).stdout).systemMessage).toBeUndefined();
   });
 
   it("an oversized Write still has its placeholders restored, is announced, and its own report is not masked", async () => {

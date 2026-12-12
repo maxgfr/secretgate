@@ -219,6 +219,7 @@ const STATE_ENTRIES = [
   "salt",
   "bin",
   "decisions",
+  "sensitive-copies",
   "shell-rc.json",
   "pending",
   "run",

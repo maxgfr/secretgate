@@ -304,7 +304,7 @@ scenario("codex: reinstall after reordering prunes stale trust entries", (sb) =>
   check(keys.length === 1, `pre_tool_use trust keys: ${keys.join(", ")}`);
 });
 
-scenario("opencode: uninstall keeps comments and never half-uninstalls", (sb) => {
+scenario("opencode: uninstall keeps comments, and a broken config keeps no plugin loaded", (sb) => {
   const dir = sb.env.OPENCODE_CONFIG_DIR;
   mkdirSync(dir, { recursive: true });
   cli(sb, ["install", "--opencode"]);
@@ -314,11 +314,14 @@ scenario("opencode: uninstall keeps comments and never half-uninstalls", (sb) =>
   check(r.code === 0, `uninstall exited ${r.code}: ${r.stderr}`);
   const after = readFileSync(join(dir, "opencode.jsonc"), "utf8");
   check(after.includes("// my theme") && !after.includes("secretgate@") && after.includes('"other"'), `opencode.jsonc after uninstall: ${after}`);
-  // A broken config: nothing is removed, the plugin stays.
+  // A broken config that names the pin: left whole and reported, the plugin goes all the same.
   cli(sb, ["install", "--opencode"]);
-  writeFileSync(join(dir, "opencode.json"), '{ "plugin": [');
+  const broken = '{ "plugin": ["secretgate@1.0.0" ';
+  writeFileSync(join(dir, "opencode.json"), broken);
   const bad = cli(sb, ["uninstall", "--opencode"]);
-  check(bad.code !== 0 && existsSync(join(dir, "plugins", "secretgate.js")), "a failed uninstall removed the plugin anyway");
+  check(bad.code !== 0, "an uninstall that could not edit a config exited 0");
+  check(!existsSync(join(dir, "plugins", "secretgate.js")), "a broken config kept the plugin loaded");
+  check(readFileSync(join(dir, "opencode.json"), "utf8") === broken, "a broken config was rewritten");
 });
 
 scenario("claude-code: hooks run an absolute node and uninstall leaves no empty hooks", (sb) => {

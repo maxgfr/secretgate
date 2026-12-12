@@ -1,6 +1,13 @@
 import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
-import { disableHooksFeature, enableHooksFeature, removeHookTrust, removeProjectTables, upsertHookTrust } from "../../src/install/toml-touch.js";
+import {
+  disableHooksFeature,
+  enableHooksFeature,
+  removeHookTrust,
+  removeProjectTables,
+  unmarkHooksFeature,
+  upsertHookTrust,
+} from "../../src/install/toml-touch.js";
 
 describe("enableHooksFeature — targeted config.toml editing without a TOML parser", () => {
   it("creates a managed block when the file is empty/missing", () => {
@@ -93,6 +100,34 @@ command = "/usr/local/bin/node_repl"
     const r = disableHooksFeature("[features]\nhooks = true\n");
     expect(r.changed).toBe(false);
     expect(r.content).toContain("hooks = true");
+  });
+});
+
+describe("unmarkHooksFeature — a gate that stays loses secretgate's marks only", () => {
+  it("drops a managed block's markers, and keeps what is in it", () => {
+    const installed = enableHooksFeature('model = "o4"\n\n[plugins."x@y"]\nenabled = true\n').content;
+    const written = installed.replace("hooks = true\n", "hooks = true\nweb_search = true\n");
+    const r = unmarkHooksFeature(written);
+    expect(r.changed).toBe(true);
+    expect(r.enabled).toBe(true);
+    expect(r.content).not.toContain("secretgate");
+    expect(parseToml(r.content)).toEqual(parseToml(written));
+  });
+
+  it("drops the `# secretgate` comment of its line, dotted or in a table, and the inline table's mark", () => {
+    for (const config of ["[features]\nweb_search = true\n", "features.web_search = true\n", "features = { web_search = true }\n"]) {
+      const installed = enableHooksFeature(config).content;
+      expect(installed).toContain("# secretgate");
+      const r = unmarkHooksFeature(installed);
+      expect(r.content).not.toContain("secretgate");
+      expect(parseToml(r.content)).toEqual(parseToml(installed));
+      expect(r.enabled).toBe(true);
+    }
+  });
+
+  it("leaves a config without marks alone, and a user's comment", () => {
+    const config = "# secretgate is great\n[features]\nhooks = true # mine\n";
+    expect(unmarkHooksFeature(config)).toEqual({ content: config, changed: false, enabled: true });
   });
 });
 

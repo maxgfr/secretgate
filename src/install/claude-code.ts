@@ -253,7 +253,8 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion }
   return report;
 }
 
-export function uninstallClaudeCode({ settingsPath, root }: { settingsPath: string; root?: string }): EditReport {
+/** `dryRun`: the same reads and checks (parse, links), nothing written. */
+export function uninstallClaudeCode({ settingsPath, root, dryRun = false }: { settingsPath: string; root?: string; dryRun?: boolean }): EditReport {
   const { ownershipPath, within } = settingsTree(settingsPath, root);
   const recorded: string[] | undefined = existsSync(ownershipPath) ? (JSON.parse(readFileSync(ownershipPath, "utf8")).deny ?? []) : undefined;
   const report = editJsonFile(
@@ -274,8 +275,8 @@ export function uninstallClaudeCode({ settingsPath, root }: { settingsPath: stri
         if (Object.keys(s.permissions).length === 0) delete s.permissions;
       }
     },
-    { within },
+    { within, dryRun },
   );
-  if (existsSync(ownershipPath)) rmSync(ownershipPath);
+  if (!dryRun && existsSync(ownershipPath)) rmSync(ownershipPath);
   return report;
 }

@@ -647,6 +647,30 @@ export function disableHooksFeature(content: string, { markedOnly = false }: { m
   throw new TomlEditError("config.toml: too many secretgate feature entries to take out — remove them by hand");
 }
 
+/**
+ * Take secretgate's marks off a hooks feature gate that has to stay (plugins,
+ * foreign or inline hooks use it): its managed block's markers, the
+ * `# secretgate` comment on its line, its inline table mark. Every value
+ * stays as it is; `enabled`: the gate is still on afterwards.
+ */
+export function unmarkHooksFeature(content: string): TomlEdit & { enabled: boolean } {
+  const doc = scan(content);
+  const splices: Splice[] = [];
+  for (const c of doc.comments) {
+    const text = doc.text.slice(c.span.start, c.span.end).trim();
+    if (text === BLOCK_START || text === BLOCK_END) splices.push(removeLines(doc, c.line, c.line, false));
+  }
+  for (const st of doc.top) {
+    if (st.kind !== "keyval" || !st.comment) continue;
+    const mark = commentText(doc, st);
+    const ours =
+      (mark === OUR_COMMENT && samePath(st.path, FEATURE_HOOKS)) || (mark === INLINE_MARK && samePath(st.path, FEATURES) && st.value?.kind === "inline");
+    if (ours) splices.push({ start: st.span.end, end: st.comment.end, text: "" });
+  }
+  const out = splices.length > 0 ? apply(content, splices) : content;
+  return { content: out, changed: out !== content, enabled: hooksFeatureEnabled(out) };
+}
+
 // ---------------------------------------------------------------------------
 // Hook trust: hooks.state."<key>"
 // ---------------------------------------------------------------------------

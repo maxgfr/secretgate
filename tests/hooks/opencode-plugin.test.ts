@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import SecretgatePlugin from "../../src/adapters/opencode-plugin.js";
 import { setTrust } from "../../src/config.js";
 import { addPause, disableState, sessionForCwd } from "../../src/disable.js";
+import { recordSensitiveCopies } from "../../src/hooks/tool-decisions.js";
+import { canonical } from "../../src/paths.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { type OpenCodeHooks, openCodeHooks } from "../fixtures/opencode-context.js";
@@ -355,6 +357,20 @@ describe("OpenCode 2 events", () => {
     expect(prompt.text).toMatch(/TOKEN=SECRETGATE_[0-9a-f]{12,16}/);
   });
 
+  it("masks an attached copy of a sensitive file, and a value masked before wherever it is typed", async () => {
+    writeFileSync(join(home, "backup.txt"), "TOKEN=hunter2-value\nSMTP_PASS=plainwordsecret\n");
+    recordSensitiveCopies([canonical(join(home, "backup.txt"))]);
+    const prompt: any = { text: "what is in this?", files: [{ uri: `file://${home}/backup.txt`, mention: 7 }] };
+    await registered.prompt!({ sessionID: "v2k", prompt });
+    expect(prompt.files).toHaveLength(0);
+    expect(prompt.text).not.toContain("hunter2-value");
+    expect(prompt.text).not.toContain("plainwordsecret");
+    const placeholder = new Vault().recordSecret("Tr0ub4dorXq", "sensitive-file", "test");
+    const typed: any = { text: "login fails with Tr0ub4dorXq", files: [] };
+    await registered.prompt!({ sessionID: "v2k", prompt: typed });
+    expect(typed.text).toBe(`login fails with ${placeholder}`);
+  });
+
   it("drops a sensitive attachment it cannot read, with a note", async () => {
     mkdirSync(join(home, ".env.d"), { recursive: true });
     const prompt: any = { text: "please read this", files: [{ uri: `file://${home}/.env.d`, mention: 7 }] };
@@ -521,23 +537,19 @@ describe("OpenCode 2 events", () => {
     expect(result.metadata).toEqual({ exit: 0 });
   });
 
-  it("withholds a result it cannot redact (a storage error) with a notice the model reads, dropping the structured output", async () => {
-    // The vault cannot be written: a secret cannot be replaced by a placeholder.
+  it("masks a result with markers when the vault cannot be written, keeping its shape", async () => {
+    // The vault cannot be written: a secret cannot be replaced by a placeholder, only by a marker.
     mkdirSync(join(home, "vault.json"), { recursive: true });
     const big = `T=${FAKE.githubPat}`;
     const result: any = { output: { exit: 0, output: big }, content: [{ type: "text", text: big }], metadata: { exit: 0 } };
     await registered["execute.after"]!({ tool: "shell", sessionID: "v2e", status: "completed", input: { command: "cat big" }, result });
     expect(JSON.stringify(result).includes(FAKE.githubPat)).toBe(false);
-    expect(result.content).toEqual([{ type: "text", text: expect.stringMatching(/withheld/) }]);
-    expect(result.output).toEqual({});
-    expect(result.metadata).toEqual({});
-    // The structured output keeps its type; only a string output carries the notice.
+    expect(result.content).toEqual([{ type: "text", text: "T=[secretgate:masked]" }]);
+    expect(result.output).toEqual({ exit: 0, output: "T=[secretgate:masked]" });
+    expect(result.metadata).toEqual({ exit: 0 });
     const listing: any = { output: [{ path: big }], content: [{ type: "text", text: big }] };
     await registered["execute.after"]!({ tool: "glob", sessionID: "v2e", status: "completed", input: { pattern: "**/*" }, result: listing });
-    expect(listing.output).toEqual([]);
-    const text: any = { output: big, content: [{ type: "text", text: big }] };
-    await registered["execute.after"]!({ tool: "shell", sessionID: "v2e", status: "completed", input: { command: "cat big" }, result: text });
-    expect(text.output).toMatch(/withheld/);
+    expect(JSON.stringify(listing).includes(FAKE.githubPat)).toBe(false);
   });
 
   it("screens a text result that is not an object, replacing event.result (OpenCode takes it back)", async () => {
@@ -704,12 +716,12 @@ describe("never throws (OpenCode)", () => {
     for (const event of [undefined, null, 7, "text", {}]) await expect(oc.prompt!(event), String(event)).resolves.toBeUndefined();
   });
 
-  it("prompts: a vault that cannot be written withholds the text instead of refusing it", async () => {
+  it("prompts: a vault that cannot be written masks the text with markers instead of refusing it", async () => {
     mkdirSync(join(home, "vault.json"), { recursive: true });
     const prompt: any = { text: `deploy with ${FAKE.githubPat}`, files: [{ uri: `file://${join(proj, ".env")}` }] };
     await expect(oc.prompt!({ sessionID: "oc-never", prompt })).resolves.toBeUndefined();
     leaks(prompt, "broken vault");
-    expect(prompt.text).toContain("[secretgate withheld");
+    expect(prompt.text).toMatch(/^deploy with \[secretgate:masked\]/);
   });
 
   it("prompts: a session lookup that fails is a subsession, not a refusal", async () => {
@@ -863,5 +875,70 @@ describe("never throws (OpenCode)", () => {
       expect(returned, JSON.stringify(event)).toBeUndefined();
       expect(performance.now() - t0).toBeLessThan(1_000);
     }
+  });
+});
+
+describe("a vault that cannot be read (round-3 review)", () => {
+  // A vault from another machine, or a restored home: its key is not here.
+  beforeEach(() => {
+    writeFileSync(join(home, "vault.json"), JSON.stringify({ version: 2, ciphertext: Buffer.from("x".repeat(64)).toString("base64") }));
+  });
+
+  it("masks the prompt's secret with a marker, and keeps the request", async () => {
+    const text = `please refactor src/deploy.ts so the retry loop backs off exponentially; the key is ${FAKE.awsKeyId}`;
+    const out = (await sendPrompt(text)).text as string;
+    expect(out).not.toContain(FAKE.awsKeyId);
+    expect(out).toContain("[secretgate:masked]");
+    expect(out).toContain("please refactor src/deploy.ts so the retry loop backs off exponentially");
+  });
+
+  it("masks a tool output's secret with a marker, and keeps the rest of it", async () => {
+    const result = shellResult(`HOME=/home/me\nAWS_ACCESS_KEY_ID=${FAKE.awsKeyId}\nPATH=/usr/bin\n`);
+    await runAfter("shell", { command: "env" }, result);
+    expect(JSON.stringify(result)).not.toContain(FAKE.awsKeyId);
+    expect(result.content[0].text).toContain("[secretgate:masked]");
+    expect(result.content[0].text).toContain("HOME=/home/me");
+    expect(result.content[0].text).toContain("PATH=/usr/bin");
+  });
+});
+
+describe("sensitive copies (round-3 review)", () => {
+  const proj = () => {
+    const dir = realpathSync(mkdtempSync(join(home, "proj-")));
+    writeFileSync(join(dir, ".env"), "DB_PASSWORD=hunter2prod\n");
+    return dir;
+  };
+
+  it("a `cp .env notes.txt` keeps the copy masked when it is read later", async () => {
+    const dir = proj();
+    const local = await openCodeHooks(dir);
+    await local["execute.before"]!({ tool: "shell", sessionID: "oc1", id: "c1", input: { command: "cp .env notes.txt" } });
+    writeFileSync(join(dir, "notes.txt"), "DB_PASSWORD=hunter2prod\n");
+    const input = { filePath: join(dir, "notes.txt") };
+    await local["execute.before"]!({ tool: "read", sessionID: "oc1", id: "c2", input });
+    const result = shellResult("DB_PASSWORD=hunter2prod\n");
+    await local["execute.after"]!({ tool: "read", sessionID: "oc1", id: "c2", status: "completed", input, result });
+    expect(JSON.stringify(result)).not.toContain("hunter2prod");
+  });
+
+  it("a write that restores sensitive-mode placeholders makes its file a copy", async () => {
+    const dir = proj();
+    const local = await openCodeHooks(dir);
+    const env = { filePath: join(dir, ".env") };
+    await local["execute.before"]!({ tool: "read", sessionID: "oc1", id: "w0", input: env });
+    const read = shellResult("DB_PASSWORD=hunter2prod\n");
+    await local["execute.after"]!({ tool: "read", sessionID: "oc1", id: "w0", status: "completed", input: env, result: read });
+    const placeholder = /SECRETGATE_[0-9a-f]{12,16}/.exec(read.content[0].text)![0];
+    const write = { filePath: join(dir, "config.yml"), content: `password: ${placeholder}\n` };
+    await local["execute.before"]!({ tool: "write", sessionID: "oc1", id: "w1", input: write });
+    expect(write.content).toBe("password: hunter2prod\n");
+    writeFileSync(join(dir, "config.yml"), write.content);
+    // A plain-word value no known-value pass looks for: only the copy's tracking masks it.
+    const input = { filePath: join(dir, "config.yml") };
+    await local["execute.before"]!({ tool: "read", sessionID: "oc1", id: "w2", input });
+    const result = shellResult("password: hunter\n");
+    await local["execute.after"]!({ tool: "read", sessionID: "oc1", id: "w2", status: "completed", input, result });
+    expect(JSON.stringify(result)).not.toContain("hunter\\n");
+    expect(result.content[0].text).toMatch(/^password: SECRETGATE_/);
   });
 });

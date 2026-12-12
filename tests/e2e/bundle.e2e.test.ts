@@ -1,6 +1,6 @@
 import { Vault } from "../../src/vault/vault.js";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -175,6 +175,18 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     expect(r.stdout).toContain("secretgate installed; local checks passed");
     // and it never printed the raw fake token
     expect(r.stdout).not.toMatch(/ghp_[A-Za-z0-9]{36}/);
+  });
+
+  it("init's self-test sees the user's own deny rules, and the command's programs: NOT wrapped, named, not FAILED", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    env.CLAUDE_CONFIG_DIR = join(home, ".claude");
+    const settings = join(home, ".claude", "settings.json");
+    writeFileSync(settings, JSON.stringify({ permissions: { deny: ["Bash(cat:*)"] } }));
+    const r = await runBundle(["init", "--claude-code", "--no-shell"], undefined, home);
+    expect(r.stdout).toContain(`a Bash call is NOT wrapped: a deny/ask permission rule in ${realpathSync(settings)} could match`);
+    expect(r.stdout).not.toContain("Bash output masking FAILED");
+    expect(r.code).toBe(0);
   });
 
   it("init past the transcript threshold returns at once; a detached low-priority sweeper masks them, then says so in status", async () => {

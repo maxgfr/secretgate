@@ -4,6 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { savePendingPrompt, takePendingPrompt } from "../src/pending-prompt.js";
+import { setNestedCheck } from "../src/run/signal.js";
+
+// The runner's own process tree is no agent's: under a launcher that starts a
+// new process group (`timeout`), the hook would look like a nested headless
+// agent's and never signal the resend.
+setNestedCheck(() => false);
 
 vi.mock("node:fs", { spy: true });
 

@@ -92,7 +92,7 @@ const stableStringify = (v: unknown): string => JSON.stringify(canonicalize(v));
 export function editJsonFile(
   path: string,
   mutate: (obj: Record<string, any>) => void,
-  opts: { latestBackupOnly?: boolean; within?: string[] } = {},
+  opts: { latestBackupOnly?: boolean; within?: string[]; dryRun?: boolean } = {},
 ): EditReport {
   assertWithin(path, opts.within ?? [dirname(path)]);
   let original: string | undefined;
@@ -117,6 +117,8 @@ export function editJsonFile(
   if (stableStringify(obj) === stableStringify(mutated)) {
     return { path, changed: false };
   }
+  // Every check made, nothing written.
+  if (opts.dryRun) return { path, changed: true };
 
   let backupPath: string | undefined;
   if (original !== undefined) {

@@ -169,6 +169,22 @@ describe("uninstallCodex", () => {
     expect(toml).not.toContain("secretgate");
   });
 
+  it("a dry run writes nothing, and says what both files would hold", () => {
+    writeFileSync(join(dir, "config.toml"), 'model = "o4"\n');
+    installCodex({ codexDir: dir, command });
+    const hooks = readFileSync(join(dir, "hooks.json"), "utf8");
+    const config = readFileSync(join(dir, "config.toml"), "utf8");
+    const dry = uninstallCodex({ codexDir: dir, dryRun: true });
+    expect(readFileSync(join(dir, "hooks.json"), "utf8")).toBe(hooks);
+    expect(readFileSync(join(dir, "config.toml"), "utf8")).toBe(config);
+    expect(dry.hooks.changed).toBe(true);
+    expect(dry.configChanged).toBe(true);
+    const real = uninstallCodex({ codexDir: dir });
+    expect(dry.config).toBe(readFileSync(join(dir, "config.toml"), "utf8"));
+    expect(dry.hooksRoot).toEqual(JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8")));
+    expect(real.config).toBe(dry.config);
+  });
+
   it("keeps foreign hooks intact", () => {
     writeFileSync(join(dir, "hooks.json"), JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "/my/own.sh" }] }] } }));
     installCodex({ codexDir: dir, command });

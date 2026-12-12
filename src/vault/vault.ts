@@ -18,6 +18,8 @@ export interface VaultEntry {
   ruleId: string;
   firstSeen: string;
   sources: string[];
+  /** its placeholder was restored into a tool's input (a file the agent wrote) */
+  restored?: boolean;
 }
 
 export interface VaultListing {
@@ -40,7 +42,10 @@ export interface SecretRecord {
 }
 
 export function defaultVaultHome(): string {
-  return process.env.SECRETGATE_HOME ?? join(homedir(), ".secretgate");
+  // Set but empty (`export SECRETGATE_HOME=`, an empty CI variable) is unset:
+  // an empty home would be the current directory.
+  const home = process.env.SECRETGATE_HOME;
+  return home?.trim() ? home : join(homedir(), ".secretgate");
 }
 
 const LOCK_WAIT_MS = 3000;
@@ -84,6 +89,17 @@ function withLock<T>(lockPath: string, fn: () => T): T {
   }
 }
 
+/**
+ * Whether `uninstall --purge` is removing this home: it is gone and its
+ * tombstone (`<home>.uninstalling`) is fresh. Nothing may make it again
+ * meanwhile (a hook already started, a plugin loaded in a running OpenCode).
+ */
+export function homeBeingRemoved(home: string = defaultVaultHome()): boolean {
+  if (existsSync(home)) return false;
+  const tombstone = lstatSync(`${home.replace(/[\\/]+$/, "")}.uninstalling`, { throwIfNoEntry: false });
+  return tombstone !== undefined && Date.now() - tombstone.mtimeMs < TOMBSTONE_MAX_MS;
+}
+
 export class Vault {
   private readonly home: string;
   private readonly vaultPath: string;
@@ -98,10 +114,7 @@ export class Vault {
   // is there), a vault never makes it again: a plugin already loaded in a running
   // OpenCode, or a hook already started, would otherwise bring the home back.
   private ensureHome(): void {
-    if (!existsSync(this.home)) {
-      const tombstone = lstatSync(`${this.home.replace(/[\\/]+$/, "")}.uninstalling`, { throwIfNoEntry: false });
-      if (tombstone && Date.now() - tombstone.mtimeMs < TOMBSTONE_MAX_MS) throw new Error("secretgate is being uninstalled");
-    }
+    if (homeBeingRemoved(this.home)) throw new Error("secretgate is being uninstalled");
     mkdirSync(this.home, { recursive: true, mode: 0o700 });
   }
 
@@ -245,6 +258,45 @@ export class Vault {
    *  masks these in local files and must not hold the hooks back. */
   secrets(): Array<{ placeholder: string; secret: string }> {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+  }
+
+  /** The values recorded under one rule and their placeholders, from ONE read and without the lock. */
+  secretsOf(ruleId: string): Array<{ placeholder: string; secret: string }> {
+    return Object.entries(this.read().file.entries)
+      .filter(([, e]) => e.ruleId === ruleId)
+      .map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+  }
+
+  /** Every recorded value with its rule and whether it was ever restored, from ONE read and without the lock. */
+  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean }> {
+    return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
+      placeholder,
+      secret: e.secret,
+      ruleId: e.ruleId,
+      restored: e.restored === true,
+    }));
+  }
+
+  /** Mark these placeholders' values as restored into a tool's input; written only when one was not yet marked. */
+  markRestored(placeholders: Iterable<string>): void {
+    const wanted = [...new Set(placeholders)];
+    if (wanted.length === 0) return;
+    const { entries } = this.read().file;
+    if (wanted.every((p) => !Object.hasOwn(entries, p) || entries[p]?.restored === true)) return;
+    this.ensureHome();
+    withLock(`${this.vaultPath}.lock`, () => {
+      const { file, corrupt } = this.read();
+      if (corrupt) return;
+      let dirty = false;
+      for (const p of wanted) {
+        const entry = Object.hasOwn(file.entries, p) ? file.entries[p] : undefined;
+        if (entry && entry.restored !== true) {
+          entry.restored = true;
+          dirty = true;
+        }
+      }
+      if (dirty) this.write(file);
+    });
   }
 
   list(): VaultListing[] {

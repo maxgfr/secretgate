@@ -149,6 +149,30 @@ export function covers(dir: string, p: string): boolean {
   return a === b || b.startsWith(a.endsWith(sep) ? a : a + sep);
 }
 
+// Files the agent host loads into the model's context by itself, on every
+// session, through no tool call and no hook: instructions (CLAUDE.md,
+// AGENTS.md, at any level) and the Markdown in the hosts' own directories
+// (memory, rules, commands, agents, skills). A Claude Code worktree
+// (`.claude/worktrees/<name>`) is a checkout, not such a directory.
+const HOST_LOADED_NAMES = new Set(["claude.md", "claude.local.md", "agents.md", "agents.override.md"]);
+const HOST_DIRS = new Set([".claude", ".codex", ".opencode"]);
+const HOST_LOADED_EXT = /\.(?:md|mdc|markdown|txt)$/i;
+
+/** Does the host load this file into the model's context by itself (see above)? */
+export function hostLoadedFile(path: string, cwd = process.cwd()): boolean {
+  const abs = resolve(cwd, expandHome(path));
+  if (HOST_LOADED_NAMES.has(basename(abs).toLowerCase())) return true;
+  if (!HOST_LOADED_EXT.test(abs)) return false;
+  const segs = abs.split(/[\\/]/).map((s) => s.toLowerCase());
+  if (segs.some((s, i) => HOST_DIRS.has(s) && segs[i + 1] !== "worktrees")) return true;
+  const roots = [
+    process.env.CLAUDE_CONFIG_DIR?.trim(),
+    process.env.CODEX_HOME?.trim(),
+    join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "opencode"),
+  ];
+  return roots.some((r) => r && covers(resolve(r), abs));
+}
+
 // Globs above are rooted with `**/` so they match absolute and relative paths
 // alike. Every spelling of the path is checked: as written, lexically resolved
 // (`x/../.env`) and canonical (a symlink whose target is `.env`).
@@ -432,6 +456,39 @@ export function repositoryRoot(dir: string): string | undefined {
     if (exists(join(d, ".git"))) return d;
     if (dirname(d) === d) return undefined;
   }
+}
+
+/**
+ * Would a recursive reader of `dir` reach `file` (both canonical): below it,
+ * through no dot entry when it skips them, and through nothing a .gitignore
+ * of the repository leaves out when it honours them (rg and ag, inside a git
+ * repository only).
+ */
+export function walkReaches(dir: string, file: string, spec: Pick<WalkSpec, "hidden" | "ignore" | "include" | "exclude" | "excludeDir">): boolean {
+  const rel = relative(dir, file);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
+  const parts = rel.split(sep);
+  if (parts.includes(".git")) return false;
+  if (!spec.hidden && parts.some((p) => p.startsWith("."))) return false;
+  const name = parts[parts.length - 1]!;
+  if (parts.slice(0, -1).some((p) => spec.excludeDir.some((g) => pathMatchesGlob(p, g)))) return false;
+  if (spec.include.length > 0 && !spec.include.some((g) => pathMatchesGlob(name, g))) return false;
+  if (spec.exclude.some((g) => pathMatchesGlob(name, g))) return false;
+  const top = spec.ignore ? repositoryRoot(dir) : undefined;
+  if (top === undefined) return true;
+  let rules: IgnoreRule[] = [];
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    rules.unshift(...ignoreRules(d));
+    if (d === top || dirname(d) === d) break;
+  }
+  let at = dir;
+  for (let i = 0; i < parts.length; i++) {
+    at = join(at, parts[i]!);
+    const isDir = i < parts.length - 1;
+    if (ignoredBy(rules, at, isDir)) return false;
+    if (isDir) rules = [...rules, ...ignoreRules(at)];
+  }
+  return true;
 }
 
 /** A sensitive file a recursive reader of `dir` would reach, "overflow" past

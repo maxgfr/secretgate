@@ -140,9 +140,12 @@ exits non-zero, a tool error). secretgate never stops a turn for it. When a
 and the transcript is masked in the background. When only the **verifier**
 accepts something there, the value reaches the model as the tool printed it,
 and secretgate says so in a `systemMessage` ("It was NOT redacted. Check the
-value and rotate it if it is real"). In `bypassPermissions` mode a Bash call's
-output is masked in its own shell by `secretgate mask-stream`, with the rules
-only.
+value and rotate it if it is real"). In `bypassPermissions` mode (Codex:
+approval `never`), a Bash call that reads a sensitive or out-of-scope file, and
+a Monitor command, is masked in its own shell by `secretgate mask-stream` when
+no deny or ask rule secretgate can see could match the wrapper; the verifier
+does not run there. Every other failed call, plain Bash ones included, reaches
+the model as printed and is only reported.
 
 ## The rules stay the authority
 

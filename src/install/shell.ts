@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { rewriteFileAtomic, writeFileAtomic } from "../fs-atomic.js";
 import {
   currentContext,
@@ -108,9 +108,18 @@ export function shellInit(shell: Shell): string {
   }
   const inv = prefix(invocation);
   const run = inv + " run";
+  // Once the program is gone (`uninstall --purge`, a Homebrew upgrade), a
+  // shell already open still has the wrappers: they run the command itself.
+  const files = [invocation.file, ...invocation.args].filter((f) => isAbsolute(f));
+  const present = files.length > 0 ? files.map((f) => `[ -e ${quote(f)} ]`).join(" && ") : "true";
   const capture = shell === "zsh" ? `  _sg_target=\${aliases[$1]-}\n` : '  _sg_target=$(alias "$1" 2>/dev/null) || _sg_target=""\n';
   const functionCheck = shell === "zsh" ? "(( $+functions[$1] ))" : 'declare -F "$1" >/dev/null';
   return (
+    // The command as the wrapper would have run it (`--env A=b -- cmd args`), without secretgate.
+    "_secretgate_direct() {\n" +
+    "  printf 'secretgate is no longer installed: running the command without it (open a new shell to drop its wrapper)\\n' >&2\n" +
+    '  ( while [ "$1" = "--env" ]; do export "$2"; shift 2; done; [ "$1" = "--" ] && shift; command "$@" )\n' +
+    "}\n" +
     "_secretgate_wrap() {\n" +
     '  local _sg_target="" _sg_words=""\n' +
     '  command -v "$1" >/dev/null 2>&1 || return 0\n' +
@@ -128,8 +137,8 @@ export function shellInit(shell: Shell): string {
     // Only the fixed function name and individually quoted, parsed words
     // reach eval; the original alias text never does.
     '  eval "$1() { "' +
-    quote(run) +
-    ' " $_sg_words \\"\\$@\\"; }"\n' +
+    quote(`if ${present}; then ${run}`) +
+    ' " $_sg_words \\"\\$@\\"; else _secretgate_direct $_sg_words \\"\\$@\\"; fi; }"\n' +
     "}\n" +
     "_secretgate_wrap claude\n_secretgate_wrap codex\n_secretgate_wrap opencode\nunset -f _secretgate_wrap\n"
   );
@@ -266,9 +275,13 @@ export function installedRcPaths(): string[] {
   }
 }
 function recordRc(path: string, installed: boolean): void {
+  // No home, nothing to forget: never make one again to say so (an
+  // `uninstall --purge` may be removing it, or have removed it already).
+  const home = defaultVaultHome();
+  if (!existsSync(home) && (!installed || existsSync(`${home.replace(/[\\/]+$/, "")}.uninstalling`))) return;
   const paths = new Set(installedRcPaths());
   if (installed) paths.add(resolve(path));
   else paths.delete(resolve(path));
-  mkdirSync(defaultVaultHome(), { recursive: true, mode: 0o700 });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
   writeFileAtomic(rcState(), JSON.stringify([...paths]), 0o600);
 }

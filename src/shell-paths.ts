@@ -96,12 +96,17 @@ export interface PathRef {
   explicit: boolean;
   /** Came from a redirection (`< file`, `> file`), whatever the command. */
   redirect?: boolean;
+  /** A redirection that empties the file first (`>`, `>|`, `&>`; not `>>`). */
+  truncate?: boolean;
   /** The value of an option (`--env-file=.env`), not a positional argument. */
   fromOption?: boolean;
   /** A recursive read of this directory prints file content: how it walks. */
   walk?: WalkSpec;
   /** `ln`/`mv`/`cp` source: the second name the command gives it. */
   aliasTo?: string;
+  /** The top-level list element (a pipeline, a subshell and its redirects)
+   *  it belongs to, numbered in order: `a | b > x` is one, `a && b > x` two. */
+  group?: number;
 }
 
 export interface ShellAnalysis {
@@ -109,6 +114,8 @@ export interface ShellAnalysis {
   /** Every simple command, as argv after quote removal (DYN marks unknowns),
    *  including those run by substitutions. */
   commands: string[][];
+  /** The group (see PathRef.group) of each of `commands`. */
+  commandGroups: number[];
   /** Constructs whose effect cannot be known statically — each a short label. */
   dynamic: string[];
   /** A relative path could not be resolved because `cd` went somewhere unknown. */
@@ -1095,11 +1102,13 @@ interface Context {
   out: ShellAnalysis;
   /** `ln -s a b && cat b`: second names given to files, b → [a]. */
   aliases: Map<string, string[]>;
+  /** The current top-level list element (see PathRef.group). */
+  group: number;
 }
 
 /** Analyse a shell command (string, or Codex-style argv array). */
 export function analyzeShell(command: string | string[], opts: AnalyzeOptions): ShellAnalysis {
-  const out: ShellAnalysis = { refs: [], commands: [], dynamic: [], unknownCwd: false };
+  const out: ShellAnalysis = { refs: [], commands: [], commandGroups: [], dynamic: [], unknownCwd: false };
   if (Array.isArray(command)) {
     // Codex `shell` passes argv; `["bash","-lc","<script>"]` is the usual shape.
     const [bin, flag, script] = command;
@@ -1108,11 +1117,11 @@ export function analyzeShell(command: string | string[], opts: AnalyzeOptions): 
     }
     return analyzeShell(command.map(quoteArg).join(" "), opts);
   }
-  analyzeInto(command, [opts.cwd], { out, aliases: new Map() }, 0);
+  analyzeInto(command, [opts.cwd], { out, aliases: new Map(), group: 0 }, 0);
   out.dynamic = [...new Set(out.dynamic)];
   const seen = new Set<string>();
   out.refs = out.refs.filter((r) => {
-    const key = JSON.stringify([r.kind, r.path, r.command, r.raw, r.explicit, r.redirect, r.fromOption, r.aliasTo, r.walk !== undefined]);
+    const key = JSON.stringify([r.kind, r.path, r.command, r.raw, r.explicit, r.redirect, r.truncate, r.fromOption, r.aliasTo, r.walk !== undefined, r.group]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -1155,13 +1164,19 @@ function analyzeInto(command: string, cwds: Cwds, ctx: Context, depth: number, p
     }
     if (node.type === "op") {
       prevOp = node.op;
+      // A new top-level list element; a pipe, a subshell or a substitution stays in its own.
+      if (depth === 0 && stack.length === 0 && node.op !== "|") ctx.group++;
       continue;
     }
+    const refsBefore = ctx.out.refs.length;
+    const commandsBefore = ctx.out.commands.length;
     // Its substitutions run first, in the same directory.
     for (const s of st.substitutions) if (s.at === node.index) analyzeInto(s.text, cur, ctx, depth + 1);
     const after = nodes[n + 1];
     const nextOp = after?.type === "op" ? after.op : undefined;
     const moved = analyzeCommand(st.commands[node.index]!, cur, ctx, depth);
+    for (let i = refsBefore; i < ctx.out.refs.length; i++) ctx.out.refs[i]!.group ??= ctx.group;
+    for (let i = commandsBefore; i < ctx.out.commands.length; i++) ctx.out.commandGroups[i] ??= ctx.group;
     // A cd in a pipeline or in the background runs in a subshell.
     if (moved && prevOp !== "|" && nextOp !== "|" && nextOp !== "&") {
       // Through `&&` what follows only runs if the cd succeeded. After `;` it
@@ -1172,13 +1187,18 @@ function analyzeInto(command: string, cwds: Cwds, ctx: Context, depth: number, p
     }
     prevOp = undefined;
   }
+  const refsBefore = ctx.out.refs.length;
+  const commandsBefore = ctx.out.commands.length;
   for (const s of st.substitutions) if (st.commands[s.at] === undefined) analyzeInto(s.text, cur, ctx, depth + 1);
+  for (let i = refsBefore; i < ctx.out.refs.length; i++) ctx.out.refs[i]!.group ??= ctx.group;
+  for (let i = commandsBefore; i < ctx.out.commands.length; i++) ctx.out.commandGroups[i] ??= ctx.group;
 }
 
 interface Push {
   force?: boolean;
   command?: string;
   redirect?: boolean;
+  truncate?: boolean;
   fromOption?: boolean;
   walk?: WalkSpec;
   aliasTo?: (path: string) => string | undefined;
@@ -1219,6 +1239,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
       }
       const extra = {
         ...(opts.redirect ? { redirect: true } : {}),
+        ...(opts.truncate ? { truncate: true } : {}),
         ...(opts.fromOption || w.flagValue ? { fromOption: true } : {}),
         ...(opts.walk ? { walk: opts.walk } : {}),
       };
@@ -1250,7 +1271,11 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     const target = r.target.text;
     if (target.includes(DYN)) out.dynamic.push("redirection to a computed path");
     if (/^\/dev\/(?:null|stdout|stderr|stdin|tty|zero|u?random|fd\/\d+)$/.test(target)) continue;
-    push(r.target, r.op.includes("<") ? "read" : "write", { force: true, redirect: true });
+    push(r.target, r.op.includes("<") ? "read" : "write", {
+      force: true,
+      redirect: true,
+      truncate: r.op.includes(">") && !r.op.includes(">>") && !r.op.includes("<"),
+    });
   }
 
   // A wrapper that hands a whole script to a shell (`env -S`, `watch`, `flock -c`).
@@ -1708,11 +1733,19 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
     valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"],
   });
   const { pos, dashAt, flags } = parsed;
-  const push = (w: ShellWord, kind: PathRefKind, from: Cwds, force = false): void => {
+  const push = (w: ShellWord, kind: PathRefKind, from: Cwds, force = false, walk?: WalkSpec): void => {
     for (const cwd of from)
       for (const r of resolveWord(w, cwd, out)) {
         if (r.type === "name") out.refs.push({ path: r.name, kind, raw: w.text, command, explicit: false });
-        else out.refs.push({ path: r.path, kind, raw: w.text, command, explicit: force || explicitPath(w.text) || exists(r.path) });
+        else
+          out.refs.push({
+            path: r.path,
+            kind,
+            raw: w.text,
+            command,
+            explicit: force || explicitPath(w.text) || exists(r.path),
+            ...(walk ? { walk } : {}),
+          });
       }
   };
   // The tree a pathspec-less content command prints: the repository's, not
@@ -1754,15 +1787,19 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
       ? pos.slice(dashAt)
       : (sub === "grep" ? pos.slice(1) : pos).filter((w) => here.some((cwd) => exists(resolve(cwd ?? "/", expandHome(w.text)))));
   const pathspecs = candidates.filter((w) => !w.text.includes(DYN));
+  // What it prints comes from the tracked files below a directory: walked
+  // like `rg` (dot files too, what a .gitignore leaves out skipped).
   if (pathspecs.length === 0) {
     for (const root of roots) {
       if (root === undefined) out.unknownCwd = true;
-      else out.refs.push({ path: root, kind: "search", raw: ".", command, explicit: true });
+      else out.refs.push({ path: root, kind: "search", raw: ".", command, explicit: true, walk: GIT_WALK });
     }
     return;
   }
-  for (const w of pathspecs) push(w, "search", here, true);
+  for (const w of pathspecs) push(w, "search", here, true, GIT_WALK);
 }
+
+const GIT_WALK: WalkSpec = { hidden: true, ignore: true, include: [], exclude: [], excludeDir: [] };
 
 // ---------------------------------------------------------------- secretgate itself
 

@@ -1,11 +1,21 @@
-import { closeSync, constants, createReadStream, lstatSync, openSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
-import { Socket } from "node:net";
+import { closeSync, constants, createReadStream, lstatSync, openSync, readSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { loadConfig } from "./config.js";
 import type { UserAllowlist } from "./engine/allowlist.js";
 import { scan } from "./engine/scanner.js";
 import { UNSCANNED_OUTPUT_NOTICE } from "./hooks/scan-budget.js";
-import { maskSensitiveValues, openPemStart, redactTextWindowed, WINDOW_CHARS, WINDOW_OVERLAP } from "./redact.js";
+import {
+  type KnownValue,
+  knownSensitiveValues,
+  loadedValues,
+  maskKnownValues,
+  maskSensitiveValues,
+  mergeKnown,
+  openPemStart,
+  redactTextWindowed,
+  WINDOW_CHARS,
+  WINDOW_OVERLAP,
+} from "./redact.js";
 import { Vault } from "./vault/vault.js";
 
 // `secretgate mask-stream`: a command's output, masked as it is printed. The
@@ -21,6 +31,8 @@ import { Vault } from "./vault/vault.js";
 const CHUNK = WINDOW_CHARS;
 /** Raw text kept back from a full window, so a secret cut at its edge is whole in the next round. */
 const LOOKBACK = WINDOW_OVERLAP;
+/** Text before a value a rule may need with it (its keyword): never cut from the value. */
+const KEYWORD_CONTEXT = 256;
 /** Quiet time after which complete lines are masked and written. */
 export const IDLE_MS = 100;
 /** Quiet time after which an unfinished line (a prompt, a progress bar) is written too. */
@@ -40,6 +52,8 @@ export type MaskMode = "rules" | "sensitive" | "withhold";
 
 export interface StreamMaskerOptions {
   vault: Vault;
+  /** values sensitive mode recorded before, masked wherever they show up (see knownSensitiveValues) */
+  known?: readonly KnownValue[];
   allowlist?: UserAllowlist;
   source: string;
   mode?: MaskMode;
@@ -50,14 +64,20 @@ export interface StreamMaskerOptions {
 // masks: the value becomes a fixed marker. It cannot be restored, but it is
 // not sent.
 export class MarkerFallbackVault extends Vault {
+  /** Whether a value had to become the marker. */
+  marked = false;
   override recordSecrets(items: Parameters<Vault["recordSecrets"]>[0]): string[] {
     try {
       return super.recordSecrets(items);
     } catch {
+      this.marked = true;
       return items.map(() => UNRESTORABLE_MARKER);
     }
   }
 }
+
+/** What follows an output in which a value had to become the marker: nobody would know otherwise. */
+export const MARKER_NOTICE = `[secretgate: its vault could not store some values, so they are masked as ${UNRESTORABLE_MARKER}: such a value cannot be restored, and a file written with it needs the real value put back by hand]`;
 
 export class StreamMasker {
   private pending = "";
@@ -81,6 +101,17 @@ export class StreamMasker {
     }
   }
 
+  private markerNoted = false;
+
+  /** Everything held back goes out (the command is over, or the output ended), then the marker's note, once, if a value became one. */
+  end(): void {
+    this.flush(false, true);
+    const { vault, write } = this.opts;
+    if (this.failed || this.markerNoted || !(vault instanceof MarkerFallbackVault) || !vault.marked) return;
+    this.markerNoted = true;
+    write(`\n${MARKER_NOTICE}\n`);
+  }
+
   /**
    * The output went quiet (`lines`: complete lines only), or ended (`final`:
    * everything). A PEM block printed slowly is held back while it is open:
@@ -97,7 +128,10 @@ export class StreamMasker {
   }
 
   // Where a full window is cut: LOOKBACK before its end, moved back to a line
-  // start when one is close, and never inside a value found around it.
+  // start when one is close, and never inside a value found around it nor
+  // between it and the KEYWORD_CONTEXT before it (a keyword in one window and
+  // its value in the next would match no rule in either): the cut moves back
+  // to the value's line start when it is that close, else to that much before it.
   private windowCut(): number {
     let cut = this.pending.length - LOOKBACK;
     const nl = this.pending.lastIndexOf("\n", cut - 1);
@@ -105,7 +139,12 @@ export class StreamMasker {
     const from = Math.max(0, cut - LOOKBACK);
     try {
       const around = scan(this.pending.slice(from, cut + LOOKBACK), { allowlist: this.opts.allowlist, pragmas: false, deadlineMs: ROUND_DEADLINE_MS });
-      for (const f of around) if (f.start + from < cut && f.end + from > cut) cut = Math.min(cut, f.start + from);
+      for (const f of [...around].sort((a, b) => b.start - a.start)) {
+        const start = f.start + from;
+        if (cut <= start - KEYWORD_CONTEXT || cut >= f.end + from) continue;
+        const lineStart = this.pending.lastIndexOf("\n", start - 1) + 1;
+        cut = Math.min(cut, Math.max(lineStart, start - KEYWORD_CONTEXT));
+      }
     } catch {
       // Not decided in time: the cut stays where it is; the round masks what it can.
     }
@@ -135,8 +174,9 @@ export class StreamMasker {
   }
 
   private mask(raw: string): string {
-    const { vault, allowlist, source, mode } = this.opts;
-    let text = raw;
+    const { vault, allowlist, source, mode, known = [] } = this.opts;
+    // Values sensitive mode masked before (a copy's `git diff`), by the placeholders they have.
+    let text = maskKnownValues(raw, known, performance.now() + ROUND_DEADLINE_MS / 4);
     // Copies of a value masked earlier in the stream, which may come without
     // the context that made a rule find it.
     for (const [secret, placeholder] of this.known) if (text.includes(secret)) text = text.split(secret).join(placeholder);
@@ -208,7 +248,7 @@ function pump(stream: NodeJS.ReadableStream, masker: StreamMasker, onEnd: () => 
     state.ended = true;
     clearTimeout(idle);
     clearTimeout(lineIdle);
-    masker.flush(false, true);
+    masker.end();
     onEnd();
   };
   stream.on("end", end);
@@ -217,27 +257,30 @@ function pump(stream: NodeJS.ReadableStream, masker: StreamMasker, onEnd: () => 
   return state;
 }
 
-function maskerFor(mode: MaskMode, fd: number, source: string): StreamMasker {
+function maskerFor(mode: MaskMode, fd: number, source: string, values: readonly string[] = []): StreamMasker {
   let allowlist: UserAllowlist | undefined;
   try {
     allowlist = loadConfig(process.cwd()).allowlist;
   } catch {
     // The user's allowlist only suppresses findings: without it, more is masked.
   }
-  return new StreamMasker({ vault: new MarkerFallbackVault(), allowlist, source, mode, write: fdWriter(fd) });
+  const vault = new MarkerFallbackVault();
+  return new StreamMasker({ vault, known: mergeKnown(knownSensitiveValues(vault), loadedValues(vault, values)), allowlist, source, mode, write: fdWriter(fd) });
 }
 
-function parseArgs(args: string[]): { mode: MaskMode; wrap?: string } | undefined {
+function parseArgs(args: string[]): { mode: MaskMode; wrap?: string; values: string[] } | undefined {
   let mode: MaskMode = "rules";
   let wrap: string | undefined;
+  const values: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--sensitive") mode = "sensitive";
     else if (a === "--withhold") mode = "withhold";
     else if (a === "--wrap" && args[i + 1]) wrap = args[++i];
+    else if (a === "--values" && args[i + 1] !== undefined) values.push(...args[++i]!.split(",").filter(Boolean));
     else return undefined;
   }
-  return { mode, wrap };
+  return { mode, wrap, values };
 }
 
 /**
@@ -251,20 +294,21 @@ function parseArgs(args: string[]): { mode: MaskMode; wrap?: string } | undefine
 export async function cmdMaskStream(args: string[], io: { stderr: (s: string) => void }): Promise<number> {
   const parsed = parseArgs(args);
   if (!parsed) {
-    io.stderr("usage: secretgate mask-stream [--sensitive | --withhold] [--wrap DIR]\n");
+    io.stderr("usage: secretgate mask-stream [--sensitive | --withhold] [--values PLACEHOLDERS] [--wrap DIR]\n");
     return 2;
   }
   if (parsed.wrap === undefined) {
-    const masker = maskerFor(parsed.mode, 1, "mask-stream");
+    const masker = maskerFor(parsed.mode, 1, "mask-stream", parsed.values);
     await new Promise<void>((resolve) => pump(process.stdin, masker, resolve));
     return 0;
   }
-  return wrapSide(parsed.wrap, parsed.mode);
+  return wrapSide(parsed.wrap, parsed.mode, parsed.values);
 }
 
-// The wrapper's own directory only (`secretgate-mask.XXXXXX`, its four FIFOs): never anything else.
+// The wrapper's own directory only (`secretgate-mask.XXXXXX`, macOS's `mktemp
+// -t` adds `.<random>`; its four FIFOs): never anything else.
 function removeWrapDir(dir: string): void {
-  if (!/^secretgate-mask\.[A-Za-z0-9]+$/.test(basename(dir))) return;
+  if (!/^secretgate-mask\.[A-Za-z0-9.]+$/.test(basename(dir))) return;
   try {
     for (const name of ["o", "e", "c", "a"]) {
       const path = join(dir, name);
@@ -272,11 +316,11 @@ function removeWrapDir(dir: string): void {
     }
     rmdirSync(dir);
   } catch {
-    // Not empty, or gone already: the shell's teardown removes it.
+    // Not empty, or gone already.
   }
 }
 
-async function wrapSide(dir: string, mode: MaskMode): Promise<number> {
+async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]): Promise<number> {
   let ack: number | undefined;
   const say = (word: string): void => {
     if (ack === undefined) return;
@@ -296,20 +340,28 @@ async function wrapSide(dir: string, mode: MaskMode): Promise<number> {
   // `ready`, so nothing the command writes lands in a FIFO with no reader
   // yet; the shell holds them all open read-write before starting this
   // process, so no open waits. The control FIFO, whose end is not needed,
-  // through the event loop: a read pending there must not hold the exit.
+  // is polled with non-blocking reads: a read pending there must not hold
+  // the exit, and Bun (the compiled binary) never reports data on a FIFO
+  // handed to a socket — the shell then waited out its 10 s for `done`
+  // whenever a background job kept the output open.
   const reader = (name: string): NodeJS.ReadableStream => createReadStream("", { fd: openSync(join(dir, name), constants.O_RDONLY) });
-  let control: Socket;
+  let control: number;
   try {
     ack = openSync(join(dir, "a"), constants.O_WRONLY | constants.O_NONBLOCK);
     const onEnd = (): void => {
       if (streams.length === 2 && streams.every((s) => s.ended)) finished();
     };
-    streams = [pump(reader("o"), maskerFor(mode, 1, "claude-code:bash"), onEnd), pump(reader("e"), maskerFor(mode, 2, "claude-code:bash"), onEnd)];
-    control = new Socket({ fd: openSync(join(dir, "c"), constants.O_RDONLY | constants.O_NONBLOCK), readable: true, writable: false });
+    streams = [
+      pump(reader("o"), maskerFor(mode, 1, "claude-code:bash", values), onEnd),
+      pump(reader("e"), maskerFor(mode, 2, "claude-code:bash", values), onEnd),
+    ];
+    control = openSync(join(dir, "c"), constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     say("fail");
     return 1;
   }
+  // Everything is open on both sides: the names are of no more use.
+  removeWrapDir(dir);
   say("ready");
   // `done` from the shell: the command is over, but a job it left in the
   // background may still hold the output open. Once the output is quiet,
@@ -319,13 +371,12 @@ async function wrapSide(dir: string, mode: MaskMode): Promise<number> {
   const answer = (): void => {
     if (answered) return;
     answered = true;
-    for (const s of streams) s.masker.flush(false, true);
+    for (const s of streams) s.masker.end();
     say("done");
   };
-  control.setEncoding("utf8");
   let heard = "";
   let heardAt: number | undefined;
-  control.on("data", (chunk: string) => {
+  const onControl = (chunk: string): void => {
     heard += chunk;
     if (!heard.includes("done") || heardAt !== undefined) return;
     // Quiet is counted from `done` too: what the shell wrote just before it
@@ -338,15 +389,31 @@ async function wrapSide(dir: string, mode: MaskMode): Promise<number> {
       else setTimeout(settle, 20);
     };
     settle();
-  });
-  control.on("error", () => {});
+  };
+  const buf = Buffer.alloc(256);
+  const poll = setInterval(() => {
+    let n: number;
+    try {
+      n = readSync(control, buf, 0, buf.length, null);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EAGAIN") return;
+      n = 0;
+    }
+    if (n > 0) onControl(buf.toString("utf8", 0, n));
+    // The shell is gone without a word (end of file), or it has spoken.
+    if (n === 0 || heardAt !== undefined) clearInterval(poll);
+  }, CONTROL_POLL_MS);
+  poll.unref();
   await done;
+  clearInterval(poll);
   answer();
   if (ack !== undefined) closeSync(ack);
-  control.destroy();
-  // Both streams ended: the FIFOs are of no more use. The shell removes the
-  // directory too; this covers a shell that ended without its teardown (a
-  // command that replaced it with `exec`, or set its own EXIT trap).
-  removeWrapDir(dir);
+  try {
+    closeSync(control);
+  } catch {
+    // Closed already.
+  }
   return 0;
 }
+
+const CONTROL_POLL_MS = 10;

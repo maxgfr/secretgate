@@ -50,8 +50,11 @@ import {
   sweepSyncBytes,
   transcriptBytes,
 } from "./history/sweep.js";
-import { failClosed, type HookResult, handleClaudeCode } from "./hooks/claude-code.js";
+import { failClosed, type HookResult, handleClaudeCode, isHostGeneratedPromptStart } from "./hooks/claude-code.js";
 import { handleCodex } from "./hooks/codex.js";
+import { maskerInvocation, WRAPPER_COMMANDS } from "./hooks/bash-mask.js";
+import { refusingRuleSource } from "./hooks/permission-rules.js";
+import { analyzeShell } from "./shell-paths.js";
 import { AllowlistFileError, writeAllow } from "./install/allow-store.js";
 import {
   BATCH_HOOK_MIN_VERSION,
@@ -759,9 +762,11 @@ async function cmdHook(args: string[], io: Io): Promise<number> {
         const match = new RegExp(`"${key}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`).exec(prefix);
         if (match) envelope[key] = JSON.parse(match[1]!);
       }
-      // A prompt the host wrote (a background task's notification) is never
-      // held back, readable or not: only its start is needed to tell.
-      if (/"prompt"\s*:\s*"(?:\s|\\[nrt])*<task-notification>\\n<task-id>/.test(read.text.slice(0, 64 * 1024))) envelope.__secretgate_host_prompt = true;
+      // A prompt the host wrote (a task's notification, another session's or
+      // agent's message) is never held back, readable or not: what was read
+      // of it must fit the host's own structure (isHostGeneratedPrompt).
+      const start = truncatedJsonString(read.text.slice(0, 64 * 1024), "prompt");
+      if (start !== undefined && isHostGeneratedPromptStart(start)) envelope.__secretgate_host_prompt = true;
       // A prompt: what was read of it is masked and resent, the rest withheld.
       if (event === "user-prompt-submit") {
         const prompt = truncatedJsonString(read.text, "prompt");
@@ -1124,6 +1129,8 @@ function selfTestEnv(scratch: string): NodeJS.ProcessEnv {
     XDG_STATE_HOME: join(scratch, "state"),
     XDG_DATA_HOME: join(scratch, "data"),
     SECRETGATE_NO_HISTORY_SCRUB: "1",
+    // Claude Code names the session's project to its hooks.
+    CLAUDE_PROJECT_DIR: scratch,
   };
 }
 
@@ -1154,11 +1161,32 @@ function spawnHook(agent: "claude-code" | "codex", event: string, payload: unkno
   return execFileSync(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
 }
 
+// Where a permission rule the hook sees (it runs with env, from cwd) could
+// match what the Bash wrapper runs, or what the command does (the words the
+// hook checks: the wrapper's, the masker's program, the command's programs):
+// the hook then leaves the call as it is. Undefined: no such rule in sight.
+function rulesInTheWay(cwd: string, env: NodeJS.ProcessEnv, command: string): string | undefined {
+  const keys = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] as const;
+  const saved = keys.map((k) => process.env[k]);
+  const set = (k: string, v: string | undefined) => {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  };
+  try {
+    for (const k of keys) set(k, env[k]);
+    const programs = analyzeShell(command, { cwd }).commands.map((argv) => argv[0] ?? "");
+    return refusingRuleSource(cwd, [...WRAPPER_COMMANDS, maskerInvocation().file, ...programs], [env.CLAUDE_PROJECT_DIR, process.cwd()]);
+  } finally {
+    for (const [i, k] of keys.entries()) set(k, saved[i]);
+  }
+}
+
 // End-to-end self-test: spawn this version with a synthetic event and
 // confirm it (1) holds back a secret-bearing prompt and saves its masked copy
 // for the resend, (2) redacts a secret in tool output, (3) never stops a turn,
 // (4) lets a sensitive read (.env, a key) run, its output masked, and (5)
-// wraps a Bash call so its output is masked in its own shell. Runs against a
+// wraps a Bash call that reads .env so its output is masked in its own shell
+// (unless a permission rule could match the wrapper). Runs against a
 // throwaway vault so the real one stays clean.
 function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
   // high-entropy fake token, built by concatenation (never a literal in-repo)
@@ -1263,8 +1291,11 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
       io.stdout("  ✗ sensitive-path masking FAILED — a key file could reach the model\n");
       ok = false;
     }
-    // In bypassPermissions mode a Bash call is rewritten so its output goes
-    // through `secretgate mask-stream` in its own shell; the rewrite is run.
+    // In bypassPermissions mode a Bash call that reads a sensitive file is
+    // rewritten so its output goes through `secretgate mask-stream` in its own
+    // shell; the rewrite is run. A plain call is not rewritten (PostToolUse masks it).
+    writeFileSync(join(tmpHome, ".env"), verifyEnvFile(), { mode: 0o600 });
+    const bashCommand = `cat .env; printf '%s\\n' '${fake}'; exit 3`;
     const bash = runHook("pre-tool-use", {
       hook_event_name: "PreToolUse",
       session_id: "secretgate-verify",
@@ -1272,7 +1303,7 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
       cwd: tmpHome,
       permission_mode: "bypassPermissions",
       tool_name: "Bash",
-      tool_input: { command: `printf '%s\\n' '${fake}'; exit 3` },
+      tool_input: { command: bashCommand },
     });
     const wrappedCommand = bash?.hookSpecificOutput?.updatedInput?.command;
     let bashOk = false;
@@ -1281,11 +1312,26 @@ function verifyClaudeCodeWiring(io: Io, batchWired: boolean): boolean {
       if (!shell) bashOk = true;
       else {
         const ran = spawnSync(shell, ["-c", wrappedCommand], { cwd: tmpHome, env, encoding: "utf8", timeout: 30_000 });
-        bashOk = ran.status === 3 && ran.stdout.includes("SECRETGATE_") && !`${ran.stdout}${ran.stderr}`.includes(fake);
+        const shown = `${ran.stdout}${ran.stderr}`;
+        bashOk = ran.status === 3 && ran.stdout.includes("SECRETGATE_") && !shown.includes(fake) && !shown.includes(VERIFY_ENV_VALUE);
       }
     }
-    if (bashOk) {
-      io.stdout("  ✓ a Bash call's output (a failed one too) is masked in its own shell by `secretgate mask-stream` (bypassPermissions mode)\n");
+    const ruleInTheWay =
+      !bashOk && bash?.hookSpecificOutput?.permissionDecision === undefined && wrappedCommand === undefined
+        ? rulesInTheWay(tmpHome, env, bashCommand)
+        : undefined;
+    // The self-test runs on scratch settings: the user's own rules (their
+    // Claude Code and Codex settings, this project's) decide the real sessions.
+    const userRule = bashOk ? rulesInTheWay(process.cwd(), process.env, bashCommand) : undefined;
+    const notWrapped = (where: string) =>
+      `  – a Bash call is NOT wrapped: a deny/ask permission rule in ${where} could match what the wrapper or the command runs, so the call runs as it is and its output is masked after it (a failed one is reported)\n`;
+    if (bashOk && userRule) io.stdout(notWrapped(userRule));
+    else if (bashOk) {
+      io.stdout(
+        "  ✓ a Bash call that reads .env (a failed one too) has its output masked in its own shell by `secretgate mask-stream` (bypassPermissions mode)\n",
+      );
+    } else if (ruleInTheWay) {
+      io.stdout(notWrapped(ruleInTheWay));
     } else {
       io.stdout("  ✗ Bash output masking FAILED — a secret printed by a failed command could reach the model\n");
       ok = false;
@@ -1791,13 +1837,19 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
       ...(yes ? { confirm: async () => true } : terminal ? { confirm: confirmOnTerminal } : {}),
       out: (line) => io.stdout(`${line}\n`),
     });
+    // A dry run's errors are the real run's: what it would leave, and why.
+    for (const e of report.errors) io.stderr(`purge${dryRun ? " (dry run)" : ""}: ${e}\n`);
+    if (report.homeKeptReason === "unconfirmed" && !yes && !terminal)
+      io.stdout(`purge: no terminal to confirm on: pass --yes to delete the vault too${dryRun ? " (or run it in a terminal)" : ""}.\n`);
     if (dryRun) return 0;
-    for (const e of report.errors) io.stderr(`purge: ${e}\n`);
-    if (report.homeKept && !terminal) io.stdout("purge: no terminal to confirm on: pass --yes to delete the vault too.\n");
     if (report.remaining.length > 0) {
       io.stdout("purge: still naming secretgate:\n");
       for (const line of report.remaining) io.stdout(`  ${line}\n`);
     } else if (!report.homeKept) io.stdout("purge: nothing of secretgate is left.\n");
+    if (report.unscrubbed)
+      io.stderr(
+        `purge: the history scrub was not finished (${report.unscrubbed}): the transcripts and prompt history it had not reached may still hold raw secrets${report.homeKept ? "; run `secretgate scrub-history --all` to mask them" : ", and nothing can mask them now that the vault is gone"}.\n`,
+      );
     if (report.brew) io.stdout("purge: the program itself is Homebrew's, and stays: run `brew uninstall secretgate`.\n");
     return report.errors.length > 0 || report.remaining.length > 0 || report.homeKept ? 1 : 0;
   }
@@ -1814,6 +1866,7 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
     if (flags.opencode) {
       const r = uninstallOpencode({ configDir: opencodeConfigDir() });
       io.stdout(`opencode: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})\n`);
+      if (r.failed) throw r.failed;
     }
     if (flags.codex) {
       const r = uninstallCodex({ codexDir: codexHome() });
@@ -1970,7 +2023,7 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
   }
   io.stdout("claude-code note: @file mentions bypass tool hooks; the prompt hook checks every @path instead (sensitive files and scope).\n");
   io.stdout(
-    "claude-code note: a Bash call's output is masked in its own shell (`secretgate mask-stream`) in bypassPermissions mode only; elsewhere a FAILED call that prints a secret is reported, the turn goes on, and the transcript is masked afterwards.\n",
+    "claude-code note: the output of a Bash call that reads a sensitive file or a path out of the scope, and of a Monitor command, is masked in its own shell (`secretgate mask-stream`) in bypassPermissions mode only (Codex: approval policy `never`), and only when no deny/ask rule secretgate can see could match what the wrapper runs, so rewriting it changes no permission outcome; elsewhere every call runs as it is, the output of a successful one masked (every value, for a sensitive file) or withheld (out of the scope), and a FAILED call that prints a secret or reads a sensitive file is reported, the turn goes on, and the transcript is masked afterwards.\n",
   );
 
   // project policy (one read, also used for the engines line below)

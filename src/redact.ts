@@ -222,7 +222,8 @@ export interface RestoreResult {
 // bounded, so a vault that loops on itself cannot hang a hook).
 const MAX_NESTING = 4;
 
-export function restorePlaceholders(text: string, vault: Vault): RestoreResult {
+/** `used`: collects every placeholder that was replaced. */
+export function restorePlaceholders(text: string, vault: Vault, used?: Set<string>): RestoreResult {
   if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
   const lookup = vault.lookup();
   let restored = 0;
@@ -233,9 +234,11 @@ export function restorePlaceholders(text: string, vault: Vault): RestoreResult {
       const hex = match.slice(PLACEHOLDER_PREFIX.length);
       for (const len of PLACEHOLDER_LENGTHS) {
         if (hex.length < len) continue;
-        const secret = lookup(PLACEHOLDER_PREFIX + hex.slice(0, len));
+        const placeholder = PLACEHOLDER_PREFIX + hex.slice(0, len);
+        const secret = lookup(placeholder);
         if (secret === undefined) continue;
         restored++;
+        used?.add(placeholder);
         return secret + hex.slice(len);
       }
       return match;
@@ -394,21 +397,25 @@ export function redactTextWindowed(text: string, vault: Vault, source: string, c
 // ── Sensitive mode ───────────────────────────────────────────────────────────
 // The output of a call that read a sensitive file (.env, a key, a credentials
 // file): whatever a rule makes of it, every value in it is a secret. It is
-// masked line by line, in one linear pass:
-//   - every PEM block, whole;
+// masked line by line, in one linear pass, and when in doubt a value is masked:
+//   - every PEM block, whole, and what is around it on its first and last
+//     lines read as one line;
 //   - in a line it understands, every value: an assignment (`KEY=value`,
-//     `export|declare -x KEY=…`, `key: value`, `- key: value`), a JSON string
-//     or scalar that is not a key, a .netrc `login|password|account <value>`,
-//     the password of a .pgpass `host:port:db:user:password` line;
+//     `export|declare -x KEY=…`, `key: value`, `- key: value`), an .npmrc
+//     `//registry/:key=value`, a JSON string or scalar that is not a key, a
+//     .netrc `login|password|account <value>`, the password of a .pgpass
+//     `host:port:db:user:password` line;
 //   - the lines a value runs on: an open quote's continuation lines, a YAML
 //     block scalar's body;
-//   - any other line, whole (fail safe): a format it does not understand is
-//     never passed through. Blank lines, structure (`{`, `],`, `[section]`,
-//     `key:` opening a block) and comments stay, a commented-out assignment's
-//     value masked.
-// A line may carry what grep, `cat -n` or `nl` put before it (`path:`,
-// `path:12:`, `12:`, `     1\t`, `     1→`): it is read after that prefix.
-// Restore still works: the placeholders are the vault's.
+//   - a comment's text, unless it is plain words that name no credential
+//     (`# the password is …`, `# old password Summer`); a commented-out
+//     assignment: its value;
+//   - any other line, whole (fail safe): a format it does not understand (a
+//     URL, a bare value, a one-line list) is never passed through. Blank
+//     lines, structure (`{`, `],`, `[section]`, `key:` opening a block) stay.
+// A line may carry what grep, `cat -n`, `nl` or a Read tool put before it
+// (`path:`, `path:12:`, `12:`, `     1\t`, `     1→`, `00001| `): it is read
+// after that prefix. Restore still works: the placeholders are the vault's.
 
 const SENSITIVE_RULE = "sensitive-file";
 /** What replaces the rest of a sensitive output that could not be masked in time (or held too many values). */
@@ -423,21 +430,45 @@ interface Span {
   end: number;
 }
 
+// An assignment: its key (group 1) and its value (group 2).
 const ASSIGNMENT =
-  /^[ \t]*(?:-[ \t]+)?(?:(?:export|readonly|local|set|declare[ \t]+-[A-Za-z]+|typeset[ \t]+-[A-Za-z]+)[ \t]+)?["']?[A-Za-z_][\w.-]*["']?[ \t]*(?:=|:(?=[ \t]|$))[ \t]*(.*?)[ \t]*$/d;
+  /^[ \t]*(?:-[ \t]+)?(?:(?:export|readonly|local|set|declare[ \t]+-[A-Za-z]+|typeset[ \t]+-[A-Za-z]+)[ \t]+)?["']?([A-Za-z_][\w.-]*)["']?[ \t]*(?:=|:(?=[ \t]|$))[ \t]*(.*?)[ \t]*$/d;
+// An .npmrc per-registry setting: `//host[:port]/path/:_authToken=value`.
+const NPMRC = /^[ \t]*\/\/[^\s=]*?:[\w.-]+[ \t]*=[ \t]*(.*?)[ \t]*$/d;
 const JSON_STRING = /"(?:[^"\\\n]|\\.)*"/g;
 const NETRC = /(?:^|[ \t])(?:login|password|passwd|account)[ \t]+(\S+)/dg;
-const PGPASS = /^(?:(?:[^:\\\s]|\\.)*:){4}((?:[^\\\n]|\\.)+)$/d;
+// A .pgpass line, which never holds a URL (`path:12:https://user:token@host` is no .pgpass).
+const PGPASS = /^(?!.*:\/\/)(?:(?:[^:\\\s]|\\.)*:){4}((?:[^\\\n]|\\.)+)$/d;
 const TOKEN = /[A-Za-z0-9+=_-]{20,}/g;
-const COMMENT = /^[ \t]*(?:#|\/\/|;|<!--)[ \t]*/;
-// Structure only, once placeholders are taken out: brackets, separators, a
-// `[section]` header, a YAML document marker.
-const STRUCTURE = /^[\s{}[\](),;:]*$|^[ \t]*\[[^\]\n]*\][ \t]*$|^[ \t]*(?:---|\.\.\.)[ \t]*$/;
-const BLOCK_OPENER = /^[|>][-+0-9]*$/;
-// What grep, `cat -n` or `nl` put before a line, longest first: `path:12:`, `12:` / `     1\t`, `path:`.
-const PREFIXES = [/^[^:\n]*?:[ \t]*\d+[:\t→-]/, /^[ \t]*\d+(?:[:\t→-]|[ \t]+(?=\S))/, /^[^:\n]*:/];
-// A prefix that stays visible on a line masked whole: a line number, or a path (it holds a `/`, or starts with a dot).
-const VISIBLE_PREFIX = /^[ \t]*(?:(?:[^:\n]*\/[^:\n]*|\.[^:\n]*):)?(?:[ \t]*\d+(?:[:\t→-]|[ \t]+(?=\S)))?/;
+// `//` is a comment only before a space or the line end: `//host/…` is an .npmrc key or a URL.
+const COMMENT = /^[ \t]*(?:#|\/\/(?=[ \t]|$)|;|<!--)[ \t]*/;
+// Structure only, once placeholders are taken out: brackets, separators, a YAML document marker.
+const STRUCTURE = /^[\s{}[\](),;:]*$|^[ \t]*(?:---|\.\.\.)[ \t]*$/;
+// An INI or TOML section header: `[default]`, `[profile prod]`, `[remote "origin"]`, `[[servers]]`.
+const SECTION = /^[ \t]*\[\[?[A-Za-z_][\w .:/@-]*(?:[ \t]+"[^"\n]*")?\]\]?[ \t]*$/;
+// A word that could be a value rather than a name: digits with letters of both cases, or long and with digits.
+const TOKEN_LIKE = /(?=[\w-]*\d)(?=[\w-]*[a-z])(?=[\w-]*[A-Z])[\w-]{6,}|(?=[\w-]*\d)[\w-]{16,}/;
+const BLOCK_OPENER = /^[|>](?:[1-9]?[-+]?|[-+][1-9])$/;
+// A comment word that is a plain word: lower case, Capitalized or ALL CAPS letters, or a rule of dashes.
+const PLAIN_WORD = /^[(["'`]*(?:(?:[a-z]+|[A-Z][a-z]+|[A-Z]+)(?:['’-](?:[a-z]+|[A-Z][a-z]+|[A-Z]+))*|[-=*#~_+]+)[)\]"'`.,:;!?]*$/;
+// A comment that names a credential (`# the password is hunter`, `# old
+// password Summer`, a commented-out .netrc entry): its text is masked whole.
+const CREDENTIAL_WORD =
+  /(?:^|[^a-z])(?:pass\w*|pw|pwd|secrets?|tokens?|keys?|auth\w*|cred\w*|cookies?|bearer|salt|login|user(?:name)?s?|pins?|otp|account|machine)(?![a-z])/i;
+// What grep, `cat -n`, `nl` or a Read tool put before a line, longest first:
+// `path:12:`, `12:` / `     1\t` / `00001| `, `path:`. A path starts with
+// `/`, `.` or `~`, or has a `/` and a dot in its last part; a URL scheme is no path.
+// No `=` in it: what runs up to a colon through a `KEY=value` is no path.
+const PATH = String.raw`(?:(?:[.~]|\/(?!\/))[^:=\n]*|[^:=\n]*\/[^:=\n/]*\.[^:=\n/]*)`;
+// The same, up to the first `-N-` after it: grep's context line (`path-12-`).
+const LAZY_PATH = String.raw`(?:(?:[.~]|\/(?!\/))[^:=\n]*?|[^:=\n]*?\/[^:=\n/]*?\.[^:=\n/]*?)`;
+// grep's `path:12:` (a match) and `path-12-` (a context line, `-C`).
+const GREP_PREFIX = new RegExp(String.raw`^(?:${PATH}:[ \t]*\d+[:\t→-]|${LAZY_PATH}-\d+-)`);
+const PREFIXES = [GREP_PREFIX, /^[ \t]*\d+(?:[:\t→|-]|[ \t]+(?=\S))/, new RegExp(String.raw`^${PATH}:(?!\/\/)`)];
+// A prefix that stays visible on a line masked whole: a path, and a line number in a form no value takes (`     1\t`, `1→`, `00001| `, after a path).
+const VISIBLE_PREFIX = new RegExp(String.raw`^(?:${LAZY_PATH}-\d+-|${PATH}:(?!\/\/)(?:[ \t]*\d+[:\t→-])?|[ \t]*\d+(?:\t|→|\|[ \t]?))?`);
+// The PEM block in a line read around it: a placeholder, which nothing masks again.
+const PEM_STANDIN = `${PLACEHOLDER_PREFIX}000000000000`;
 
 /** Text that is not text (NUL bytes, mostly control characters): it cannot be masked value by value. */
 export function isBinaryText(text: string): boolean {
@@ -453,54 +484,98 @@ export function isBinaryText(text: string): boolean {
 // Nothing to mask in this piece: empty, or placeholders and separators only.
 const nothingLeft = (s: string): boolean => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, ""));
 
-// The value an assignment holds, without its quotes or a trailing separator;
-// `open`: the quote it opens and does not close on its line.
-function assignmentValue(value: string, start: number): { span?: Span; open?: string; block?: boolean } {
-  let s = start;
-  let e = start + value.length;
-  let v = value;
-  if (/[,;]$/.test(v)) {
-    v = v.slice(0, -1);
-    e--;
+// Where the quote opened at value[0] closes: a backslash escapes in double
+// quotes and backticks, a doubled single quote is one (YAML). -1 when it does not.
+function closingQuote(value: string): number {
+  const q = value[0];
+  for (let i = 1; i < value.length; i++) {
+    const c = value[i];
+    if (c === "\\" && q !== "'") i++;
+    else if (c === q) {
+      if (q === "'" && value[i + 1] === "'") i++;
+      else return i;
+    }
   }
-  const q = v[0];
-  if ((q === '"' || q === "'" || q === "`") && v.length >= 2 && v[v.length - 1] === q && v[v.length - 2] !== "\\") {
-    s++;
-    e--;
-    v = v.slice(1, -1);
-  } else if (q === '"' || q === "'" || q === "`") {
-    // A value that goes on past this line: masked here from after its quote.
-    return v.length > 1 ? { span: { start: s + 1, end: start + value.length }, open: q } : { open: q };
-  }
-  if (BLOCK_OPENER.test(v)) return { block: true };
-  // Not a value: an opening object or list, or nothing. An inline one is masked whole.
-  if (!v || /^[[{]$/.test(v)) return {};
-  return { span: { start: s, end: e } };
+  return -1;
 }
 
-// JSON strings and scalars of a line that are not keys. `keys`: did it hold any?
-function jsonValues(line: string): { spans: Span[]; keys: boolean; values: boolean } {
+// The spans of a comment's text (`body`, at `offset` in its line): a
+// commented-out assignment's value, nothing for plain words, else all of it.
+function commentSpans(body: string, offset: number): Span[] {
+  const text = body.replace(/[ \t]*(?:-->)?[ \t]*$/, "");
+  if (!text) return [];
+  const a = ASSIGNMENT.exec(text);
+  if (a) return [...keySpans(a, offset), ...(a[2] ? assignmentValue(a[2], offset + a.indices![2]![0]).spans : [])];
+  const words = text.split(/[ \t]+/).filter(Boolean);
+  if (words.every((w) => PLAIN_WORD.test(w)) && !CREDENTIAL_WORD.test(text)) return [];
+  return [{ start: offset, end: offset + text.length }];
+}
+
+// A key that looks like a value (a base64 secret ending in `=` reads as
+// `KEY=`): upper and lower case mixed as no name mixes them, long or with
+// digits. Masked too.
+function keySpans(a: RegExpExecArray, offset = 0): Span[] {
+  const key = a[1]!;
+  const upper = key.replace(/[^A-Z]/g, "").length;
+  const lower = key.replace(/[^a-z]/g, "").length;
+  if (upper < key.length / 4 || lower < key.length / 4 || !(key.length >= 12 || (key.length >= 6 && /\d/.test(key)))) return [];
+  const [s, e] = a.indices![1]!;
+  return [{ start: offset + s, end: offset + e }];
+}
+
+// The value an assignment holds, without its quotes or a trailing separator
+// (`json`: a quoted key, whose unquoted value may end on a comma); `open`:
+// the quote it opens and does not close on its line.
+function assignmentValue(value: string, start: number, json = false): { spans: Span[]; open?: string; block?: boolean } {
+  const q = value[0];
+  if (q === '"' || q === "'" || q === "`") {
+    const close = closingQuote(value);
+    // A value that goes on past this line: masked here from after its quote.
+    if (close === -1) return value.length > 1 ? { spans: [{ start: start + 1, end: start + value.length }], open: q } : { spans: [], open: q };
+    const inner = { start: start + 1, end: start + close };
+    const rest = value.slice(close + 1);
+    if (/^[ \t]*[,;]?$/.test(rest)) return { spans: [inner] };
+    // A comment after the closing quote.
+    const c = /^[ \t]+(?:#|\/\/|;)[ \t]*/.exec(rest);
+    if (c) return { spans: [inner, ...commentSpans(rest.slice(c[0].length), start + close + 1 + c[0].length)] };
+    // Anything else after it: the value is all of the rest.
+    return { spans: [{ start: start + 1, end: start + value.length }] };
+  }
+  const v = json && value.endsWith(",") ? value.slice(0, -1) : value;
+  if (BLOCK_OPENER.test(v)) return { spans: [], block: true };
+  // Not a value: an opening object or list, or nothing. An inline one is masked whole.
+  if (!v || /^[[{]$/.test(v)) return { spans: [] };
+  return { spans: [{ start, end: start + v.length }] };
+}
+
+// JSON strings and scalars of a line that are not keys. `only`: the line is
+// JSON and nothing else (strings, scalars after a key, brackets, separators).
+function jsonValues(line: string): { spans: Span[]; only: boolean } {
   const spans: Span[] = [];
-  let keys = false;
-  let values = false;
+  let found = false;
+  let residual = "";
+  let at = 0;
   for (const m of line.matchAll(JSON_STRING)) {
     const end = m.index + m[0].length;
+    residual += line.slice(at, m.index);
+    at = end;
+    found = true;
     const after = /^[ \t]*:[ \t]*/.exec(line.slice(end));
     if (!after) {
-      values = true;
       if (m[0].length > 2) spans.push({ start: m.index + 1, end: end - 1 });
       continue;
     }
-    keys = true;
     // A bare scalar after the key: a number, true, a word.
-    const at = end + after[0].length;
-    const scalar = /^[^\s"{}[\],]+/.exec(line.slice(at));
+    const from = end + after[0].length;
+    const scalar = /^[^\s"{}[\],]+/.exec(line.slice(from));
+    residual += after[0];
     if (scalar) {
-      values = true;
-      spans.push({ start: at, end: at + scalar[0].length });
-    }
+      spans.push({ start: from, end: from + scalar[0].length });
+      at = from + scalar[0].length;
+    } else at = from;
   }
-  return { spans, keys, values };
+  residual += line.slice(at);
+  return { spans, only: found && /^[\s{}[\](),:]*$/.test(residual.replace(PLACEHOLDER_RE, "")) };
 }
 
 interface LineState {
@@ -514,41 +589,43 @@ const indentOf = (line: string): number => /^[ \t]*/.exec(line)![0].length;
 
 // The values of one line it understands, or undefined when it does not.
 function understood(line: string, state: LineState): Span[] | undefined {
-  if (!line.trim() || STRUCTURE.test(line.replace(PLACEHOLDER_RE, ""))) return [];
+  const bare = line.replace(PLACEHOLDER_RE, "");
+  if (!line.trim() || STRUCTURE.test(bare)) return [];
+  if (SECTION.test(bare) && !TOKEN_LIKE.test(bare)) return [];
+  const npm = NPMRC.exec(line);
+  if (npm) return npm[1] ? assignmentValue(npm[1], npm.indices![1]![0]).spans : [];
   const comment = COMMENT.exec(line);
-  if (comment) {
-    // A comment stays, the value of a commented-out assignment masked.
-    const rest = line.slice(comment[0].length);
-    const a = ASSIGNMENT.exec(rest);
-    const v = a?.[1] ? assignmentValue(a[1], comment[0].length + a.indices![1]![0]) : undefined;
-    return v?.span ? [v.span] : [];
-  }
+  if (comment) return commentSpans(line.slice(comment[0].length), comment[0].length);
   const spans: Span[] = [];
   let known = false;
   const a = ASSIGNMENT.exec(line);
   if (a) {
     known = true;
-    const v = a[1] ? assignmentValue(a[1], a.indices![1]![0]) : {};
-    if (v.span) spans.push(v.span);
+    const v = a[2] ? assignmentValue(a[2], a.indices![2]![0], /^[ \t]*(?:-[ \t]+)?"/.test(line)) : { spans: [] };
+    spans.push(...keySpans(a), ...v.spans);
     if (v.open) state.quote = v.open;
     if (v.block) state.blockIndent = indentOf(line);
-  }
-  if (line.includes('"')) {
-    const j = jsonValues(line);
-    if (j.keys || j.values) known = true;
-    spans.push(...j.spans);
   }
   for (const m of line.matchAll(NETRC)) {
     known = true;
     const [s, e] = m.indices![1]!;
     spans.push({ start: s, end: e });
   }
-  if (!a) {
+  // Not when its first field is a path (grep's `path:12:…`, read after its prefix).
+  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/)/.test(line)) {
     const p = PGPASS.exec(line);
     if (p) {
       known = true;
       const [s, e] = p.indices![1]!;
       spans.push({ start: s, end: e });
+    }
+  }
+  if (line.includes('"')) {
+    const j = jsonValues(line);
+    // JSON strings alone make a line understood only when nothing else is on it.
+    if (known || j.only) {
+      known = true;
+      spans.push(...j.spans);
     }
   }
   if (!known) return undefined;
@@ -570,12 +647,13 @@ function lineSpans(line: string, state: LineState): Span[] {
     const end = line.replace(/[ \t]+$/, "").length;
     return end > from && !nothingLeft(line.slice(from, end)) ? [{ start: from, end }] : [];
   };
-  // Inside a value that runs on: up to its closing quote, or the whole line.
+  // Inside a value that runs on: up to its closing quote, or the whole line;
+  // what follows the closing quote is read as a line of its own.
   if (state.quote !== undefined) {
     const q = state.quote;
     let close = -1;
     for (let i = 0; i < line.length; i++) {
-      if (line[i] === "\\") i++;
+      if (line[i] === "\\" && q !== "'") i++;
       else if (line[i] === q) {
         close = i;
         break;
@@ -583,12 +661,23 @@ function lineSpans(line: string, state: LineState): Span[] {
     }
     if (close === -1) return body(indentOf(line));
     state.quote = undefined;
-    return close > indentOf(line) && !nothingLeft(line.slice(indentOf(line), close)) ? [{ start: indentOf(line), end: close }] : [];
+    const from = indentOf(line);
+    const spans = close > from && !nothingLeft(line.slice(from, close)) ? [{ start: from, end: close }] : [];
+    const rest = line.slice(close + 1);
+    if (rest.trim()) for (const s of lineSpans(rest, state)) spans.push({ start: s.start + close + 1, end: s.end + close + 1 });
+    return spans;
   }
   if (state.blockIndent !== undefined) {
     if (!line.trim()) return [];
     if (indentOf(line) > state.blockIndent) return body(indentOf(line));
     state.blockIndent = undefined;
+  }
+  // A grep line (`path:12:`, `path-12-`) is read after its prefix only: read
+  // whole, `path:12:KEY=a:b:c` would pass for a .pgpass line.
+  const grep = GREP_PREFIX.exec(line);
+  if (grep && grep[0].length < line.length) {
+    const rest = understood(line.slice(grep[0].length), state);
+    return rest ? rest.map((s) => ({ start: s.start + grep[0].length, end: s.end + grep[0].length })) : body(grep[0].length);
   }
   const direct = understood(line, state);
   if (direct) return direct;
@@ -615,6 +704,20 @@ function pemBlocks(text: string): Span[] {
   return blocks;
 }
 
+// A line's spans in order and disjoint: of two that overlap, the first (the
+// longest at one start) stays; a piece with nothing to mask is dropped.
+function disjointSpans(line: string, spans: Span[]): Span[] {
+  const out: Span[] = [];
+  let last = -1;
+  for (const s of [...spans].sort((x, y) => x.start - y.start || y.end - x.end)) {
+    if (s.end <= s.start || s.start < last) continue;
+    if (nothingLeft(line.slice(s.start, s.end))) continue;
+    out.push(s);
+    last = s.end;
+  }
+  return out;
+}
+
 /**
  * The spans sensitive mode masks in `text`, in order and disjoint, up to
  * `deadline` (a performance.now() time) and MAX_SENSITIVE_VALUES values:
@@ -626,32 +729,62 @@ export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY
   const state: LineState = {};
   let p = 0;
   let n = 0;
+  const lineAt = (from: number, to: number): string => text.slice(from, text[to - 1] === "\r" ? to - 1 : to);
   for (let at = 0; at < text.length; n++) {
     if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at };
     const nl = text.indexOf("\n", at);
-    const lineEnd = nl === -1 ? text.length : nl;
-    const next = nl === -1 ? text.length : nl + 1;
-    // A PEM block is one span; the rest of the lines it is on stays.
+    let lineEnd = nl === -1 ? text.length : nl;
     while (p < pem.length && pem[p]!.end <= at) p++;
     if (p < pem.length && pem[p]!.start < lineEnd) {
-      const block = pem[p]!;
-      out.push(block);
-      const after = text.indexOf("\n", block.end);
-      at = after === -1 ? text.length : after + 1;
-      p++;
+      // A PEM block is one span. What is around it, from its first line's
+      // start to its last line's end, is read as one line with a placeholder
+      // in its place (more blocks on that last line are taken in too).
+      const pieces: Array<{ from: number; to: number }> = [];
+      const blocks: Span[] = [];
+      let from = at;
+      while (p < pem.length && pem[p]!.start < lineEnd) {
+        const block = pem[p++]!;
+        pieces.push({ from, to: block.start });
+        blocks.push(block);
+        from = block.end;
+        const after = text.indexOf("\n", block.end);
+        lineEnd = after === -1 ? text.length : after;
+      }
+      const lastLine = lineAt(from, lineEnd);
+      pieces.push({ from, to: from + lastLine.length });
+      // Offsets in the joined line, back to the text: spans over a placeholder are cut around it.
+      const joined: string[] = [];
+      const starts: number[] = [];
+      let length = 0;
+      pieces.forEach((piece, i) => {
+        if (i > 0) {
+          joined.push(PEM_STANDIN);
+          length += PEM_STANDIN.length;
+        }
+        starts.push(length);
+        joined.push(text.slice(piece.from, piece.to));
+        length += piece.to - piece.from;
+      });
+      const line = joined.join("");
+      const found: Span[] = [...blocks];
+      for (const s of disjointSpans(line, lineSpans(line, state))) {
+        pieces.forEach((piece, i) => {
+          const s0 = Math.max(s.start, starts[i]!);
+          const s1 = Math.min(s.end, starts[i]! + piece.to - piece.from);
+          if (s1 <= s0) return;
+          const part = line.slice(s0, s1);
+          // A JSON string's escaped line break after the block is not a value.
+          if (nothingLeft(part) || /^(?:\\[nrt])+$/.test(part)) return;
+          found.push({ start: piece.from + s0 - starts[i]!, end: piece.from + s1 - starts[i]! });
+        });
+      }
+      out.push(...found.sort((x, y) => x.start - y.start));
+      at = lineEnd < text.length ? lineEnd + 1 : text.length;
       continue;
     }
-    const line = text.slice(at, text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd);
-    const spans = lineSpans(line, state).sort((x, y) => x.start - y.start || y.end - x.end);
-    // Disjoint: of two that overlap, the first (the longest at one start) stays.
-    let last = -1;
-    for (const s of spans) {
-      if (s.end <= s.start || s.start < last) continue;
-      if (nothingLeft(line.slice(s.start, s.end))) continue;
-      out.push({ start: at + s.start, end: at + s.end });
-      last = s.end;
-    }
-    at = next;
+    const line = lineAt(at, lineEnd);
+    for (const s of disjointSpans(line, lineSpans(line, state))) out.push({ start: at + s.start, end: at + s.end });
+    at = nl === -1 ? text.length : nl + 1;
   }
   return { spans: out, stop: text.length };
 }
@@ -691,4 +824,149 @@ export function maskSensitiveText(text: string, vault: Vault, source: string, cf
   const masked = maskSensitiveValues(r.text, vault, source, deadline) ?? "";
   if (!r.withheld || masked.endsWith(SENSITIVE_LATE_NOTICE)) return masked;
   return `${masked}${masked && !masked.endsWith("\n") ? "\n" : ""}${SENSITIVE_LATE_NOTICE}`;
+}
+
+// ── Known values ─────────────────────────────────────────────────────────────
+// A value that was masked and is then on disk verbatim can come back through
+// any output, where no rule may flag it (`const pw = "Tr0ub4dor-x9Q";`):
+// every output is looked through for such values, each replaced by the
+// placeholder it already has, before the rules run. Two kinds:
+//   - a value whose placeholder was restored into a tool's input (a Write, an
+//     Edit), whatever masked it: the file now holds it (`Wintergreen`);
+//   - a value sensitive mode masked (a copy of the file, a `cp`), when it
+//     looks like a secret: a letter and a digit or a symbol (`hunter2prod`,
+//     `p@ss!word`), not a dashed name (`gpt-4o-mini`).
+// Never ordinary text, which would be masked everywhere: a short value, a
+// number, a version (`v20.11.0`, `1.4.0-rc1`), a cloud region (`eu-west-1`),
+// a path or a URL, a lowercase word (`postgres`), a line sensitive mode
+// masked whole (it may be code).
+
+export interface KnownValue {
+  secret: string;
+  placeholder: string;
+}
+
+/** Distinct values looked for at most, longest first. */
+const KNOWN_VALUES_MAX = 4000;
+const VERSION = /^v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?$/i;
+const REGION = /^(?:us|eu|ap|sa|ca|me|af|il|mx|cn|us-gov|asia|europe|northamerica|southamerica|australia)(?:-[a-z]+)+-?\d{1,2}[a-z]?$/;
+// Lowercase words joined by dashes or dots, half of them plain words (`gpt-4o-mini`, `claude-3-5-sonnet`; not a UUID).
+const dashedName = (v: string): boolean => {
+  if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)+$/.test(v)) return false;
+  const parts = v.split(/[-.]/);
+  return parts.filter((p) => /^[a-z]+$/.test(p)).length * 2 >= parts.length;
+};
+const ordinary = (v: string): boolean =>
+  v.length < 6 ||
+  v.length > 512 ||
+  /\s/.test(v) ||
+  !/[A-Za-z]/.test(v) ||
+  VERSION.test(v) ||
+  REGION.test(v) ||
+  /^(?:[.~]?\/|[a-z][\w+.-]*:\/\/[^@]*$)/i.test(v) ||
+  v.includes(PLACEHOLDER_PREFIX);
+// Letters only: not an all-lowercase word.
+const restoredWorthy = (v: string): boolean => !ordinary(v) && (/[^A-Za-z]/.test(v) || /[A-Z]/.test(v));
+const sensitiveWorthy = (v: string): boolean => !ordinary(v) && (/\d/.test(v) || /[^A-Za-z0-9._:/\\-]/.test(v)) && !dashedName(v);
+const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
+
+/** The values worth looking for in any output (see above); none when the vault cannot be read. */
+export function knownSensitiveValues(vault: Vault): KnownValue[] {
+  let entries: ReturnType<Vault["entries"]>;
+  try {
+    entries = vault.entries();
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((e) => (e.restored ? restoredWorthy(e.secret) : e.ruleId === SENSITIVE_RULE && sensitiveWorthy(e.secret)))
+    .map(({ secret, placeholder }) => ({ secret, placeholder }))
+    .sort((a, b) => b.secret.length - a.secret.length)
+    .slice(0, KNOWN_VALUES_MAX);
+}
+
+// The values of a file a command loaded into its environment, looked for in
+// that command's output only: every one of them, letters-only words
+// included, but a word that is no secret anywhere (a boolean, a log level, a
+// short number).
+const LOADED_PLAIN = new Set([
+  "true",
+  "false",
+  "yes",
+  "no",
+  "on",
+  "off",
+  "null",
+  "none",
+  "nil",
+  "test",
+  "debug",
+  "info",
+  "warn",
+  "error",
+  "local",
+  "localhost",
+  "development",
+  "production",
+  "staging",
+]);
+
+/** The values behind these placeholders (see LOADED_PLAIN), longest first; none when the vault cannot be read. */
+export function loadedValues(vault: Vault, placeholders: readonly string[]): KnownValue[] {
+  let lookup: (p: string) => string | undefined;
+  try {
+    lookup = vault.lookup();
+  } catch {
+    return [];
+  }
+  const out: KnownValue[] = [];
+  for (const placeholder of new Set(placeholders)) {
+    const secret = lookup(placeholder);
+    if (typeof secret !== "string" || secret.length < 4 || secret.length > 4096 || LOADED_PLAIN.has(secret.toLowerCase()) || /^\d{1,5}$/.test(secret)) continue;
+    out.push({ secret, placeholder });
+  }
+  return out.sort((a, b) => b.secret.length - a.secret.length);
+}
+
+/** Two lists of known values as one, longest first. */
+export function mergeKnown(a: readonly KnownValue[], b: readonly KnownValue[]): KnownValue[] {
+  if (b.length === 0) return [...a];
+  return [...a, ...b].sort((x, y) => y.secret.length - x.secret.length);
+}
+
+/**
+ * `text` with every verbatim occurrence of a known value (see
+ * knownSensitiveValues) replaced by its placeholder: a whole token only (not
+ * inside a longer word), linear in the text for each value, up to `deadline`
+ * (a performance.now() time). `found`: given, each value masked is added to it.
+ */
+export function maskKnownValues(text: string, known: readonly KnownValue[], deadline = Number.POSITIVE_INFINITY, found?: KnownValue[]): string {
+  if (known.length === 0 || text.length < 6) return text;
+  let out = text;
+  for (const { secret, placeholder } of known) {
+    if (performance.now() > deadline) break;
+    let at = out.indexOf(secret);
+    if (at === -1) continue;
+    // A boundary is needed only where the value itself ends on a word character.
+    const head = isWordChar(secret[0]);
+    const tail = isWordChar(secret[secret.length - 1]);
+    const pieces: string[] = [];
+    let from = 0;
+    while (at !== -1) {
+      const end = at + secret.length;
+      if ((head && isWordChar(out[at - 1])) || (tail && isWordChar(out[end]))) {
+        at = out.indexOf(secret, at + 1);
+        continue;
+      }
+      pieces.push(out.slice(from, at), placeholder);
+      from = end;
+      at = out.indexOf(secret, end);
+    }
+    if (pieces.length > 0) {
+      pieces.push(out.slice(from));
+      out = pieces.join("");
+      found?.push({ secret, placeholder });
+    }
+  }
+  return out;
 }

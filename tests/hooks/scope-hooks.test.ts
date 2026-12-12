@@ -101,11 +101,13 @@ describe("scope — Claude Code hooks", () => {
 
   it("…and a paused shell read outside the scope is still wrapped, so its output never streams raw", async () => {
     addPause({ scope: "session", target: "s1", minutes: 60 });
-    const out = JSON.parse((await handleClaudeCode("pre-tool-use", pre("Bash", { command: "cat docs/guide.md" }))).stdout);
+    const bypass = ev({ hook_event_name: "PreToolUse", permission_mode: "bypassPermissions", tool_name: "Bash", tool_input: { command: "cat docs/guide.md" } });
+    const out = JSON.parse((await handleClaudeCode("pre-tool-use", bypass)).stdout);
     expect(out.hookSpecificOutput.updatedInput.command).toContain("mask-stream");
     expect(out.hookSpecificOutput.updatedInput.command).toContain("cat docs/guide.md");
-    // An in-scope call while paused is left alone.
+    // An in-scope call while paused is left alone, and so is any call where a rewrite would ask.
     expect((await handleClaudeCode("pre-tool-use", pre("Bash", { command: "cat src/main.ts" }))).stdout).toBe("{}");
+    expect(JSON.parse((await handleClaudeCode("pre-tool-use", pre("Bash", { command: "cat docs/guide.md" }))).stdout).hookSpecificOutput).toBeUndefined();
   });
 
   it("…unless the pause explicitly lifts it (disable --scope)", async () => {
@@ -317,14 +319,14 @@ describe("audit regressions — output and prompts", () => {
     expect(await act(handleClaudeCode, pre("Read", { file_path: ".env" }))).toBe("mask-output");
   });
 
-  it("an unwritable state directory still withholds an unknown output shape, in its own envelope", async () => {
+  it("an unwritable state directory still masks an unknown output shape, in its own envelope: the value becomes a marker, not withheld whole", async () => {
     const file = join(home, "not-a-dir");
     writeFileSync(file, "x");
     process.env.SECRETGATE_HOME = join(file, "home");
-    const r = await handleClaudeCode("post-tool-use", post("WebFetch", { url: "x" }, { weird: `${FAKE.githubPat}` }));
+    const r = await handleClaudeCode("post-tool-use", post("WebFetch", { url: "x" }, { weird: `token ${FAKE.githubPat} here` }));
     expect(r.stdout).not.toContain(FAKE.githubPat);
     expect(r.stdout).not.toContain('"continue":false');
-    expect(JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput.weird).toMatch(/^\[secretgate withheld this tool output/);
+    expect(JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput.weird).toBe("token [secretgate:masked] here");
   });
 
   it("the URL-credentials rule stays linear on adversarial input", async () => {

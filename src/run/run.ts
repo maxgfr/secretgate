@@ -5,10 +5,11 @@ import { StringDecoder } from "node:string_decoder";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
-import { agentsOfCommand, historyScrubDisabled, scrubHistory } from "../history/agents.js";
+import { agentsOfCommand, requestBackgroundScrub } from "../history/agents.js";
 import { SCAN_DEADLINE_MS } from "../hooks/scan-budget.js";
+import type { UserAllowlist } from "../engine/allowlist.js";
+import { MarkerFallbackVault } from "../mask-stream.js";
 import { redactText, redactTextSafely, redactTextWindowed } from "../redact.js";
-import { Vault } from "../vault/vault.js";
 import { privateCodexArgv } from "./codex.js";
 import { createPasteFilter, PASTE_IDLE_MS } from "./paste-filter.js";
 import { currentContext, findBun, selfForm } from "../self.js";
@@ -56,7 +57,13 @@ function spawnFailure(err: unknown, io: Io): number {
   return code === "ENOENT" ? 127 : 1;
 }
 
-function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, input?: string): Promise<number> {
+/** Stdin that goes on after the command started: masked chunks as they come, and how to stop reading. */
+interface LateInput {
+  chunks: AsyncIterable<string>;
+  stop(): void;
+}
+
+function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, input?: string | LateInput): Promise<number> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -79,6 +86,8 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
       signals.forEach((signal, i) => {
         process.off(signal, handlers[i]!);
       });
+      // The command is over: an open, silent stdin must not keep this process.
+      if (typeof input === "object") input.stop();
     };
     child.on("error", (err) => {
       cleanup();
@@ -88,9 +97,23 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
       cleanup();
       resolve(exitStatus(code, signal));
     });
-    if (input !== undefined) {
+    if (typeof input === "string") {
       child.stdin?.on("error", () => {});
       child.stdin?.end(input);
+    } else if (input !== undefined) {
+      const stdin = child.stdin;
+      stdin?.on("error", () => {});
+      void (async () => {
+        try {
+          for await (const chunk of input.chunks) {
+            if (!stdin || stdin.destroyed) break;
+            if (!stdin.write(chunk)) await new Promise((r) => stdin.once("drain", r).once("close", r));
+          }
+        } catch {
+          // A read error ends it: what came is forwarded.
+        }
+        stdin?.end();
+      })();
     }
   });
 }
@@ -137,9 +160,17 @@ export function machineProtocol(_cmd: string, args: string[]): boolean {
   return false;
 }
 
+// How long piped stdin may stay silent before the command starts without
+// waiting for its end (Claude Code itself gives up on stdin after 3 s).
+const STDIN_WAIT_MS = 3000;
+
 // Piped stdin, read to EOF and masked a window at a time as it comes. A read
-// error ends it: what was read is still masked and forwarded.
-async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text: string; complete: boolean }> {
+// error ends it: what was read is still masked and forwarded. A pipe that
+// stays open and silent (an inherited channel nobody writes to) never holds
+// the command back: past STDIN_WAIT_MS with no byte, the command starts, and
+// what comes later is masked and forwarded to it (`late`), a window at a
+// time, the rest at the end.
+async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text: string; complete: boolean; late?: LateInput }> {
   const masker = createWindowMasker(mask);
   const out: string[] = [];
   let complete = true;
@@ -147,7 +178,13 @@ async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text
     if (io.stdin) out.push(masker.push(await io.stdin()));
     else {
       const decoder = new StringDecoder("utf8");
-      for await (const chunk of process.stdin) out.push(masker.push(decoder.write(Buffer.from(chunk))));
+      const reader = process.stdin[Symbol.asyncIterator]();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const first = reader.next();
+      const quiet = await Promise.race([first.then(() => false), new Promise<boolean>((r) => (timer = setTimeout(() => r(true), STDIN_WAIT_MS)))]);
+      clearTimeout(timer);
+      if (quiet) return { text: "", complete: true, late: lateInput(first, reader, masker, decoder) };
+      for (let r = await first; !r.done; r = await reader.next()) out.push(masker.push(decoder.write(Buffer.from(r.value))));
       out.push(masker.push(decoder.end()));
     }
   } catch {
@@ -155,6 +192,29 @@ async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text
   }
   out.push(masker.end());
   return { text: out.join(""), complete };
+}
+
+function lateInput(
+  first: Promise<IteratorResult<unknown>>,
+  reader: AsyncIterator<unknown>,
+  masker: ReturnType<typeof createWindowMasker>,
+  decoder: StringDecoder,
+): LateInput {
+  async function* chunks(): AsyncGenerator<string> {
+    try {
+      for (let r = await first; !r.done; r = await reader.next()) {
+        const masked = masker.push(decoder.write(Buffer.from(r.value as Uint8Array)));
+        if (masked) yield masked;
+      }
+      const tail = masker.push(decoder.end());
+      if (tail) yield tail;
+    } catch {
+      // A read error ends it: what was read is still masked and forwarded.
+    }
+    const rest = masker.end();
+    if (rest) yield rest;
+  }
+  return { chunks: chunks(), stop: () => process.stdin.destroy() };
 }
 
 async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redact: (text: string) => string): Promise<number> {
@@ -179,12 +239,25 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
     }
   };
   let terminal: Terminal;
-  const watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)), undefined, undefined, undefined, { erase });
+  // The automatic resend never decides whether the agent starts: when no
+  // directory can take its signal, the agent runs without it (a held-back
+  // prompt then waits for `go`, typed by the user).
+  let watcher: Pick<ReturnType<typeof watchPendingPrompt>, "userInput" | "stop">;
+  let automatic = true;
+  try {
+    watcher = watchPendingPrompt(id, (data) => guard(() => terminal.write(data)), undefined, undefined, undefined, { erase });
+  } catch {
+    automatic = false;
+    watcher = { userInput() {}, stop() {} };
+    process.stderr.write(
+      "secretgate run: a held-back prompt will not be resent automatically (secretgate's home cannot be written): type `go` to send its masked copy\n",
+    );
+  }
   let proc: PtyProcess;
   try {
     proc = Bun!.spawn(privateCodexArgv(argv, undefined, env), {
       cwd,
-      env: { ...env, SECRETGATE_RUN: "1", SECRETGATE_RUN_ID: id },
+      env: { ...env, SECRETGATE_RUN: "1", ...(automatic ? { SECRETGATE_RUN_ID: id } : {}) },
       terminal: {
         cols: stdout.columns || 80,
         rows: stdout.rows || 24,
@@ -217,7 +290,9 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
       clearTimeout(releaseTimer);
       clearTimeout(pasteTimer);
       const out = filter.push(chunk);
-      watcher.userInput(filter.userEnter);
+      // Focus, mouse and reply bytes the terminal sends are not typing: they
+      // neither leave a draft nor cancel a resend on its way.
+      if (filter.userInput) watcher.userInput(filter.userEnter);
       schedulePasteTimeout();
       if (out) terminal.write(out);
       if (filter.releaseDelay !== undefined) {
@@ -305,23 +380,50 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
   }
 }
 
-// Time the final history pass may add to the agent's exit.
-const EXIT_SCRUB_BUDGET_MS = 2000;
-
 // The agent has exited, and with it anything it would still append: one last
-// pass over its prompt history, unless secretgate is paused here. The files
-// are the CHILD's (`--env CODEX_HOME=…` moves them); a scrubber already at
-// work takes them over through the lock's queue.
-function scrubAfterExit(cmd: string, cwd: string, env: NodeJS.ProcessEnv): void {
+// pass over its prompt history, unless secretgate is paused here. It runs in
+// the background, detached: the user's shell comes back at once, and a pass
+// that waits on other sessions' queued transcripts waits on its own. The files
+// are the CHILD's (`--env CODEX_HOME=…` moves them): the pass gets its env.
+function scrubAfterExit(cwd: string, env: NodeJS.ProcessEnv): void {
   try {
-    if (!disableState({ cwd }).disabled && !historyScrubDisabled(env)) scrubHistory(agentsOfCommand(cmd), { budgetMs: EXIT_SCRUB_BUDGET_MS }, env);
+    if (!disableState({ cwd }).disabled) requestBackgroundScrub(cwd, env);
   } catch {
     // Housekeeping: the next hook or `secretgate scrub-history` retries.
   }
 }
 
+// One argument, masked alone: a fixed marker stands in for a value the vault
+// cannot record, a note for what cannot be scanned in time.
+function maskArgument(arg: string, cwd: string): string {
+  let allowlist: UserAllowlist | undefined;
+  try {
+    if (disableState({ cwd }).disabled) return arg;
+    allowlist = loadConfig(cwd).allowlist;
+  } catch {
+    // Masked with no allowlist: more is masked, nothing is let through.
+  }
+  try {
+    const vault = new MarkerFallbackVault();
+    try {
+      return redactText(arg, vault, "run:argv", { allowlist, deadlineMs: SCAN_DEADLINE_MS }).text;
+    } catch {
+      // Too long, or too slow, for one pass.
+    }
+    const r = redactTextWindowed(arg, vault, "run:argv", { allowlist }, performance.now() + WINDOWED_DEADLINE_MS);
+    return r.withheld ? r.text + "[secretgate: the rest of this argument could not be scanned in time and was left out]" : r.text;
+  } catch {
+    return `[secretgate: ${arg.length} characters that could not be masked were left out]`;
+  }
+}
+
 export async function runWrapped(argv: string[], io: Io): Promise<number> {
   const env = { ...process.env };
+  // A run inside a wrapped session (the agent's shell tool runs `claude -p`
+  // through the shell alias) is not that session: its hooks must not signal
+  // the outer wrapper, which would type `go` into the user's input box. Only
+  // a terminal run sets its own id, for the watcher it starts.
+  delete env.SECRETGATE_RUN_ID;
   let i = 0;
   while (argv[i] === "--env") {
     const assignment = argv[i + 1];
@@ -346,7 +448,7 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
   }
   const cwd = process.cwd();
   const exited = (code: number): number => {
-    scrubAfterExit(cmd, cwd, env);
+    scrubAfterExit(cwd, env);
     return code;
   };
   const tty = !io.stdin && process.stdin.isTTY && process.stdout.isTTY;
@@ -357,7 +459,9 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
     if (bun && selfForm(context.modulePath) === "bundle") return plain(bun, [context.modulePath, "run", ...argv], io, process.env);
   }
 
-  const vault = new Vault();
+  // A vault that fails (a missing or unreadable key, a held lock) masks with
+  // markers: a paste or piped input with a secret in it is masked, never dropped whole.
+  const vault = new MarkerFallbackVault();
   const redact = (text: string, source: string) =>
     disableState({ cwd }).disabled
       ? { text, replaced: [], findings: [] }
@@ -382,30 +486,20 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
       return `[secretgate: ${text.length} characters that could not be masked were left out]`;
     }
   };
-  let masked: string[];
+  // Each argument is masked where a finding covers it, its boundaries kept
+  // (newlines inside one included). A secret split over several arguments
+  // (`claude $(cat key)`) becomes one placeholder, in the argument it starts
+  // in; what it covers of the next ones is dropped. Then the joined result is
+  // checked again, in case a replacement needed another round.
+  let masked = args;
+  let count = 0;
+  let split = false;
   try {
-    masked = args;
-    let count = 0;
-    // Preserve the argv boundaries, including embedded newlines in an arg.
-    // Apply each round's spans to the original arguments, then verify the
-    // joined result if a replacement needed a new round. Cross-argument
-    // findings cannot be mapped back without changing the argument structure.
     for (let round = 0; ; round++) {
       const result = redact(masked.join("\n"), "run:argv");
       if (!result.findings.length) break;
       if (round >= 3) throw new Error("argv redaction did not settle");
-      let boundary = 0;
-      let finding = 0;
-      for (const arg of masked.slice(0, -1)) {
-        boundary += arg.length;
-        while (result.findings[finding] && result.findings[finding]!.end <= boundary) finding++;
-        const f = result.findings[finding];
-        if (f && f.start <= boundary) {
-          io.stderr("secretgate run: a secret spans several arguments; pass it as one argument or via a file\n");
-          return 1;
-        }
-        boundary++;
-      }
+      const applied = new Set<number>();
       let offset = 0;
       let index = 0;
       masked = masked.map((arg) => {
@@ -418,31 +512,40 @@ export async function runWrapped(argv: string[], io: Io): Promise<number> {
           const start = Math.max(0, f.start - offset);
           const end = Math.min(arg.length, f.end - offset);
           if (start >= end) continue;
-          parts.push(arg.slice(at, start), result.replaced[j]!.placeholder);
+          if (applied.has(j)) split = true;
+          parts.push(arg.slice(at, start), applied.has(j) ? "" : result.replaced[j]!.placeholder);
+          applied.add(j);
           at = end;
-          count++;
         }
         parts.push(arg.slice(at));
         offset += arg.length + 1;
         return parts.join("");
       });
+      count += applied.size;
       if (masked.join("\n") === result.text) break;
     }
-    if (count) io.stderr(`secretgate run: masked ${count} secret(s) in arguments\n`);
   } catch {
-    io.stderr("secretgate run: could not scan arguments — command not started\n");
-    return 1;
+    // The scan as a whole failed (the vault, the deadline): each argument is
+    // masked on its own, never refused, and never passed on as it came.
+    masked = args.map((arg) => maskArgument(arg, cwd));
+    count = 0;
+    split = false;
+    io.stderr("secretgate run: the arguments could not be scanned together; each was masked on its own\n");
   }
+  if (split) io.stderr("secretgate run: a secret spanned several arguments; it was masked as one placeholder, in the first\n");
+  if (count) io.stderr(`secretgate run: masked ${count} secret(s) in arguments\n`);
 
   if (!tty) {
-    let input: string | undefined;
+    let input: string | LateInput | undefined;
     if ((io.stdin || !process.stdin.isTTY) && !machineProtocol(cmd, args)) {
       const read = await maskStdin(io, (text) => mask(text, "run:stdin"));
-      input = read.text;
+      input = read.late ?? read.text;
       if (!read.complete) io.stderr("secretgate run: stdin could not be read to its end; forwarding what was read\n");
       if (leftOut) io.stderr("secretgate run: part of stdin could not be scanned and was left out\n");
     }
-    return exited(await plain(cmd, masked, io, env, input));
+    const status = await plain(cmd, masked, io, env, input);
+    if (typeof input === "object" && leftOut) io.stderr("secretgate run: part of stdin could not be scanned and was left out\n");
+    return exited(status);
   }
   if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
     try {

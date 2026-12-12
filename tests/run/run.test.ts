@@ -1,14 +1,23 @@
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setTrust } from "../../src/config.js";
 import { addPause } from "../../src/disable.js";
+import { BACKGROUND_SCRUB_BUDGET_MS, HISTORY_AGENTS, requestBackgroundScrub, scrubHistory, scrubLockDir, setScrubSpawner } from "../../src/history/agents.js";
+import { UNRESTORABLE_MARKER } from "../../src/mask-stream.js";
 import { privateCodexArgv } from "../../src/run/codex.js";
+import { homeFallbackDir } from "../../src/fallback-dir.js";
 import { machineProtocol, runWrapped } from "../../src/run/run.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { setNestedCheck } from "../../src/run/signal.js";
+
+// The runner's own process tree is no agent's: under a launcher that starts a
+// new process group (`timeout`), the hook would look like a nested headless
+// agent's and never signal the resend.
+setNestedCheck(() => false);
 
 let home: string;
 let output: string;
@@ -118,6 +127,35 @@ it("buffers stdin until EOF", async () => {
     child.kill("SIGKILL");
   }
 });
+
+it("starts the command when piped stdin stays open and silent, and forwards what comes later, masked", async () => {
+  const { child, exited, stdout } = realChild(
+    'console.log("started"); let d = ""; process.stdin.on("data", c => { d += c; }).on("end", () => { console.log(d); process.exit(0); });',
+  );
+  try {
+    // Nothing written, the pipe left open: the command starts all the same.
+    await vi.waitFor(() => expect(stdout()).toBe("started\n"), { timeout: 6000, interval: 50 });
+    child.stdin.write(`token=${FAKE.githubPat}\n`);
+    child.stdin.end();
+    await vi.waitFor(() => expect(stdout()).toMatch(/token=SECRETGATE_[a-f0-9]+/), { timeout: 3000 });
+    expect(stdout()).not.toContain(FAKE.githubPat);
+    expect(await exited).toBe(0);
+  } finally {
+    child.stdin.destroy();
+    child.kill("SIGKILL");
+  }
+}, 15_000);
+
+it("exits with the command even when its piped stdin never closes", async () => {
+  const { child, exited, stdout } = realChild('console.log("done"); process.exit(3);');
+  try {
+    await vi.waitFor(() => expect(stdout()).toBe("done\n"), { timeout: 6000, interval: 50 });
+    expect(await exited).toBe(3);
+  } finally {
+    child.stdin.destroy();
+    child.kill("SIGKILL");
+  }
+}, 15_000);
 
 it.each([
   ["claude", ["--input-format", "stream-json"]],
@@ -288,11 +326,40 @@ it("rejects reserved environment names without spawning", async () => {
   expect(existsSync(output)).toBe(false);
 });
 
-it("refuses a PEM split over three arguments", async () => {
+it("masks a PEM split over three arguments as one placeholder, and starts the command", async () => {
   const io = capture();
-  expect(await runWrapped([...echo(output, false), ...FAKE.privateKey.split("\n")], io)).toBe(1);
-  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("a secret spans several arguments; pass it as one argument or via a file"));
-  expect(existsSync(output)).toBe(false);
+  expect(await runWrapped([...echo(output, false), "before", ...FAKE.privateKey.split("\n"), "after"], io)).toBe(0);
+  const child = JSON.parse(readFileSync(output, "utf8"));
+  expect(child.args).toHaveLength(5);
+  expect(child.args[0]).toBe("before");
+  expect(child.args[1]).toMatch(/^SECRETGATE_[0-9a-f]{12,16}$/);
+  expect(child.args.slice(2)).toEqual(["", "", "after"]);
+  expect(new Vault().secretFor(child.args[1])).toBe(FAKE.privateKey);
+  expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("a secret spanned several arguments"));
+  expect(io.stderr).toHaveBeenCalledWith("secretgate run: masked 1 secret(s) in arguments\n");
+});
+
+it("masks the arguments with markers when the vault cannot be read or written, and starts the command", async () => {
+  // A vault that cannot be read or written: every value becomes a marker.
+  mkdirSync(join(home, "vault.json"));
+  const io = capture();
+  expect(await runWrapped([...echo(output, false), FAKE.githubPat, "plain"], io)).toBe(0);
+  const child = JSON.parse(readFileSync(output, "utf8"));
+  expect(child.args).toEqual([UNRESTORABLE_MARKER, "plain"]);
+  expect(JSON.stringify(io.stderr.mock.calls)).not.toContain(FAKE.githubPat);
+  expect(io.stderr).toHaveBeenCalledWith("secretgate run: masked 1 secret(s) in arguments\n");
+});
+
+it("keeps an outer wrapper's run id from a run inside its session", async () => {
+  vi.stubEnv("SECRETGATE_RUN_ID", "a".repeat(32));
+  const command = [
+    process.execPath,
+    "-e",
+    `require("node:fs").writeFileSync(process.argv[1], JSON.stringify({ id: process.env.SECRETGATE_RUN_ID ?? null }))`,
+    output,
+  ];
+  expect(await runWrapped(command, capture())).toBe(0);
+  expect(JSON.parse(readFileSync(output, "utf8")).id).toBeNull();
 });
 
 it.each(["SIGHUP", "SIGINT"] as const)("bounds shutdown when the plain child ignores %s", async (signal) => {
@@ -327,7 +394,17 @@ describe("the final history pass", () => {
     return command;
   };
 
-  beforeEach(() => vi.stubEnv("SECRETGATE_NO_HISTORY_SCRUB", ""));
+  // The detached `scrub-history --background` pass, run here in-process with the env it is given.
+  const spawned: NodeJS.ProcessEnv[] = [];
+  beforeEach(() => {
+    vi.stubEnv("SECRETGATE_NO_HISTORY_SCRUB", "");
+    spawned.length = 0;
+    setScrubSpawner((_cwd, env) => {
+      spawned.push(env);
+      scrubHistory(HISTORY_AGENTS, { budgetMs: BACKGROUND_SCRUB_BUDGET_MS }, env);
+    });
+  });
+  afterEach(() => setScrubSpawner(undefined));
 
   it("scrubs the wrapped agent's history once it exits", async () => {
     vi.stubEnv("CODEX_HOME", join(home, "codex-home"));
@@ -382,4 +459,70 @@ describe("the final history pass", () => {
     }
     expect(readFileSync(join(home, "codex-home", "history.jsonl"), "utf8")).toMatch(/deploy with \*{40}/);
   });
+
+  it("hands the pass to the background and exits at once, whatever other sessions queued", async () => {
+    vi.stubEnv("CODEX_HOME", join(home, "codex-home"));
+    const config = join(home, "claude-config");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", config);
+    mkdirSync(join(config, "projects", "p"), { recursive: true });
+    // Another session's transcript, queued by its hook before Claude Code wrote it:
+    // a pass run inline would wait for it, 10 s.
+    setScrubSpawner(() => {});
+    requestBackgroundScrub(undefined, process.env, [join(config, "projects", "p", "new-session.jsonl")]);
+    expect(readdirSync(join(scrubLockDir(home), "queue"))).toHaveLength(1);
+    setScrubSpawner((_cwd, env) => spawned.push(env));
+    const start = performance.now();
+    expect(await runWrapped(["--env", "MARK=child", agent("codex")], capture())).toBe(0);
+    expect(performance.now() - start).toBeLessThan(5000);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.MARK).toBe("child");
+    expect(spawned[0]!.CODEX_HOME).toBe(join(home, "codex-home"));
+  });
 });
+
+it("masks a piped input with markers when the vault cannot be read, rather than dropping it whole", async () => {
+  // A vault from another machine (or a restored home): its key is not here.
+  writeFileSync(join(home, "vault.json"), JSON.stringify({ version: 2, ciphertext: Buffer.from("x".repeat(64)).toString("base64") }));
+  const text = `here is my config: aws_key=${FAKE.awsKeyId} and the rest of a long explanation of what to do with it\n`;
+  const io = capture(text);
+  expect(await runWrapped(["--", ...echo(output, true)], io)).toBe(0);
+  const child = JSON.parse(readFileSync(output, "utf8"));
+  expect(child.input).not.toContain(FAKE.awsKeyId);
+  expect(child.input).toContain(UNRESTORABLE_MARKER);
+  expect(child.input).toContain("here is my config: aws_key=");
+  expect(child.input).toContain("and the rest of a long explanation of what to do with it");
+});
+
+// The terminal path (Bun, a pty) as `init`'s shell function runs it.
+const which = (cmd: string): string | undefined => {
+  const out = spawnSync("sh", ["-c", `command -v ${cmd}`], { encoding: "utf8" }).stdout.trim();
+  return out && existsSync(out) ? out : undefined;
+};
+const BUN = which("bun");
+const PYTHON = which("python3");
+
+it.skipIf(!BUN || !PYTHON || process.platform === "win32" || process.getuid?.() === 0)(
+  "starts the agent in a terminal when secretgate's home cannot be written (no automatic resend then)",
+  () => {
+    chmodSync(home, 0o500);
+    try {
+      const r = spawnSync(
+        PYTHON!,
+        ["-c", "import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)", BUN!, "src/main.ts", "run", "--", "echo", "AGENT-STARTED"],
+        {
+          env: { ...process.env, SECRETGATE_HOME: home, SECRETGATE_DISABLE: "0" },
+          encoding: "utf8",
+          input: "",
+          timeout: 30_000,
+        },
+      );
+      expect(r.stdout).toContain("AGENT-STARTED");
+      expect(r.stdout + r.stderr).not.toContain("could not run command");
+      expect(r.status).toBe(0);
+    } finally {
+      chmodSync(home, 0o700);
+      rmSync(homeFallbackDir(home), { recursive: true, force: true });
+    }
+  },
+  40_000,
+);

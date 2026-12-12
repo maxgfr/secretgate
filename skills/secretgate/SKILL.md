@@ -79,18 +79,26 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
   `secretgate run` wrapper resends it automatically; without the wrapper, the
   user types `go` or `.` in the same session within 30 minutes (any other
   prompt discards it). Without a session ID, the user must resend the masked
-  text manually. Prompts the host generates (a well-formed
-  `<task-notification>`) are never held back. OpenCode rewrites prompt text in place.
+  text manually. Prompts the host writes itself, exactly as
+  Claude Code writes them (a `<task-notification>` with `<task-id>` first, a
+  `<summary>` and escaped children such as `<note>`; a
+  `<cross-session-message from="…">`; an `<agent-message from="…">`), are
+  never held back and leave a pending copy in place. When the vault cannot be
+  used, the copy's values become `[secretgate:masked]` markers (not restored)
+  and it is still resent. OpenCode rewrites prompt text in place.
 - Supported tool results are masked automatically. Claude Code uses a native
   output rewrite; Codex replaces the result with redacted hook feedback;
   OpenCode redacts tool results and restored arguments in model-bound history.
   Long output is scanned in windows: what was scanned is masked, only what the
-  time budget left is withheld. In Claude Code's `bypassPermissions` mode a
-  Bash command is rewritten so its output goes through
-  `secretgate mask-stream` in its own shell (a failed command's output is
-  masked too); the exit status, `cd` and `export` are kept. A command that
-  reads a sensitive file or leaves the scope is rewritten so in every mode
-  (Claude Code may then ask for permission).
+  time budget left is withheld. In Claude Code's `bypassPermissions` mode
+  (Codex: approval policy `never`) a Bash command that reads a sensitive or
+  out-of-scope file, and a Monitor command, is rewritten so its output goes
+  through `secretgate mask-stream` in its own shell (a failed command's output
+  is masked too); the exit status, `cd` and `export` are kept. It is left as
+  it is when a deny or ask rule secretgate can read could match what the
+  wrapper runs. In any other mode no command is rewritten, sensitive or out-of-scope ones included:
+  the host would check its permission rules against the rewritten command and
+  could ask or refuse where the original would have run.
 - Codex and OpenCode save a typed prompt to their local history before any
   hook runs. The prompt and Stop hooks (Codex, Claude Code) and the OpenCode
   plugin start a detached background pass that masks secrets in those files
@@ -116,8 +124,10 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
   scrubbed automatically while protection is paused or
   `SECRETGATE_NO_HISTORY_SCRUB=1` is set.
 - File writes and edits restore known `SECRETGATE_…` placeholders locally,
-  including Codex/OpenCode `apply_patch`. Claude Code's normal permission flow
-  remains in force. Bash restoration stays off unless `restoreBash: true` is
+  including Codex/OpenCode `apply_patch` — not into files the agent loads into
+  every session by itself (`CLAUDE.md`, `AGENTS.md`, memory, rules, commands):
+  those keep the placeholder, and the user is told. Claude Code's normal
+  permission flow remains in force. Bash restoration stays off unless `restoreBash: true` is
   configured in `~/.secretgate/config.json`.
 - Clean operations are silent. A normal Claude pre-tool hook returns `{}` so
   the regular permission flow continues.
@@ -125,7 +135,13 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
   shell commands, symlinks and `..` paths, and their output is masked in
   sensitive mode: every assigned value, PEM block and high-entropy token
   becomes a placeholder, whatever the rules say. secretgate's own vault is
-  withheld whole. Templates such as `.env.example` are ordinary files, and so
+  withheld whole. A copy keeps sensitive mode for 30 days, edited in place
+  or `@`-mentioned too: the files such a shell read writes to (redirect, `tee`,
+  `dd of=`, `cp`/`mv`/`ln` targets, from the part of the command that reads
+  it) and a Write or Edit that mostly puts back masked values; a file that
+  takes only some of them keeps its own lines, those values masked when it is
+  read; a command that only `source`s the file has its values masked in its
+  output, nothing else; a copy a program makes is not seen. Templates such as `.env.example` are ordinary files, and so
   are files under test directories (`tests/`, `fixtures/`, `testdata/`…):
   fake keys there are readable for security work, and their content is still
   redacted by the rules. If you need a real value, use it through an env var
@@ -258,9 +274,11 @@ to Fable 5.1. Distinguish these checks in reports.
   sensitive mentioned file into the prompt's masked copy and withholds an
   out-of-scope one; it cannot see every credential-bearing file.
 - Claude Code lets no hook rewrite the output of a failed tool call. A failed
-  call that was not wrapped (outside `bypassPermissions` mode, an ordinary
-  Bash call; any call that cannot be wrapped) and printed a secret, or read a
-  sensitive file, reaches the model: the user gets a warning,
+  call that was not wrapped (any Bash call outside `bypassPermissions` mode,
+  sensitive and out-of-scope ones included; a plain call in that mode; any
+  call a permission rule could keep from being wrapped or that cannot be wrapped)
+  and printed a secret, or a failed shell call that read a sensitive file,
+  reaches the model: the user gets a warning,
   the turn goes on, and the transcript is masked in the background. That check
   needs Claude Code 2.1.101 or later; `secretgate status` says when it is not
   installed.
@@ -278,6 +296,8 @@ to Fable 5.1. Distinguish these checks in reports.
 
 `uninstall --<agent>` removes owned wiring and preserves unrelated settings and
 the vault. `uninstall --purge` removes every trace, the vault included (after
-a confirmation, or `--yes`): placeholders already written can then never be
-restored. Run either only on the user's explicit request, as for `init`. Legacy Claude deny rules without ownership records are retained,
+a confirmation, or `--yes`; Ctrl-C or Ctrl-D is a no): placeholders already
+written can then never be restored. Codex's `hooks = true` gate stays, with
+secretgate's marks removed, when plugins or other hooks still need it.
+`--dry-run` reports exactly what the real run would remove, keep or ask. Run either only on the user's explicit request, as for `init`. Legacy Claude deny rules without ownership records are retained,
 because their original owner cannot be determined safely.

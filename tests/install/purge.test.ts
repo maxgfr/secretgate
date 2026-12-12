@@ -9,13 +9,15 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { run } from "../../src/cli.js";
@@ -24,7 +26,9 @@ import { requestSweep, resumeSweep, runSweeper, setSweepSpawner, sweepMarkerPath
 import { installClaudeCode } from "../../src/install/claude-code.js";
 import { installCodex } from "../../src/install/codex.js";
 import { installOpencode } from "../../src/install/opencode.js";
-import { purge } from "../../src/install/purge.js";
+import { recordSensitiveCopies } from "../../src/hooks/tool-decisions.js";
+import { confirmOnTerminal, purge } from "../../src/install/purge.js";
+import { pendingFallbackDir, savePendingPrompt } from "../../src/pending-prompt.js";
 import { Vault } from "../../src/vault/vault.js";
 
 // `uninstall --purge` in a throwaway machine: a home directory, the agents'
@@ -383,15 +387,363 @@ describe("uninstall --purge", () => {
     expect(alive(bystander)).toBe(true);
     expect(report.stopped).toEqual([]);
     // A fresh lock held by a process that is not a scrubber (OpenCode's own
-    // in-process scrub): it is left running, and the home and tombstone stay.
+    // in-process scrub): it is left running, and the home stays. The
+    // tombstone does not: it names the purge, and holds nothing up once it exits.
     mkdirSync(scrubLockDir(sg), { recursive: true, mode: 0o700 });
     writeFileSync(lock, `${bystander.pid} ${hostname()} ${new Date().toISOString()}\n`);
     const again = await purge({ cwd: project, confirm: async () => true, out, graceMs: 200 });
     expect(alive(bystander)).toBe(true);
     expect(again.homeKept).toBe(true);
+    expect(again.homeKeptReason).toBe("held");
     expect(existsSync(sg)).toBe(true);
-    expect(existsSync(uninstallTombstone(sg))).toBe(true);
+    expect(existsSync(uninstallTombstone(sg))).toBe(false);
+    expect(again.remaining).toEqual([]);
     expect(again.errors.some((e) => e.includes(String(bystander.pid)))).toBe(true);
+  });
+
+  it("a fresh lock naming another host, or none, keeps the home: its holder cannot be stopped from here", async () => {
+    const lock = join(scrubLockDir(sg), "lock");
+    // Another machine on a shared home: a pid that is not running here.
+    const dead = spawn(process.execPath, ["-e", ""]);
+    await new Promise<void>((done) => dead.once("exit", () => done()));
+    mkdirSync(scrubLockDir(sg), { recursive: true, mode: 0o700 });
+    writeFileSync(lock, `${dead.pid} some-other-host ${new Date().toISOString()}\n`);
+    const report = await purge({ cwd: project, confirm: async () => true, out, graceMs: 200 });
+    expect(report.homeKept).toBe(true);
+    expect(report.homeKeptReason).toBe("held");
+    expect(existsSync(join(sg, "vault.json"))).toBe(true);
+    expect(report.errors.some((e) => e.includes(String(dead.pid)) && e.includes("some-other-host"))).toBe(true);
+    expect(existsSync(uninstallTombstone(sg))).toBe(false);
+
+    // An older lock that names no host, its pid alive here but no scrubber.
+    const bystander = fakeScrubber(["secretgate-run-claude"]);
+    writeFileSync(lock, `${bystander.pid} ${new Date().toISOString()}\n`);
+    const again = await purge({ cwd: project, confirm: async () => true, out, graceMs: 200 });
+    expect(alive(bystander)).toBe(true);
+    expect(again.homeKeptReason).toBe("held");
+    expect(again.errors.some((e) => e.includes(String(bystander.pid)) && e.includes("no host"))).toBe(true);
+  });
+
+  it("a scrubber whose lock names this machine's earlier host name is stopped", async () => {
+    const scrubber = fakeScrubber();
+    writeFileSync(join(scrubLockDir(sg), "lock"), `${scrubber.pid} ${hostname()}-before ${new Date().toISOString()}\n`);
+    const report = await purge({ cwd: project, confirm: async () => true, out, graceMs: 2000 });
+    await exited(scrubber);
+    expect(report.stopped).toContain(scrubber.pid);
+    expect(report.homeKept).toBe(false);
+    expect(existsSync(sg)).toBe(false);
+  });
+
+  it("a confirmation aborted with Ctrl-C or Ctrl-D is a no: the report comes back, the tombstone goes", async () => {
+    const aborted = Object.assign(new Error("Aborted with Ctrl+C"), { code: "ABORT_ERR", name: "AbortError" });
+    const report = await purge({
+      cwd: project,
+      confirm: async () => {
+        throw aborted;
+      },
+      out,
+    });
+    expect(report.homeKept).toBe(true);
+    expect(report.homeKeptReason).toBe("unconfirmed");
+    expect(new Vault(sg).list()).toHaveLength(1);
+    expect(existsSync(uninstallTombstone(sg))).toBe(false);
+    expect(report.remaining).toEqual([]);
+    expect(readFileSync(join(home, ".claude", "settings.json"), "utf8")).not.toContain("secretgate");
+  });
+
+  it("the terminal prompt takes Ctrl-C, Ctrl-D and a closed input for a no, and only `purge` for a yes", async () => {
+    const ask = (feed: (input: PassThrough) => void, terminal: boolean) => {
+      const input = new PassThrough();
+      if (terminal) Object.assign(input, { isTTY: true, setRawMode: () => input });
+      const answer = confirmOnTerminal("delete? ", { input, output: new PassThrough(), terminal });
+      setTimeout(() => feed(input), 10);
+      return answer;
+    };
+    expect(await ask((i) => i.write("\x03"), true)).toBe(false);
+    expect(await ask((i) => i.write("\x04"), true)).toBe(false);
+    expect(await ask((i) => i.end(), false)).toBe(false);
+    expect(await ask((i) => i.write("yes\n"), false)).toBe(false);
+    expect(await ask((i) => i.write("purge\n"), false)).toBe(true);
+  });
+
+  it("--dry-run reports what the real run does: what stays, why, and what it would ask", async () => {
+    // A home that holds a file of the user's, and a skills directory linked to dotfiles.
+    writeFileSync(join(sg, "notes.txt"), "mine\n");
+    const dotfiles = join(t, "dotfiles", "skills");
+    mkdirSync(dirname(dotfiles), { recursive: true });
+    renameSync(join(home, ".agents", "skills"), dotfiles);
+    symlinkSync(dotfiles, join(home, ".agents", "skills"));
+    const before = snapshot(t);
+    const dryLines: string[] = [];
+    const dry = await purge({ cwd: project, dryRun: true, confirm: async () => true, out: (l) => dryLines.push(l) });
+    expect(snapshot(t)).toEqual(before);
+    expect(dry.removed).not.toContain(sg);
+    expect(dry.removed).not.toContain(join(home, ".agents", "skills", "secretgate"));
+    expect(dry.homeKeptReason).toBe("foreign");
+
+    const real = await purge({ cwd: project, confirm: async () => true, out });
+    expect(dry.errors).toEqual(real.errors);
+    expect(dry.homeKept).toBe(real.homeKept);
+    expect(dry.homeKeptReason).toBe(real.homeKeptReason);
+    // The real run also removes the backups its own uninstall just made.
+    const extra = real.removed.filter((line) => !dry.removed.includes(line));
+    expect(extra.every((line) => /\.secretgate-backup-/.test(line))).toBe(true);
+    expect(dry.removed.filter((line) => !real.removed.includes(line))).toEqual([]);
+  });
+
+  it("--dry-run without anyone to confirm says the vault would stay", async () => {
+    const dry = await purge({ cwd: project, dryRun: true, out });
+    expect(dry.removed).not.toContain(sg);
+    expect(dry.homeKeptReason).toBe("unconfirmed");
+    const asked: string[] = [];
+    await purge({ cwd: project, dryRun: true, confirm: async () => true, out: (l) => asked.push(l) });
+    expect(asked.some((l) => l.startsWith("would ask before deleting the vault"))).toBe(true);
+  });
+
+  it("Codex plugins and a managed block Codex wrote into: the marks go, the gate stays, nothing is left to name secretgate", async () => {
+    const codex = join(home, ".codex");
+    const config = join(codex, "config.toml");
+    writeFileSync(config, 'model = "gpt-5"\n\n[plugins."github@openai-curated"]\nenabled = true\n');
+    rmSync(join(codex, "hooks.json"), { force: true });
+    installCodex({ codexDir: codex, command: command() });
+    // Codex writes one more setting under the block's [features].
+    writeFileSync(config, readFileSync(config, "utf8").replace("hooks = true\n", "hooks = true\nweb_search = true\n"));
+    expect(readFileSync(config, "utf8")).toContain("secretgate managed");
+
+    const dry = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
+    expect(dry.removed.some((line) => line.includes("secretgate's marks"))).toBe(true);
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    expect(report.errors).toEqual([]);
+    expect(report.remaining).toEqual([]);
+    const toml = readFileSync(config, "utf8");
+    expect(toml).not.toContain("secretgate");
+    const parsed = parseToml(toml) as Record<string, any>;
+    expect(parsed.features).toEqual({ hooks: true, web_search: true });
+    expect(parsed.plugins).toEqual({ "github@openai-curated": { enabled: true } });
+    // A second run has nothing to do.
+    const again = await purge({ cwd: project, confirm: async () => true, out });
+    expect(again.remaining).toEqual([]);
+    expect(again.errors).toEqual([]);
+  });
+
+  it("a home with recorded sensitive copies goes once confirmed", async () => {
+    process.env.SECRETGATE_HOME = sg;
+    recordSensitiveCopies([join(project, "notes.txt")]);
+    expect(existsSync(join(sg, "sensitive-copies"))).toBe(true);
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    expect(report.errors).toEqual([]);
+    expect(report.homeKept).toBe(false);
+    expect(existsSync(sg)).toBe(false);
+  });
+
+  it("never takes the current directory, or a directory whose entries merely share secretgate's names, for its home", async () => {
+    // An empty SECRETGATE_HOME is unset, not the current directory.
+    const proj = join(t, "proj");
+    mkdirSync(join(proj, "bin"), { recursive: true });
+    for (const name of ["config.json", "run.sh", "salt.txt", "config.json.bak"]) writeFileSync(join(proj, name), "mine\n");
+    writeFileSync(join(proj, "bin", "tool"), "#!/bin/sh\n");
+    const before = snapshot(proj);
+    process.env.SECRETGATE_HOME = "";
+    const unset = await purge({ cwd: proj, confirm: async () => true, out });
+    expect(snapshot(proj)).toEqual(before);
+    expect(existsSync(`${proj}.uninstalling`)).toBe(false);
+    // ~/.secretgate was the home.
+    expect(unset.removed).toContain(sg);
+    process.env.SECRETGATE_HOME = sg;
+
+    // The current directory, named as the home: refused, and no tombstone next to it.
+    const cwdHome = await purge({ home: proj, cwd: proj, confirm: async () => true, out });
+    expect(snapshot(proj)).toEqual(before);
+    expect(cwdHome.homeKept).toBe(true);
+    expect(cwdHome.errors.some((e) => e.includes("current directory"))).toBe(true);
+    expect(existsSync(`${proj}.uninstalling`)).toBe(false);
+
+    // `run.sh`, `salt.txt`, `config.json.bak` are not secretgate's names.
+    const named = await purge({ home: proj, cwd: project, confirm: async () => true, out });
+    expect(snapshot(proj)).toEqual(before);
+    expect(named.homeKeptReason).toBe("foreign");
+
+    // Only names secretgate uses, and no vault, salt or pinned program: not taken for its home either.
+    const lookalike = join(t, "lookalike");
+    mkdirSync(join(lookalike, "bin"), { recursive: true });
+    writeFileSync(join(lookalike, "config.json"), "{}\n");
+    writeFileSync(join(lookalike, "bin", "tool"), "#!/bin/sh\n");
+    const look = await purge({ home: lookalike, cwd: project, confirm: async () => true, out });
+    expect(existsSync(join(lookalike, "bin", "tool"))).toBe(true);
+    expect(look.homeKept).toBe(true);
+    expect(look.errors.some((e) => e.includes("nothing in it shows it is secretgate's home"))).toBe(true);
+  });
+
+  it("a Codex uninstall that fails keeps the gate's marks, and says what is left; the next run removes the gate", async () => {
+    const codex = join(home, ".codex");
+    const hooksJson = join(codex, "hooks.json");
+    const config = join(codex, "config.toml");
+    const good = readFileSync(hooksJson, "utf8");
+    writeFileSync(hooksJson, good.replace(/\}\s*$/, ",}\n"));
+    const first = await purge({ cwd: project, confirm: async () => true, out });
+    expect(first.errors.some((e) => e.startsWith(`codex ${codex}`))).toBe(true);
+    expect(first.remaining).toContain(`${hooksJson}: unreadable, names secretgate`);
+    expect(readFileSync(config, "utf8")).toContain("hooks = true # secretgate");
+    expect(first.removed.some((line) => line.includes("secretgate's marks"))).toBe(false);
+
+    // Fixed by hand: the next run takes the hooks and the gate out.
+    writeFileSync(hooksJson, good);
+    const again = await purge({ cwd: project, confirm: async () => true, out });
+    expect(again.errors).toEqual([]);
+    expect(again.remaining).toEqual([]);
+    const parsed = parseToml(readFileSync(config, "utf8")) as Record<string, any>;
+    expect(parsed.features).toEqual({ web_search: true });
+  });
+
+  it("an unparseable Claude Code settings file that names secretgate is reported as left", async () => {
+    const settings = join(home, ".claude", "settings.json");
+    writeFileSync(settings, readFileSync(settings, "utf8").replace(/\}\s*$/, ",}\n"));
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    expect(report.remaining).toContain(`${settings}: unreadable, names secretgate`);
+  });
+
+  it("a custom home already gone is not made again to forget the shell wrapper, and the purge finishes", async () => {
+    const custom = join(home, ".config", "secretgate");
+    process.env.SECRETGATE_HOME = custom;
+    expect(existsSync(custom)).toBe(false);
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    expect(readFileSync(join(home, ".zshrc"), "utf8")).toBe('export PATH="$HOME/bin:$PATH"\n');
+    expect(existsSync(custom)).toBe(false);
+    expect(report.homeKept).toBe(false);
+    expect(report.errors.filter((e) => e.includes(custom))).toEqual([]);
+    const again = await purge({ cwd: project, confirm: async () => true, out });
+    expect(existsSync(custom)).toBe(false);
+    expect(again.errors.filter((e) => e.includes(custom))).toEqual([]);
+  });
+
+  it("--dry-run makes the Claude Code checks the real run makes: a settings file reached through a link out of the home", async () => {
+    const settings = join(home, ".claude", "settings.json");
+    const outside = join(t, "outside");
+    mkdirSync(outside);
+    renameSync(settings, join(outside, "settings.json"));
+    symlinkSync(join(outside, "settings.json"), settings);
+    const dry = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
+    expect(dry.removed.some((line) => line.includes(`claude-code hooks and deny rules (${settings})`))).toBe(false);
+    expect(dry.errors.some((e) => e.includes(settings) && /symbolic link/.test(e))).toBe(true);
+    const real = await purge({ cwd: project, confirm: async () => true, out });
+    expect(real.errors.some((e) => e.includes(settings) && /symbolic link/.test(e))).toBe(true);
+  });
+
+  it("a broken settings file with nothing of secretgate in it fails neither the dry run nor the real one", async () => {
+    const settings = join(project, ".claude", "settings.json");
+    writeFileSync(settings, '{ "model": "opus", }\n');
+    rmSync(`${settings}.secretgate-ownership.json`, { force: true });
+    const dry = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
+    expect(dry.errors.filter((e) => e.includes(settings))).toEqual([]);
+    const real = await purge({ cwd: project, confirm: async () => true, out });
+    expect(real.errors.filter((e) => e.includes(settings))).toEqual([]);
+    expect(readFileSync(settings, "utf8")).toBe('{ "model": "opus", }\n');
+  });
+
+  it("a truncated opencode.json does not keep the OpenCode plugin installed; the dry run says it fails too", async () => {
+    const config = join(home, ".config", "opencode", "opencode.json");
+    writeFileSync(config, '{ "theme": "x" ');
+    const plugin = join(home, ".config", "opencode", "plugins", "secretgate.js");
+    expect(existsSync(plugin)).toBe(true);
+    const dry = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
+    expect(dry.errors.filter((e) => e.includes("opencode"))).toEqual([]);
+    expect(dry.removed.some((line) => line.includes("opencode plugin"))).toBe(true);
+    const real = await purge({ cwd: project, confirm: async () => true, out });
+    expect(existsSync(plugin)).toBe(false);
+    expect(real.errors.filter((e) => e.includes("opencode"))).toEqual([]);
+    expect(readFileSync(config, "utf8")).toBe('{ "theme": "x" ');
+    // One that names the pin and cannot be parsed is reported, in both runs, and the plugin still goes.
+    installOpencode({ configDir: join(home, ".config", "opencode"), pluginContent: "export const SecretgatePlugin = async () => ({});\n" });
+    writeFileSync(config, '{ "plugin": ["secretgate@1.0.0" ');
+    const dry2 = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
+    expect(dry2.errors.some((e) => e.includes("opencode"))).toBe(true);
+    const real2 = await purge({ cwd: project, confirm: async () => true, out });
+    expect(real2.errors.some((e) => e.includes("opencode"))).toBe(true);
+    expect(existsSync(plugin)).toBe(false);
+  });
+
+  it("removes the backups written through a dotfiles link (~/.claude -> ~/dotfiles/claude), and says why when it cannot", async () => {
+    rmSync(join(home, ".claude", "skills"), { recursive: true, force: true });
+    mkdirSync(join(home, "dotfiles"));
+    renameSync(join(home, ".claude"), join(home, "dotfiles", "claude"));
+    symlinkSync(join(home, "dotfiles", "claude"), join(home, ".claude"));
+    const backups = () => readdirSync(join(home, "dotfiles", "claude")).filter((n) => n.includes(".secretgate-backup-"));
+    expect(backups().length).toBeGreaterThan(0);
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    expect(report.errors.filter((e) => e.includes("backup"))).toEqual([]);
+    expect(backups()).toEqual([]);
+    expect(report.remaining.filter((line) => line.includes(".secretgate-backup-"))).toEqual([]);
+  });
+
+  it("removes a skill reached through a dotfiles link (~/.claude -> ~/dotfiles/claude); names a skill it cannot reach", async () => {
+    rmSync(join(home, ".claude", "skills"), { recursive: true, force: true });
+    mkdirSync(join(home, "dotfiles"));
+    renameSync(join(home, ".claude"), join(home, "dotfiles", "claude"));
+    symlinkSync(join(home, "dotfiles", "claude"), join(home, ".claude"));
+    makeSkill(join(home, "dotfiles", "claude", "skills", "secretgate"));
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    expect(existsSync(join(home, "dotfiles", "claude", "skills", "secretgate"))).toBe(false);
+    expect(report.errors.filter((e) => e.includes("skill"))).toEqual([]);
+    expect(report.remaining).toEqual([]);
+  });
+
+  it("a removal of the home that fails partway leaves a home the next run still knows for secretgate's (custom home)", async () => {
+    const custom = join(t, "custom-home");
+    process.env.SECRETGATE_HOME = custom;
+    new Vault(custom).recordSecret("not-a-real-secret-value-5678", "test-rule", "test");
+    mkdirSync(join(custom, "scrub", "x"), { recursive: true });
+    writeFileSync(join(custom, "scrub", "x", "f"), "");
+    chmodSync(join(custom, "scrub", "x"), 0o500);
+    try {
+      const first = await purge({ cwd: project, confirm: async () => true, out });
+      expect(first.errors.some((e) => e.startsWith(`home ${custom}`))).toBe(true);
+      // The markers go last: still there.
+      expect(existsSync(join(custom, "vault.json"))).toBe(true);
+    } finally {
+      chmodSync(join(custom, "scrub", "x"), 0o700);
+    }
+    const second = await purge({ cwd: project, confirm: async () => true, out });
+    expect(second.errors).toEqual([]);
+    expect(existsSync(custom)).toBe(false);
+  });
+
+  it("says when the history scrub is not finished, and finishes it first once confirmed", async () => {
+    requestSweep({ agents: ["claude-code"], transcripts: true });
+    const asked: string[] = [];
+    const kept = await purge({
+      cwd: project,
+      confirm: async (q) => {
+        asked.push(q);
+        return !q.includes("history scrub");
+      },
+      out,
+    });
+    expect(asked[0]).toMatch(/The history scrub was not finished \(a sweep of the transcripts is pending\)/);
+    expect(kept.unscrubbed).toMatch(/sweep of the transcripts is pending/);
+    // The CLI tells the user.
+    install();
+    requestSweep({ agents: ["claude-code"], transcripts: true });
+    const err: string[] = [];
+    await run(["uninstall", "--purge", "--yes"], { stdout: () => {}, stderr: (t) => err.push(t) });
+    expect(err.join("")).not.toMatch(/history scrub was not finished/);
+    expect(existsSync(sweepMarkerPath(sg))).toBe(false);
+  });
+
+  it("tells the user to open a new shell when it removed a shell wrapper", async () => {
+    lines.length = 0;
+    await purge({ cwd: project, confirm: async () => true, out });
+    expect(lines.join("\n")).toMatch(/Open a new shell, or run `unset -f claude codex opencode`/);
+  });
+
+  it("a backup reached through a link that leads out of the home is left alone, with the reason", async () => {
+    const outside = join(t, "elsewhere");
+    rmSync(join(home, ".claude", "skills"), { recursive: true, force: true });
+    renameSync(join(home, ".claude"), outside);
+    symlinkSync(outside, join(home, ".claude"));
+    const report = await purge({ cwd: project, confirm: async () => true, out });
+    const backupErrors = report.errors.filter((e) => e.includes("backup"));
+    expect(backupErrors.length).toBeGreaterThan(0);
+    for (const e of backupErrors) expect(e).toMatch(/reached through a link .* leads outside .* and your home: left alone/);
   });
 
   it("a vault does not make the home again while the uninstall's tombstone is there", () => {
@@ -402,6 +754,29 @@ describe("uninstall --purge", () => {
     rmSync(uninstallTombstone(sg));
     new Vault(sg).recordSecret("a-value-to-record-123", "r", "test");
     expect(existsSync(sg)).toBe(true);
+  });
+
+  it("prompt copies kept under the system temp directory while the home was going go with it", async () => {
+    rmSync(sg, { recursive: true, force: true });
+    writeFileSync(uninstallTombstone(sg), `${process.pid} ${hostname()} ${new Date().toISOString()}\n`);
+    savePendingPrompt("purge-session", "deploy with SECRETGATE_0123456789ab", false, "deploy with SECRETGATE_0123456789ab");
+    rmSync(uninstallTombstone(sg));
+    const fallback = pendingFallbackDir(sg);
+    expect(existsSync(sg)).toBe(false);
+    expect(readdirSync(fallback)).toHaveLength(1);
+    try {
+      new Vault(sg).recordSecret("a-value-to-record-123", "r", "test");
+      const kept = await purge({ cwd: project, confirm: async () => false, out });
+      expect(kept.homeKept).toBe(true);
+      expect(existsSync(fallback)).toBe(true);
+      expect(kept.remaining).toEqual([]);
+      const report = await purge({ cwd: project, confirm: async () => true, out });
+      expect(report.removed).toContain(fallback);
+      expect(existsSync(fallback)).toBe(false);
+      expect(report.remaining).toEqual([]);
+    } finally {
+      rmSync(fallback, { recursive: true, force: true });
+    }
   });
 
   it("keeps the trust of a project it cannot look into", async () => {
@@ -490,6 +865,22 @@ describe("secretgate uninstall --purge (CLI)", () => {
     expect(await run(["uninstall", "--purge", "--yes"], c.io)).toBe(0);
     expect(existsSync(sg)).toBe(false);
     expect(c.text()).toContain("nothing of secretgate is left");
+  });
+
+  it("--yes without a terminal never says to pass --yes: it says why the home stayed", async () => {
+    writeFileSync(join(sg, "notes.txt"), "mine\n");
+    const c = capture();
+    expect(await run(["uninstall", "--purge", "--yes"], c.io)).toBe(1);
+    expect(c.text()).not.toContain("pass --yes");
+    expect(c.err()).toContain("notes.txt");
+  });
+
+  it("--dry-run prints the errors the real run would print", async () => {
+    const bystander = fakeScrubber(["secretgate-run-claude"]);
+    const c = capture();
+    expect(await run(["uninstall", "--purge", "--dry-run", "--yes"], c.io)).toBe(0);
+    expect(c.err()).toContain(`pid ${bystander.pid}`);
+    expect(c.text()).toContain(`would keep: ${sg}`);
   });
 
   it("--dry-run changes nothing", async () => {

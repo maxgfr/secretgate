@@ -22,4 +22,6 @@ process.env.SECRETGATE_NO_HISTORY_SCRUB = "1";
 // Run from inside an agent, the suite would inherit its session; the tests that need one set it.
 delete process.env.CLAUDE_CODE_SESSION_ID;
 delete process.env.CODEX_THREAD_ID;
+// Claude Code names the session's project to every hook: here, the throwaway home.
+process.env.CLAUDE_PROJECT_DIR = home;
 afterAll(() => rmSync(home, { recursive: true, force: true }));

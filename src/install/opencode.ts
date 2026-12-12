@@ -27,10 +27,14 @@ export function opencodePluginFile(configDir: string): string {
 
 // Earlier releases wrote `plugin/secretgate.js` (singular): OpenCode 2 still
 // loads that directory, so a stale copy there would run beside the new one.
-function removeStalePlugin(configDir: string): boolean {
+function staleOurs(configDir: string): boolean {
   const stale = join(configDir, "plugin", "secretgate.js");
-  if (!existsSync(stale) || !readFileSync(stale, "utf8").includes(OWNERSHIP_MARKER)) return false;
-  rmSync(stale);
+  return existsSync(stale) && readFileSync(stale, "utf8").includes(OWNERSHIP_MARKER);
+}
+
+function removeStalePlugin(configDir: string): boolean {
+  if (!staleOurs(configDir)) return false;
+  rmSync(join(configDir, "plugin", "secretgate.js"));
   return true;
 }
 
@@ -86,7 +90,8 @@ export function installOpencode(options: OpencodeInstallOptions): EditReport {
 // Returns the new text, or undefined when there is nothing to change.
 function withoutNpmPin(path: string): string | undefined {
   const text = readFileSync(path, "utf8");
-  if (text.trim() === "") return undefined;
+  // A file that names no `secretgate@` pin has nothing to edit, parsed or not.
+  if (text.trim() === "" || !text.includes("secretgate@")) return undefined;
   const errors: ParseError[] = [];
   const cfg = parseJsonc(text, errors, { allowTrailingComma: true, disallowComments: false }) as unknown;
   if (errors.length > 0) throw new SettingsParseError(path, printParseErrorCode(errors[0]!.error));
@@ -99,29 +104,41 @@ function withoutNpmPin(path: string): string | undefined {
   return applyEdits(text, modify(text, ["plugin"], kept.length > 0 ? kept : undefined, fmt));
 }
 
-export function uninstallOpencode({ configDir }: { configDir: string }): EditReport {
+/**
+ * The plugin files go whatever the configs hold: OpenCode would load them
+ * still. A config's legacy `secretgate@` pin is edited out only when the file
+ * can be read and parsed; one that cannot is left whole, and its error comes
+ * back in `failed` (the plugin files are gone all the same). `dryRun`: the
+ * same reads and checks, nothing written.
+ */
+export function uninstallOpencode({ configDir, dryRun = false }: { configDir: string; dryRun?: boolean }): EditReport & { failed?: Error } {
   const target = opencodePluginFile(configDir);
-  // Every config is read and checked before anything is removed: a file that
-  // cannot be parsed stops the uninstall whole, never half-way.
   const edits: Array<{ path: string; text: string }> = [];
+  let failed: Error | undefined;
   for (const name of ["opencode.json", "opencode.jsonc"]) {
     const path = join(configDir, name);
     if (!existsSync(path)) continue;
-    // The user's own file: a link may lead into the home directory, no further.
-    assertWithin(path, [homedir(), dirname(configDir)]);
-    const text = withoutNpmPin(path);
-    if (text !== undefined) edits.push({ path, text });
+    try {
+      // The user's own file: a link may lead into the home directory, no further.
+      assertWithin(path, [homedir(), dirname(configDir)]);
+      const text = withoutNpmPin(path);
+      if (text !== undefined) edits.push({ path, text });
+    } catch (err) {
+      failed ??= err instanceof Error ? err : new Error(String(err));
+    }
   }
   let changed = false;
   if (existsSync(target) && readFileSync(target, "utf8").includes(OWNERSHIP_MARKER)) {
-    rmSync(target);
+    if (!dryRun) rmSync(target);
     changed = true;
   }
-  if (removeStalePlugin(configDir)) changed = true;
+  if (dryRun ? staleOurs(configDir) : removeStalePlugin(configDir)) changed = true;
   for (const { path, text } of edits) {
-    copyFileSync(path, `${path}.secretgate-backup-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`);
-    rewriteFileAtomic(path, text);
+    if (!dryRun) {
+      copyFileSync(path, `${path}.secretgate-backup-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`);
+      rewriteFileAtomic(path, text);
+    }
     changed = true;
   }
-  return { path: target, changed };
+  return { path: target, changed, ...(failed ? { failed } : {}) };
 }

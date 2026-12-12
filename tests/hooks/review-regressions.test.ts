@@ -402,7 +402,7 @@ describe("GLM review · an @-mentioned sensitive file is never sent as it is", (
   it("masks the values of @.env, warns the model of @server.pem, leaves fixtures and ordinary files alone", async () => {
     scope(undefined);
     writeFileSync(join(proj, ".env"), `API_TOKEN=${FAKE.genericSecret}\n`);
-    writeFileSync(join(proj, "server.pem"), "# no key in it yet\n");
+    writeFileSync(join(proj, "server.pem"), "# nothing in it yet\n");
     mkdirSync(join(proj, "tests", "fixtures"), { recursive: true });
     writeFileSync(join(proj, "tests", "fixtures", "server.pem"), "x\n");
     // Values to mask: the prompt goes as a masked copy (the host inlines the file itself).

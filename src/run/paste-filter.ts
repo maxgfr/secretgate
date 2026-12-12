@@ -5,6 +5,18 @@ const END = "\x1b[201~";
 
 export const PASTE_IDLE_MS = 3000;
 
+// What the terminal writes on its own, not the user: focus in/out, mouse and
+// wheel reports (SGR, urxvt, X10), cursor-position, status, device-attribute,
+// mode, keyboard-flags and window-size replies, OSC and DCS replies.
+const TERMINAL_REPORT =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: escape sequences are made of control characters.
+  /\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[\d+;\d+;\d+M|\x1b\[M[\s\S]{3}|\x1b\[\d+;\d+R|\x1b\[[?>=][\d;]*c|\x1b\[\??[\d;]*n|\x1b\[\??[\d;]*\$y|\x1b\[\?\d*u|\x1b\[[\d;]*t|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1bP[\s\S]*?\x1b\\/g;
+
+/** `text` without what the terminal wrote on its own. */
+export function withoutTerminalReports(text: string): string {
+  return text.replace(TERMINAL_REPORT, "");
+}
+
 // Keep only the longest suffix that could become a marker on the next push.
 function partialMarker(text: string, marker: string): number {
   for (let n = Math.min(text.length, marker.length - 1); n > 0; n--) {
@@ -26,6 +38,7 @@ export function createPasteFilter({ redact, window = MASK_WINDOW }: { redact: (t
   let opened = false;
   let failed = false;
   let userEnter = false;
+  let userInput = false;
   let depth = 0;
   let released = "";
   let releasedStart = 0;
@@ -92,6 +105,7 @@ export function createPasteFilter({ redact, window = MASK_WINDOW }: { redact: (t
   return {
     push(chunk: string): string {
       userEnter = false;
+      userInput = withoutTerminalReports(chunk) !== "";
       let data = pending + chunk;
       if (released) {
         // Only the very next chunk may complete a released prefix. Holding
@@ -128,7 +142,8 @@ export function createPasteFilter({ redact, window = MASK_WINDOW }: { redact: (t
         const ready = data.slice(0, hit?.at ?? data.length - held);
         if (mode === "normal") {
           out += ready;
-          if (ready) userEnter = ready.endsWith("\r");
+          const keys = withoutTerminalReports(ready);
+          if (keys) userEnter = keys.endsWith("\r");
         } else out += append(ready);
         if (!hit) {
           pending = data.slice(data.length - held);
@@ -147,6 +162,10 @@ export function createPasteFilter({ redact, window = MASK_WINDOW }: { redact: (t
         data = data.slice(hit.at + hit.marker.length);
       }
       return out;
+    },
+    /** The last chunk held something the user typed or pasted, not only terminal reports. */
+    get userInput(): boolean {
+      return userInput;
     },
     get userEnter(): boolean {
       return userEnter && mode === "normal" && !pending;

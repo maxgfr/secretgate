@@ -243,3 +243,45 @@ it.each(["\x1b", "\x1b["])("does not hold typed characters after a released %j",
     vi.useRealTimers();
   }
 });
+
+it("tells what the terminal wrote on its own from what the user typed", () => {
+  const filter = createPasteFilter({ redact: (text) => text });
+  // Focus out/in, a wheel report (SGR, urxvt, X10), a cursor-position and
+  // device-attribute reply, keyboard flags, a window size, OSC and DCS replies.
+  for (const report of [
+    "\x1b[O",
+    "\x1b[I",
+    "\x1b[<65;10;5M",
+    "\x1b[<0;3;4m",
+    "\x1b[96;10;5M",
+    "\x1b[Ma!#",
+    "\x1b[12;40R",
+    "\x1b[?62;22c",
+    "\x1b[>1;10;0c",
+    "\x1b[0n",
+    "\x1b[?997;1n",
+    "\x1b[?2026;2$y",
+    "\x1b[?1u",
+    "\x1b[48;24;80;480;960t",
+    "\x1b]11;rgb:0000/0000/0000\x07",
+    "\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+    "\x1bP>|xterm(390)\x1b\\",
+    "\x1b[O\x1b[I",
+  ]) {
+    expect(filter.push(report)).toBe(report);
+    expect(filter.userInput).toBe(false);
+    expect(filter.userEnter).toBe(false);
+  }
+  // Keys, arrows, Escape (held a moment), a paste: the user's.
+  for (const typed of ["a", "\x1b[A", "\x7f", "\x1b", paste("text")]) {
+    filter.push(typed);
+    expect(filter.userInput).toBe(true);
+    filter.flush();
+  }
+  // An Enter that comes with a report is still an Enter.
+  filter.push("\r\x1b[O");
+  expect(filter.userInput).toBe(true);
+  expect(filter.userEnter).toBe(true);
+  filter.push("\x1b[I\r");
+  expect(filter.userEnter).toBe(true);
+});

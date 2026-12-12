@@ -14,6 +14,7 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
   // Codex also rejects the Claude-only suppressOriginalPrompt field.
   // Stop answers with empty stdout: Codex validates hook output strictly.
   const r = await handleClaudeCode(event, rawStdin, {
+    codex: true,
     notices: false,
     blockFallback: true,
     suppressOriginalPrompt: false,

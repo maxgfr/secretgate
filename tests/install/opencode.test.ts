@@ -130,10 +130,24 @@ describe("uninstallOpencode — JSONC configs", () => {
     expect(after).not.toContain("secretgate@");
   });
 
-  it("removes nothing when a config cannot be parsed", () => {
+  it("removes the plugin even when a config cannot be parsed, and reports one that names the pin", () => {
     installOpencode({ configDir: configDir(), pluginSource: bundle });
     writeFileSync(join(configDir(), "opencode.json"), '{ "plugin": [');
-    expect(() => uninstallOpencode({ configDir: configDir() })).toThrow(SettingsParseError);
+    const r = uninstallOpencode({ configDir: configDir() });
+    expect(r.changed).toBe(true);
+    expect(r.failed).toBeUndefined();
+    expect(existsSync(join(configDir(), "plugins", "secretgate.js"))).toBe(false);
+    installOpencode({ configDir: configDir(), pluginSource: bundle });
+    writeFileSync(join(configDir(), "opencode.json"), '{ "plugin": ["secretgate@1.0.0" ');
+    const again = uninstallOpencode({ configDir: configDir() });
+    expect(again.failed).toBeInstanceOf(SettingsParseError);
+    expect(existsSync(join(configDir(), "plugins", "secretgate.js"))).toBe(false);
+    expect(readFileSync(join(configDir(), "opencode.json"), "utf8")).toBe('{ "plugin": ["secretgate@1.0.0" ');
+  });
+
+  it("a dry run removes nothing and says what would go", () => {
+    installOpencode({ configDir: configDir(), pluginSource: bundle });
+    expect(uninstallOpencode({ configDir: configDir(), dryRun: true }).changed).toBe(true);
     expect(existsSync(join(configDir(), "plugins", "secretgate.js"))).toBe(true);
   });
 

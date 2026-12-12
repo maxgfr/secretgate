@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
@@ -9,9 +9,21 @@ import { AUTO_PASS_FLAG, historyScrubDisabled, scrubHistoryAsync } from "../hist
 import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
+import { isSensitiveCopy, trackSensitiveCopies } from "../hooks/tool-decisions.js";
+import { MarkerFallbackVault } from "../mask-stream.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
-import { sensitivePathMatch } from "../paths.js";
-import { maskSensitiveText, maskSensitiveValues, redactReason, restorePlaceholders } from "../redact.js";
+import { canonical, hostLoadedFile, sensitivePathMatch } from "../paths.js";
+import { analyzeShell } from "../shell-paths.js";
+import {
+  knownSensitiveValues,
+  loadedValues,
+  maskKnownValues,
+  maskSensitiveText,
+  maskSensitiveValues,
+  mergeKnown,
+  redactReason,
+  restorePlaceholders,
+} from "../redact.js";
 import { accessViolation, filterSearchOutput, promptScopeViolations } from "../scope.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 
@@ -33,6 +45,12 @@ import { defaultVaultHome, Vault } from "../vault/vault.js";
 // exports — the plugin loader treats extra exports as plugins.
 
 const ALLOW_TAG = "[allow-secret]";
+
+// Every vault that records secrets here is one that still masks when it
+// fails (a missing or unreadable key, a held lock, an uninstall under way):
+// each value becomes a fixed marker, not restorable, never sent — the prompt
+// or the output is masked, not withheld whole.
+const maskingVault = (): Vault => new MarkerFallbackVault();
 
 // Mutate every string property of a container (object/array) in place.
 // `fnValue`, when given, maps the values instead of `fn`, knowing their key.
@@ -75,6 +93,23 @@ interface PromptPart {
   mime?: unknown;
 }
 
+// Does this call write a file the host loads into the model's context by itself (see hostLoadedFile)?
+function writesHostLoaded(tool: string, args: Record<string, any>, project: string): boolean {
+  try {
+    const call = extractToolCall(tool, args);
+    const cwd = typeof args.workdir === "string" ? resolve(project, args.workdir) : project;
+    const paths =
+      call.kind === "shell" && call.command !== undefined
+        ? analyzeShell(call.command, { cwd })
+            .refs.filter((r) => r.kind === "write")
+            .map((r) => r.path)
+        : call.paths;
+    return paths.some((p) => hostLoadedFile(p, cwd));
+  } catch {
+    return false;
+  }
+}
+
 // The file an attachment part inlines (an @mention), when it is a local file.
 function attachedPath(part: PromptPart): string | undefined {
   if (typeof part.url !== "string" || !part.url.startsWith("file:")) return undefined;
@@ -100,7 +135,7 @@ function maskedAttachment(path: string, allowlist: UserAllowlist, budget: Attach
     const st = statSync(path);
     if (!st.isFile() || st.size > budget.left || performance.now() >= budget.deadline) return undefined;
     budget.left -= st.size;
-    return maskSensitiveText(readFileSync(path, "utf8"), new Vault(), "opencode:attachment", { allowlist }, budget.deadline);
+    return maskSensitiveText(readFileSync(path, "utf8"), maskingVault(), "opencode:attachment", { allowlist }, budget.deadline);
   } catch {
     return undefined;
   }
@@ -350,7 +385,12 @@ const SecretgatePlugin = {
           try {
             if (!redact) {
               const { allowlist } = loadConfig(cwd);
-              redact = remembered(allowlist, eventRedactor(new Vault(), "opencode:history", allowlist));
+              const vault = maskingVault();
+              // Values masked before (a file a write restored them into, inlined by an @mention): their placeholders first.
+              const known = knownSensitiveValues(vault);
+              const until = performance.now() + SCAN_DEADLINE_MS / 4;
+              const rules = eventRedactor(vault, "opencode:history", allowlist);
+              redact = remembered(allowlist, known.length > 0 ? (s: string) => rules(maskKnownValues(s, known, until)) : rules);
             }
             mutateStringsInPlace(part, redact);
           } catch {
@@ -396,7 +436,7 @@ const SecretgatePlugin = {
       // A note that cannot be checked for the prompt's credentials loses its details.
       const safeReason = (reason: string, bare: string) => {
         try {
-          return redactReason(promptText, reason, new Vault(), SCAN_DEADLINE_MS);
+          return redactReason(promptText, reason, maskingVault(), SCAN_DEADLINE_MS);
         } catch {
           return bare;
         }
@@ -428,13 +468,14 @@ const SecretgatePlugin = {
         }
       }
       if (off) return;
-      // An attached sensitive file (an @mention) is replaced by its content,
-      // every value in it masked (sensitive mode), or by a note when it cannot
-      // be masked; test fixtures are exempt, as for the read tool.
+      // An attached sensitive file (an @mention), or a file one was copied
+      // to, is replaced by its content, every value in it masked (sensitive
+      // mode), or by a note when it cannot be masked; test fixtures are
+      // exempt, as for the read tool.
       const budget: AttachmentBudget = { deadline: performance.now() + SCAN_DEADLINE_MS, left: SCAN_CAP };
       for (const part of parts) {
         const path = part && typeof part === "object" && part.type === "file" ? attachedPath(part) : undefined;
-        if (path && sensitivePathMatch(path, cfg.allowlist, cwd)) {
+        if (path && (sensitivePathMatch(path, cfg.allowlist, cwd) || isSensitiveCopy(canonical(path)))) {
           for (const key of ["url", "filename", "mime"] as const) delete part[key];
           part.type = "text";
           const masked = maskedAttachment(path, cfg.allowlist, budget);
@@ -456,8 +497,12 @@ const SecretgatePlugin = {
       }
       let mapped: Array<string | undefined>;
       try {
-        const vault = new Vault();
-        const redact = eventRedactor(vault, "opencode:prompt", cfg.allowlist, undefined, UNSCANNED_PROMPT_NOTICE);
+        const vault = maskingVault();
+        const rules = eventRedactor(vault, "opencode:prompt", cfg.allowlist, undefined, UNSCANNED_PROMPT_NOTICE);
+        // A value masked before, typed again or in an attached file: its placeholder, whatever the rules make of it.
+        const known = knownSensitiveValues(vault);
+        const until = performance.now() + SCAN_DEADLINE_MS / 4;
+        const redact = (text: string): string => rules(maskKnownValues(text, known, until));
         mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? redact(part.text) : undefined));
       } catch {
         // Nothing could be masked (a storage error): what would have been
@@ -613,7 +658,7 @@ const SecretgatePlugin = {
         if (typeof prompt.text === "string") {
           let text: string;
           try {
-            text = eventRedactor(new Vault(), "opencode:prompt", {}, undefined, UNSCANNED_PROMPT_NOTICE)(prompt.text);
+            text = eventRedactor(maskingVault(), "opencode:prompt", {}, undefined, UNSCANNED_PROMPT_NOTICE)(prompt.text);
           } catch {
             text = UNSCANNED_PROMPT_NOTICE;
           }
@@ -684,16 +729,26 @@ const SecretgatePlugin = {
         restoreBash = cfg.restoreBash === true;
         // Disabled: skip the secret checks, but keep the scope and keep restoring
         // placeholders so a disabled run never writes a dead SECRETGATE_ token.
-        remember(event, preToolPolicy(extractToolCall(tool, args), cfg, cwd, { disabled: off }));
+        const call = extractToolCall(tool, args);
+        const decision = preToolPolicy(call, cfg, cwd, { disabled: off });
+        remember(event, decision);
+        // What it copies a sensitive file to, and a write that restores
+        // sensitive-mode placeholders (read before they are restored below).
+        trackSensitiveCopies(decision, call, args, cwd, RESTORE_TOOLS.has(tool), tool);
       } catch {
         // What the call touches could not be checked: its output is masked as sensitive.
         remember(event, { action: "mask-output", reason: UNCHECKED_CALL });
       }
       // OpenCode 2 names its shell tool `shell`; `restoreBash` applies to it.
-      if (RESTORE_TOOLS.has(tool) || ((tool === "shell" || tool === "bash") && restoreBash)) {
+      // A file OpenCode loads into the model's context by itself (AGENTS.md)
+      // keeps its placeholders: no hook would see that text again.
+      if ((RESTORE_TOOLS.has(tool) || ((tool === "shell" || tool === "bash") && restoreBash)) && !writesHostLoaded(tool, args, cwd)) {
         try {
           const vault = new Vault();
-          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault).text);
+          const used = new Set<string>();
+          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault, used).text);
+          // The values are on disk now: later results are looked through for them.
+          vault.markRestored(used);
         } catch {
           // The vault cannot be read: the call runs with its placeholders.
         }
@@ -734,7 +789,7 @@ const SecretgatePlugin = {
     const screenResult = (result: Record<string, any>, event: any, tool: string, decision: PreDecision | undefined): void => {
       try {
         const { off, cfg } = stateFor(event?.sessionID);
-        const vault = new Vault();
+        const vault = maskingVault();
         const redact = off ? (s: string) => s : eventRedactor(vault, `opencode:${tool}`, cfg.allowlist);
         if (decision?.action === "withhold-output") {
           withholdInPlace(result, redact(`[secretgate withheld this tool output: ${decision.reason}]`));
@@ -742,10 +797,21 @@ const SecretgatePlugin = {
         }
         const kind = extractToolCall(tool, event?.input).kind;
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
+        // Values masked before and now on disk, back verbatim (a Read of a file a write restored them into, a copy's `git diff`): their placeholders first.
+        // A command that only loaded a sensitive file into its environment: that file's values too.
+        const known = off ? [] : mergeKnown(knownSensitiveValues(vault), decision?.values ? loadedValues(vault, decision.values) : []);
+        if (known.length > 0) {
+          const until = performance.now() + SCAN_DEADLINE_MS / 4;
+          mutateStringsInPlace(
+            result,
+            (s) => s,
+            (k, v) => (STRUCTURAL_KEYS.has(k) ? v : maskKnownValues(v, known, until)),
+          );
+        }
         mutateStringsInPlace(result, redact);
         // A sensitive read: every value left in the result is masked too,
         // under its own deadline (this runs in OpenCode's process).
-        if (decision?.action === "mask-output") {
+        if (decision?.action === "mask-output" && decision.values === undefined) {
           const deadline = performance.now() + SCAN_DEADLINE_MS;
           mutateStringsInPlace(
             result,
@@ -766,7 +832,7 @@ const SecretgatePlugin = {
         if (!error || typeof error !== "object") return;
         const { off, cfg } = stateFor(event.sessionID);
         if (off) return;
-        const redact = eventRedactor(new Vault(), `opencode:${tool}`, cfg.allowlist);
+        const redact = eventRedactor(maskingVault(), `opencode:${tool}`, cfg.allowlist);
         if (typeof error.message === "string") {
           const message = redact(error.message);
           if (message !== error.message) error.message = message;
