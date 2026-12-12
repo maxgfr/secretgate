@@ -103,7 +103,12 @@ describe("run", () => {
 
 const bundle = join(__dirname, "../../scripts/secretgate.mjs");
 function realChild(script: string) {
-  const child = spawn(process.execPath, [bundle, "run", "--", process.execPath, "-e", script], { stdio: "pipe", env: process.env });
+  const child = spawn(process.execPath, [bundle, "run", "--", process.execPath, "-e", script], {
+    stdio: "pipe",
+    env: process.env,
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  });
   let stdout = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
     stdout += chunk;
@@ -231,7 +236,7 @@ it.each([
   writeFileSync(command, `#!/bin/sh\nexec "${process.execPath}" -e 'process.stdin.once("data", b => { process.stdout.write(b); process.exit(0); })'\n`, {
     mode: 0o755,
   });
-  const child = spawn(process.execPath, [bundle, "run", "--", command, ...args], { stdio: "pipe", env: process.env });
+  const child = spawn(process.execPath, [bundle, "run", "--", command, ...args], { stdio: "pipe", env: process.env, timeout: 30_000, killSignal: "SIGKILL" });
   let output = "";
   child.stdout.on("data", (b) => {
     output += b.toString();
@@ -253,7 +258,12 @@ it("buffers and scans piped stdin when mcp is a Codex exec prompt", async () => 
   writeFileSync(command, `#!/bin/sh\nexec "${process.execPath}" -e 'process.stdin.once("data", b => { process.stdout.write(b); process.exit(0); })'\n`, {
     mode: 0o755,
   });
-  const child = spawn(process.execPath, [bundle, "run", "--", command, "exec", "mcp"], { stdio: "pipe", env: process.env });
+  const child = spawn(process.execPath, [bundle, "run", "--", command, "exec", "mcp"], {
+    stdio: "pipe",
+    env: process.env,
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  });
   let stdout = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
     stdout += chunk;
@@ -495,7 +505,7 @@ it("masks a piped input with markers when the vault cannot be read, rather than 
 
 // The terminal path (Bun, a pty) as `init`'s shell function runs it.
 const which = (cmd: string): string | undefined => {
-  const out = spawnSync("sh", ["-c", `command -v ${cmd}`], { encoding: "utf8" }).stdout.trim();
+  const out = spawnSync("sh", ["-c", `command -v ${cmd}`], { encoding: "utf8", timeout: 10_000 }).stdout.trim();
   return out && existsSync(out) ? out : undefined;
 };
 const BUN = which("bun");

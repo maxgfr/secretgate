@@ -32,9 +32,14 @@ function runBundle(args: string[], stdin?: string, cwd?: string): Promise<{ stdo
   return new Promise((resolvePromise) => {
     const t0 = performance.now();
     // A hook's answer can carry a large redacted output whole.
-    const child = execFile(process.execPath, [BUNDLE, ...args], { env, maxBuffer: 256 * 1024 * 1024, ...(cwd ? { cwd } : {}) }, (err, stdout, stderr) => {
-      resolvePromise({ stdout, stderr, code: child.exitCode ?? (err ? 1 : 0), ms: performance.now() - t0 });
-    });
+    const child = execFile(
+      process.execPath,
+      [BUNDLE, ...args],
+      { env, maxBuffer: 256 * 1024 * 1024, timeout: 90_000, killSignal: "SIGKILL", ...(cwd ? { cwd } : {}) },
+      (err, stdout, stderr) => {
+        resolvePromise({ stdout, stderr, code: child.exitCode ?? (err ? 1 : 0), ms: performance.now() - t0 });
+      },
+    );
     if (stdin !== undefined) child.stdin!.end(stdin);
     else child.stdin!.end();
   });
@@ -146,9 +151,14 @@ describe.skipIf(!existsSync(BUNDLE))("bundle e2e", () => {
     symlinkSync(join(__dirname, "..", ".."), linkDir);
     const linkedBundle = join(linkDir, "scripts", "secretgate.mjs");
     const r = await new Promise<{ stdout: string; code: number }>((res) => {
-      const child = execFile(process.execPath, [linkedBundle, "hook", "claude-code", "user-prompt-submit"], { env }, (_e, stdout) => {
-        res({ stdout, code: child.exitCode ?? 0 });
-      });
+      const child = execFile(
+        process.execPath,
+        [linkedBundle, "hook", "claude-code", "user-prompt-submit"],
+        { env, timeout: 30_000, killSignal: "SIGKILL" },
+        (_e, stdout) => {
+          res({ stdout, code: child.exitCode ?? 0 });
+        },
+      );
       child.stdin!.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", cwd: home, prompt: `token ${FAKE.githubPat}` }));
     });
     expect(JSON.parse(r.stdout).decision).toBe("block");

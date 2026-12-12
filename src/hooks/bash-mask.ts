@@ -12,14 +12,20 @@ import { childInvocation, type Invocation } from "../self.js";
 //     masker) and a (masker → shell). The shell opens them read-write first,
 //     so no open ever waits and the masker sees no early end of file.
 //   - The masker starts detached, in a subshell: it is not one of the shell's
-//     jobs, so a bare `wait` in the command does not wait for it.
-//   - The command runs only once the masker says `ready`. One that does not
-//     start (`fail`, or nothing in 10 s) leaves the command unmasked
-//     (PostToolUse still sees a successful call), never stuck on a full pipe.
+//     jobs, so a bare `wait` in the command does not wait for it. The
+//     subshell's own stderr is /dev/null: a masker stopped (below) is not
+//     reported there.
+//   - The command runs only once the masker says `ready <pid>`. One that
+//     does not start (`fail`, or nothing in 10 s) leaves the command
+//     unmasked (PostToolUse still sees a successful call), never stuck on a
+//     full pipe.
 //   - After the command: fds restored, `done` sent, and the shell waits for
-//     the masker's `done` (all the command printed is out), at most 10 s: a
-//     job the command left in the background may hold the output open, and
-//     its later output is still masked as it comes.
+//     the masker's answer: `done` (all the command printed is out) or `bg`
+//     (it is out, and a job the command left in the background still holds
+//     the output: the masker keeps masking the job's output as it comes,
+//     until its end). A masker that answers neither within 5 s is stuck: it
+//     is stopped, with a notice on stderr — what it still held is lost,
+//     never printed raw.
 //   - The masker unlinks the FIFOs and removes their directory as soon as
 //     it holds them all open (so does the shell, when the masker does not
 //     start): nothing is left behind, whatever happens next.
@@ -81,6 +87,7 @@ export const WRAPPER_COMMANDS = [
   "unset",
   "true",
   "exit",
+  "kill",
   "case",
   "if",
   "for",
@@ -91,25 +98,31 @@ export const WRAPPER_COMMANDS = [
 // unlinked one by one (the masker unlinks them itself as soon as it has them open).
 const CLEAN = `if [ -n "$__sg_d" ]; then for __sg_f in o e c a; do unlink "$__sg_d/$__sg_f" || true; done; rmdir "$__sg_d" || true; fi 2>/dev/null`;
 
+// Seconds the shell waits for the masker's `done` or `bg`; past them, the
+// masker is stopped (no answer at all: one that said `fail` is gone already).
+const DONE_WAIT_S = 5;
+const STOP_MASKER = `if [ -z "$__sg_x" ] && [ -n "$__sg_p" ]; then kill $__sg_p || true; fi 2>/dev/null`;
+const STOPPED_NOTICE = `[secretgate: the output masker did not finish within ${DONE_WAIT_S} s and was stopped, so the end of this output may be missing]`;
+
 // The teardown when the command ends the shell: fds 8 and 9 may be closed
 // there (the group closes them), so stdout and stderr go nowhere instead.
 // The wrapper's own lines are not traced (`set -x`); its variables are never
 // unset, only emptied, so a command that set `-u` reads them all the same.
 // (The leading space keeps a quote off the brace.)
-const EXIT_TRAP = ` { set +x; } 2>/dev/null; if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; read -t 10 -u 7 __sg_x || true; __sg_d=; fi`;
+const EXIT_TRAP = ` { set +x; } 2>/dev/null; if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; __sg_x=; read -t ${DONE_WAIT_S} -u 7 __sg_x || true; ${STOP_MASKER}; __sg_d=; fi`;
 
 const SETUP = (masker: string): string =>
   [
     `if __sg_d=$(mktemp -d -t secretgate-mask.XXXXXX 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a"; then :; else ${CLEAN}; __sg_d=; fi`,
-    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d"; echo fail >&7 ) </dev/null >&8 2>&9 & ); __sg_x=; read -t 10 -u 7 __sg_x || true; if [ "$__sg_x" != ready ]; then exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=; else trap '${EXIT_TRAP}' EXIT; fi; fi`,
+    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d" >&8 2>&9; echo fail >&7 ) </dev/null >/dev/null 2>&1 & ); __sg_x=; __sg_p=; read -t 10 -u 7 __sg_x __sg_p || true; case $__sg_x in ready*) trap '${EXIT_TRAP}' EXIT;; *) exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=;; esac; fi`,
   ].join("\n");
 
 // After the command: its status kept, tracing (`set -x`) off for the
 // wrapper's own lines and back on after them, untraced.
 const TEARDOWN = [
   "{ __sg_rc=$?; __sg_xt=; case $- in *x*) __sg_xt=1; set +x;; esac; } 2>/dev/null",
-  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; read -t 10 -u 7 __sg_x || true; exec 6>&- 7<&-; fi`,
-  "__sg_d=; unset __sg_x __sg_f",
+  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; __sg_x=; read -t ${DONE_WAIT_S} -u 7 __sg_x || true; case $__sg_x in done|bg) ;; *) ${STOP_MASKER}; echo "${STOPPED_NOTICE}" >&2;; esac; exec 6>&- 7<&-; fi`,
+  "__sg_d=; unset __sg_x __sg_p __sg_f",
   `if [ -n "$__sg_xt" ]; then unset __sg_xt; { set -x; (exit $__sg_rc); } 2>/dev/null; else unset __sg_xt; (exit $__sg_rc); fi`,
 ].join("\n");
 

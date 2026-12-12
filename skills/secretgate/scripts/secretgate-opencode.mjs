@@ -12241,8 +12241,9 @@ function extractToolCall(toolName, toolInput) {
 }
 
 // src/mask-stream.ts
-import { closeSync as closeSync6, constants as constants2, createReadStream, lstatSync as lstatSync5, openSync as openSync6, readSync as readSync3, rmdirSync, unlinkSync as unlinkSync4, writeSync as writeSync4 } from "fs";
+import { closeSync as closeSync6, constants as constants2, lstatSync as lstatSync5, openSync as openSync6, readSync as readSync3, rmdirSync, unlinkSync as unlinkSync4, writeSync as writeSync4 } from "fs";
 import { basename as basename9, join as join13 } from "path";
+import { StringDecoder } from "string_decoder";
 var UNRESTORABLE_MARKER = "[secretgate:masked]";
 var MarkerFallbackVault = class extends Vault {
   /** Whether a value had to become the marker. */

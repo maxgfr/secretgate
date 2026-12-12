@@ -57,7 +57,9 @@ const masker = (): string => maskerCommand({ file: process.execPath, args: [bund
 const SHELLS = (() => {
   const found = new Map<string, string>();
   for (const candidate of ["bash", "/bin/bash", "zsh", "/bin/zsh"]) {
-    const which = candidate.startsWith("/") ? candidate : spawnSync("sh", ["-c", `command -v ${candidate}`], { encoding: "utf8" }).stdout.trim();
+    const which = candidate.startsWith("/")
+      ? candidate
+      : spawnSync("sh", ["-c", `command -v ${candidate}`], { encoding: "utf8", timeout: 10_000 }).stdout.trim();
     if (!which || !existsSync(which)) continue;
     const real = realpathSync(which);
     if (![...found.values()].includes(real)) found.set(which, real);
@@ -66,7 +68,7 @@ const SHELLS = (() => {
 })();
 
 const BUN = (() => {
-  const which = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8" }).stdout.trim();
+  const which = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8", timeout: 10_000 }).stdout.trim();
   return which && existsSync(which) ? which : undefined;
 })();
 
@@ -80,17 +82,15 @@ interface Ran {
   exitedAfter: number;
 }
 
-// As Claude Code runs a call: `eval` in the shell, then the working directory recorded.
-function runAs(shell: string, command: string, cwd = work): Promise<Ran> {
-  const cwdFile = join(mkdtempSync(join(work, "cwd-")), "cwd");
+// Past this, a shell and all it started (its process group: the masker
+// too) are killed, so a hang fails its test instead of holding the run.
+const RUN_TIMEOUT_MS = 10_000;
+
+function spawnBounded(shell: string, args: string[], opts: { cwd?: string; env: NodeJS.ProcessEnv }, timeoutMs = RUN_TIMEOUT_MS): Promise<Omit<Ran, "cwd">> {
   return new Promise((resolve, reject) => {
     const start = performance.now();
     let exitedAfter = -1;
-    const child = spawn(shell, ["-c", `eval "$SG_CMD" < /dev/null && pwd -P >| "$SG_CWD"`], {
-      cwd,
-      env: { ...process.env, SG_CMD: command, SG_CWD: cwdFile, SECRETGATE_HOME: home },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(shell, args, { ...opts, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => {
@@ -103,11 +103,36 @@ function runAs(shell: string, command: string, cwd = work): Promise<Ran> {
       exitedAfter = performance.now() - start;
     });
     child.on("error", reject);
+    const timer = setTimeout(() => {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        // Gone already.
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ stdout, stderr: `${stderr}[test: killed after ${timeoutMs} ms]`, status: null, exitedAfter });
+    }, timeoutMs);
     child.on("close", (status) => {
-      const recorded = existsSync(cwdFile) ? readFileSync(cwdFile, "utf8").trim() : undefined;
-      resolve({ stdout, stderr, status, cwd: recorded, exitedAfter });
+      clearTimeout(timer);
+      resolve({ stdout, stderr, status, exitedAfter });
     });
   });
+}
+
+// As Claude Code runs a call: `eval` in the shell, then the working directory recorded.
+async function runAs(shell: string, command: string, cwd = work, timeoutMs = RUN_TIMEOUT_MS): Promise<Ran> {
+  const cwdFile = join(mkdtempSync(join(work, "cwd-")), "cwd");
+  const r = await spawnBounded(
+    shell,
+    ["-c", `eval "$SG_CMD" < /dev/null && pwd -P >| "$SG_CWD"`],
+    {
+      cwd,
+      env: { ...process.env, SG_CMD: command, SG_CWD: cwdFile, SECRETGATE_HOME: home },
+    },
+    timeoutMs,
+  );
+  return { ...r, cwd: existsSync(cwdFile) ? readFileSync(cwdFile, "utf8").trim() : undefined };
 }
 
 const wrapped = (command: string): string => {
@@ -203,6 +228,40 @@ describe.each(SHELLS)("the wrapped command under %s", (shell) => {
     expect(r.stdout).not.toContain("hunter2prod");
   });
 
+  it("keeps masking a background job after the call returned, and the job lives on to its end (an `exit` too)", async () => {
+    const dir = mkdtempSync(join(work, "bg-"));
+    const job = (tag: string) => `(sleep 2; echo "late ${PAT}"; sleep 0.3; echo "still here"; echo ok > "${dir}/${tag}") &`;
+    const [plain, exited] = await Promise.all([
+      runAs(shell, wrapped(`${job("plain")} echo started`)),
+      runAs(shell, wrapped(`${job("exited")} echo started; exit 3`)),
+    ]);
+    for (const [r, status, tag] of [
+      [plain, 0, "plain"],
+      [exited, 3, "exited"],
+    ] as const) {
+      expect(r.status).toBe(status);
+      expect(r.exitedAfter).toBeLessThan(1800);
+      expect(r.stdout).toMatch(/^started\nlate SECRETGATE_[0-9a-f]{12,16}\nstill here\n$/);
+      expect(r.stderr).toBe("");
+      expect(existsSync(join(dir, tag))).toBe(true);
+    }
+  }, 15_000);
+
+  it("never stops the masker of a job that prints without a pause past the shell's wait (5 s)", async () => {
+    const dir = mkdtempSync(join(work, "busy-"));
+    const job = `(i=0; while [ $i -lt 300 ]; do echo "tick $i"; i=$((i+1)); sleep 0.02; done; echo "end ${PAT}"; echo ok > "${dir}/ok") & echo started`;
+    const r = await runAs(shell, wrapped(job), work, 25_000);
+    expect(r.status).toBe(0);
+    expect(r.exitedAfter).toBeLessThan(3000);
+    expect(r.stderr).toBe("");
+    // The job may print before the `echo` runs: only order within the job is certain.
+    expect(r.stdout.split("\n")).toContain("started");
+    expect(r.stdout).toMatch(/(?:^|\n)tick 0\n/);
+    expect(r.stdout).toContain("\ntick 299\n");
+    expect(r.stdout).toMatch(/\nend SECRETGATE_[0-9a-f]{12,16}\n$/);
+    expect(existsSync(join(dir, "ok"))).toBe(true);
+  }, 30_000);
+
   it("lets a bare `wait` in the command return: the masker is not one of its jobs", async () => {
     const r = await runAs(shell, wrapped("sleep 0.2 & wait; echo waited"));
     expect(r.stdout).toBe("waited\n");
@@ -215,10 +274,16 @@ describe.each(SHELLS)("the wrapped command under %s", (shell) => {
     const script = join(tmp, "w.sh");
     // File-backed output, read the moment the shell exits (as a host that does not wait for the pipe to close).
     writeFileSync(script, wrapped(`echo hello; echo "token ${PAT}"; exit 3`));
-    const r = spawnSync(shell, [script], { env: { ...process.env, TMPDIR: tmp, SECRETGATE_HOME: home }, stdio: ["ignore", "ignore", "ignore"], shell: false });
+    const r = spawnSync(shell, [script], {
+      env: { ...process.env, TMPDIR: tmp, SECRETGATE_HOME: home },
+      stdio: ["ignore", "ignore", "ignore"],
+      shell: false,
+      timeout: 20_000,
+    });
     const viaFile = spawnSync("sh", ["-c", `"${shell}" "${script}" > "${out}" 2>&1; echo $?`], {
       env: { ...process.env, TMPDIR: tmp, SECRETGATE_HOME: home },
       encoding: "utf8",
+      timeout: 20_000,
     });
     expect(r.status).toBe(3);
     expect(viaFile.stdout.trim()).toBe("3");
@@ -266,12 +331,29 @@ describe.each(SHELLS)("the wrapped command under %s", (shell) => {
     expect(r.exitedAfter).toBeLessThan(5000);
   });
 
+  it("stops a masker that never answers `done` and goes on: nothing raw, a notice on stderr", async () => {
+    const stuck = join(mkdtempSync(join(work, "stuck-")), "stuck-masker.sh");
+    // Takes the FIFOs and says `ready`, then neither reads nor answers.
+    writeFileSync(
+      stuck,
+      `d=$3; exec 3<"$d/o" 4<"$d/e" 5>"$d/a"; unlink "$d/o"; unlink "$d/e"; unlink "$d/c"; unlink "$d/a"; rmdir "$d"; echo "ready $$" >&5; exec sleep 30\n`,
+    );
+    const viaStuck = (command: string): string => wrapBashCommand(command, maskerCommand({ file: "/bin/sh", args: [stuck] })!)!;
+    const [failed, exited] = await Promise.all([runAs(shell, viaStuck(`echo "raw ${PAT}"; false`)), runAs(shell, viaStuck(`echo "raw ${PAT}"; exit 4`))]);
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toBe("[secretgate: the output masker did not finish within 5 s and was stopped, so the end of this output may be missing]\n");
+    expect(failed.exitedAfter).toBeLessThan(9000);
+    // Ended by the command: the shell's stdout and stderr are gone there, so no notice.
+    expect(exited.status).toBe(4);
+    expect(exited.stdout + exited.stderr).not.toContain(PAT);
+    expect(exited.exitedAfter).toBeLessThan(9000);
+  }, 20_000);
+
   it("leaves no temp directory behind", async () => {
     const tmp = mkdtempSync(join(work, "tmpdir-"));
     const command = wrapped("echo hi");
-    await new Promise<void>((resolve) => {
-      spawn(shell, ["-c", command], { env: { ...process.env, TMPDIR: tmp, SECRETGATE_HOME: home }, stdio: "ignore" }).on("close", () => resolve());
-    });
+    expect((await spawnBounded(shell, ["-c", command], { env: { ...process.env, TMPDIR: tmp, SECRETGATE_HOME: home } })).status).toBe(0);
     expect(readdirSync(tmp)).toEqual([]);
   });
 });
@@ -282,13 +364,19 @@ describe("secretgate mask-stream", () => {
       input: `a ${PAT}\nb\n`,
       encoding: "utf8",
       env: { ...process.env, SECRETGATE_HOME: home },
+      timeout: 20_000,
     });
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/^a SECRETGATE_[0-9a-f]{12,16}\nb\n$/);
   });
 
   it("refuses an unknown option", () => {
-    const r = spawnSync(process.execPath, [bundle, "mask-stream", "--nope"], { input: "", encoding: "utf8", env: { ...process.env, SECRETGATE_HOME: home } });
+    const r = spawnSync(process.execPath, [bundle, "mask-stream", "--nope"], {
+      input: "",
+      encoding: "utf8",
+      env: { ...process.env, SECRETGATE_HOME: home },
+      timeout: 20_000,
+    });
     expect(r.status).toBe(2);
     expect(r.stdout).toBe("");
   });

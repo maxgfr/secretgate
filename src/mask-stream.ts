@@ -1,5 +1,6 @@
-import { closeSync, constants, createReadStream, lstatSync, openSync, readSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync, readSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { loadConfig } from "./config.js";
 import type { UserAllowlist } from "./engine/allowlist.js";
 import { scan } from "./engine/scanner.js";
@@ -225,35 +226,45 @@ function fdWriter(fd: number): (text: string) => void {
 interface Pump {
   masker: StreamMasker;
   ended: boolean;
-  lastData: number;
+  data: (chunk: string) => void;
+  end: () => void;
 }
 
-// Feed a stream through a masker, flushing on quiet: complete lines after
+// Feed output through a masker, flushing on quiet: complete lines after
 // IDLE_MS, the rest after LINE_IDLE_MS.
-function pump(stream: NodeJS.ReadableStream, masker: StreamMasker, onEnd: () => void): Pump {
-  const state: Pump = { masker, ended: false, lastData: performance.now() };
+function feeder(masker: StreamMasker, onEnd: () => void): Pump {
   let idle: NodeJS.Timeout | undefined;
   let lineIdle: NodeJS.Timeout | undefined;
-  stream.setEncoding("utf8");
-  stream.on("data", (chunk: string) => {
-    state.lastData = performance.now();
-    masker.push(chunk);
-    clearTimeout(idle);
-    clearTimeout(lineIdle);
-    idle = setTimeout(() => masker.flush(true), IDLE_MS);
-    lineIdle = setTimeout(() => masker.flush(), LINE_IDLE_MS);
-  });
-  const end = (): void => {
-    if (state.ended) return;
-    state.ended = true;
-    clearTimeout(idle);
-    clearTimeout(lineIdle);
-    masker.end();
-    onEnd();
+  const state: Pump = {
+    masker,
+    ended: false,
+    data: (chunk) => {
+      if (state.ended) return;
+      masker.push(chunk);
+      clearTimeout(idle);
+      clearTimeout(lineIdle);
+      idle = setTimeout(() => masker.flush(true), IDLE_MS);
+      lineIdle = setTimeout(() => masker.flush(), LINE_IDLE_MS);
+    },
+    end: () => {
+      if (state.ended) return;
+      state.ended = true;
+      clearTimeout(idle);
+      clearTimeout(lineIdle);
+      masker.end();
+      onEnd();
+    },
   };
-  stream.on("end", end);
-  stream.on("close", end);
-  stream.on("error", end);
+  return state;
+}
+
+function pump(stream: NodeJS.ReadableStream, masker: StreamMasker, onEnd: () => void): Pump {
+  const state = feeder(masker, onEnd);
+  stream.setEncoding("utf8");
+  stream.on("data", state.data);
+  stream.on("end", state.end);
+  stream.on("close", state.end);
+  stream.on("error", state.end);
   return state;
 }
 
@@ -288,7 +299,7 @@ function parseArgs(args: string[]): { mode: MaskMode; wrap?: string; values: str
  * `--wrap DIR`: the Bash wrapper's side (src/hooks/bash-mask.ts). DIR holds
  * the FIFOs `o` and `e` (the call's stdout and stderr, written to this
  * process's fds 1 and 2), `c` (the shell says `done` when the command is
- * over) and `a` (this process answers `ready`, then `done` once all the
+ * over) and `a` (this process answers `ready <pid>`, then `done` once all the
  * command printed is out).
  */
 export async function cmdMaskStream(args: string[], io: { stderr: (s: string) => void }): Promise<number> {
@@ -335,26 +346,28 @@ async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]):
   const done = new Promise<void>((resolve) => {
     finished = resolve;
   });
-  // The output through blocking reads (libuv's thread pool): on macOS a FIFO
-  // read through the event loop never reports its end. Opened before
-  // `ready`, so nothing the command writes lands in a FIFO with no reader
-  // yet; the shell holds them all open read-write before starting this
-  // process, so no open waits. The control FIFO, whose end is not needed,
-  // is polled with non-blocking reads: a read pending there must not hold
-  // the exit, and Bun (the compiled binary) never reports data on a FIFO
-  // handed to a socket — the shell then waited out its 10 s for `done`
-  // whenever a background job kept the output open.
-  const reader = (name: string): NodeJS.ReadableStream => createReadStream("", { fd: openSync(join(dir, name), constants.O_RDONLY) });
+  // Every FIFO is polled with non-blocking reads. On macOS a FIFO read
+  // through the event loop never reports its end, and a blocking read (the
+  // thread pool) now and then misses it: the last writer closes, and the
+  // read sleeps on with no writer left — this process, which holds the
+  // call's stdout, then never exits. Bun (the compiled binary) never reports
+  // data on a FIFO handed to a socket either. Opened before `ready`, so
+  // nothing the command writes lands in a FIFO with no reader yet; the shell
+  // holds them all open read-write before starting this process, and
+  // O_NONBLOCK keeps an open from waiting even when it has given up.
+  const fifos: PolledFifo[] = [];
+  const polled = (name: string, masker: StreamMasker, onEnd: () => void): Pump => {
+    const state = feeder(masker, onEnd);
+    fifos.push(pollFifo(openSync(join(dir, name), constants.O_RDONLY | constants.O_NONBLOCK), state.data, state.end));
+    return state;
+  };
   let control: number;
   try {
     ack = openSync(join(dir, "a"), constants.O_WRONLY | constants.O_NONBLOCK);
     const onEnd = (): void => {
       if (streams.length === 2 && streams.every((s) => s.ended)) finished();
     };
-    streams = [
-      pump(reader("o"), maskerFor(mode, 1, "claude-code:bash", values), onEnd),
-      pump(reader("e"), maskerFor(mode, 2, "claude-code:bash", values), onEnd),
-    ];
+    streams = [polled("o", maskerFor(mode, 1, "claude-code:bash", values), onEnd), polled("e", maskerFor(mode, 2, "claude-code:bash", values), onEnd)];
     control = openSync(join(dir, "c"), constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     say("fail");
@@ -362,31 +375,34 @@ async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]):
   }
   // Everything is open on both sides: the names are of no more use.
   removeWrapDir(dir);
-  say("ready");
-  // `done` from the shell: the command is over, but a job it left in the
-  // background may still hold the output open. Once the output is quiet,
-  // everything held back goes out and the shell is told; the background
-  // job's later output is masked as it comes.
+  // Its pid too: past its own timeout, the shell stops this process.
+  say(`ready ${process.pid}`);
+  // `done` from the shell: the command is over, and all it printed is in
+  // the FIFOs, read here at once. Both at their end: everything goes out,
+  // then `done`. A writer left (a job the command started in the
+  // background): everything so far goes out, then `bg` at once, and this
+  // process keeps masking the job's output as it comes, until its end — the
+  // job is never left writing to a FIFO with no reader.
   let answered = false;
-  const answer = (): void => {
+  const answer = (word: "done" | "bg"): void => {
     if (answered) return;
     answered = true;
     for (const s of streams) s.masker.end();
-    say("done");
+    say(word);
   };
   let heard = "";
   let heardAt: number | undefined;
   const onControl = (chunk: string): void => {
     heard += chunk;
     if (!heard.includes("done") || heardAt !== undefined) return;
-    // Quiet is counted from `done` too: what the shell wrote just before it
-    // may still be on its way out of the FIFOs' blocking reads, and flushing
-    // without it would cut a line (and a secret in it) in two.
     heardAt = performance.now();
     const settle = (): void => {
-      const quiet = performance.now() - Math.max(heardAt ?? 0, ...streams.map((s) => s.lastData));
-      if (streams.every((s) => s.ended) || quiet >= 50) answer();
-      else setTimeout(settle, 20);
+      const states = fifos.map((f) => f.drain());
+      // Both ended: `done` once their ends are through the maskers (below).
+      if (states.every((st) => st === "eof")) return;
+      // A job printing without a pause is waited on only briefly.
+      if (states.includes("busy") && performance.now() - (heardAt ?? 0) < BG_SETTLE_MS) setImmediate(settle);
+      else answer("bg");
     };
     settle();
   };
@@ -406,7 +422,7 @@ async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]):
   poll.unref();
   await done;
   clearInterval(poll);
-  answer();
+  answer("done");
   if (ack !== undefined) closeSync(ack);
   try {
     closeSync(control);
@@ -417,3 +433,61 @@ async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]):
 }
 
 const CONTROL_POLL_MS = 10;
+/** How long, after the shell's `done`, output still pouring in is read before `bg` is answered anyway. */
+const BG_SETTLE_MS = 200;
+/** Longest pause between two polls of a quiet output FIFO; a busy one is read again at once. */
+const OUTPUT_POLL_MAX_MS = 10;
+/** Reads in one round before other work gets a turn. */
+const OUTPUT_READS_PER_ROUND = 16;
+
+interface PolledFifo {
+  /** Reads what is there now: at its end, emptied with a writer left, or still more to read. */
+  drain: () => "eof" | "empty" | "busy";
+}
+
+// A FIFO opened non-blocking, read until it would block, then polled again
+// (sooner while data flows); what it reads goes to `onData` at once, as text.
+function pollFifo(fd: number, onData: (text: string) => void, onEnd: () => void): PolledFifo {
+  const decoder = new StringDecoder("utf8");
+  const buf = Buffer.alloc(64 * 1024);
+  let ended = false;
+  let got = false;
+  let delay = 1;
+  const drain = (): "eof" | "empty" | "busy" => {
+    if (ended) return "eof";
+    for (let i = 0; i < OUTPUT_READS_PER_ROUND; i++) {
+      let n: number;
+      try {
+        n = readSync(fd, buf, 0, buf.length, null);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EAGAIN" || code === "EWOULDBLOCK" || code === "EINTR") return "empty";
+        n = 0;
+      }
+      if (n === 0) {
+        ended = true;
+        try {
+          closeSync(fd);
+        } catch {
+          // Closed already.
+        }
+        onData(decoder.end());
+        onEnd();
+        return "eof";
+      }
+      got = true;
+      onData(decoder.write(buf.subarray(0, n)));
+    }
+    return "busy";
+  };
+  const round = (): void => {
+    got = false;
+    const state = drain();
+    if (state === "eof") return;
+    delay = got ? 0 : Math.min(Math.max(delay, 1) * 2, OUTPUT_POLL_MAX_MS);
+    if (delay === 0) setImmediate(round);
+    else setTimeout(round, delay);
+  };
+  setImmediate(round);
+  return { drain };
+}

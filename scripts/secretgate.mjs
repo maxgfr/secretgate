@@ -10159,8 +10159,9 @@ __export(mask_stream_exports, {
   WITHHELD_STREAM_NOTICE: () => WITHHELD_STREAM_NOTICE,
   cmdMaskStream: () => cmdMaskStream
 });
-import { closeSync as closeSync8, constants as constants3, createReadStream, lstatSync as lstatSync7, openSync as openSync8, readSync as readSync4, rmdirSync, unlinkSync as unlinkSync5, writeSync as writeSync4 } from "fs";
+import { closeSync as closeSync8, constants as constants3, lstatSync as lstatSync7, openSync as openSync8, readSync as readSync4, rmdirSync, unlinkSync as unlinkSync5, writeSync as writeSync4 } from "fs";
 import { basename as basename7, join as join16 } from "path";
+import { StringDecoder } from "string_decoder";
 function fdWriter(fd) {
   let broken = false;
   return (text) => {
@@ -10181,30 +10182,38 @@ function fdWriter(fd) {
     }
   };
 }
-function pump(stream, masker, onEnd) {
-  const state = { masker, ended: false, lastData: performance.now() };
+function feeder(masker, onEnd) {
   let idle;
   let lineIdle;
-  stream.setEncoding("utf8");
-  stream.on("data", (chunk) => {
-    state.lastData = performance.now();
-    masker.push(chunk);
-    clearTimeout(idle);
-    clearTimeout(lineIdle);
-    idle = setTimeout(() => masker.flush(true), IDLE_MS);
-    lineIdle = setTimeout(() => masker.flush(), LINE_IDLE_MS);
-  });
-  const end = () => {
-    if (state.ended) return;
-    state.ended = true;
-    clearTimeout(idle);
-    clearTimeout(lineIdle);
-    masker.end();
-    onEnd();
+  const state = {
+    masker,
+    ended: false,
+    data: (chunk) => {
+      if (state.ended) return;
+      masker.push(chunk);
+      clearTimeout(idle);
+      clearTimeout(lineIdle);
+      idle = setTimeout(() => masker.flush(true), IDLE_MS);
+      lineIdle = setTimeout(() => masker.flush(), LINE_IDLE_MS);
+    },
+    end: () => {
+      if (state.ended) return;
+      state.ended = true;
+      clearTimeout(idle);
+      clearTimeout(lineIdle);
+      masker.end();
+      onEnd();
+    }
   };
-  stream.on("end", end);
-  stream.on("close", end);
-  stream.on("error", end);
+  return state;
+}
+function pump(stream, masker, onEnd) {
+  const state = feeder(masker, onEnd);
+  stream.setEncoding("utf8");
+  stream.on("data", state.data);
+  stream.on("end", state.end);
+  stream.on("close", state.end);
+  stream.on("error", state.end);
   return state;
 }
 function maskerFor(mode, fd, source, values = []) {
@@ -10270,30 +10279,32 @@ async function wrapSide(dir, mode, values) {
   const done = new Promise((resolve17) => {
     finished = resolve17;
   });
-  const reader = (name) => createReadStream("", { fd: openSync8(join16(dir, name), constants3.O_RDONLY) });
+  const fifos = [];
+  const polled = (name, masker, onEnd) => {
+    const state = feeder(masker, onEnd);
+    fifos.push(pollFifo(openSync8(join16(dir, name), constants3.O_RDONLY | constants3.O_NONBLOCK), state.data, state.end));
+    return state;
+  };
   let control;
   try {
     ack = openSync8(join16(dir, "a"), constants3.O_WRONLY | constants3.O_NONBLOCK);
     const onEnd = () => {
       if (streams.length === 2 && streams.every((s) => s.ended)) finished();
     };
-    streams = [
-      pump(reader("o"), maskerFor(mode, 1, "claude-code:bash", values), onEnd),
-      pump(reader("e"), maskerFor(mode, 2, "claude-code:bash", values), onEnd)
-    ];
+    streams = [polled("o", maskerFor(mode, 1, "claude-code:bash", values), onEnd), polled("e", maskerFor(mode, 2, "claude-code:bash", values), onEnd)];
     control = openSync8(join16(dir, "c"), constants3.O_RDONLY | constants3.O_NONBLOCK);
   } catch {
     say("fail");
     return 1;
   }
   removeWrapDir(dir);
-  say("ready");
+  say(`ready ${process.pid}`);
   let answered = false;
-  const answer = () => {
+  const answer = (word) => {
     if (answered) return;
     answered = true;
     for (const s of streams) s.masker.end();
-    say("done");
+    say(word);
   };
   let heard = "";
   let heardAt;
@@ -10302,9 +10313,10 @@ async function wrapSide(dir, mode, values) {
     if (!heard.includes("done") || heardAt !== void 0) return;
     heardAt = performance.now();
     const settle = () => {
-      const quiet = performance.now() - Math.max(heardAt ?? 0, ...streams.map((s) => s.lastData));
-      if (streams.every((s) => s.ended) || quiet >= 50) answer();
-      else setTimeout(settle, 20);
+      const states = fifos.map((f) => f.drain());
+      if (states.every((st) => st === "eof")) return;
+      if (states.includes("busy") && performance.now() - (heardAt ?? 0) < BG_SETTLE_MS) setImmediate(settle);
+      else answer("bg");
     };
     settle();
   };
@@ -10323,7 +10335,7 @@ async function wrapSide(dir, mode, values) {
   poll.unref();
   await done;
   clearInterval(poll);
-  answer();
+  answer("done");
   if (ack !== void 0) closeSync8(ack);
   try {
     closeSync8(control);
@@ -10331,7 +10343,50 @@ async function wrapSide(dir, mode, values) {
   }
   return 0;
 }
-var CHUNK, LOOKBACK, KEYWORD_CONTEXT, IDLE_MS, LINE_IDLE_MS, ROUND_DEADLINE_MS, KNOWN_MAX, MASK_FAILED_NOTICE, WITHHELD_STREAM_NOTICE, UNMASKABLE_NOTICE, UNRESTORABLE_MARKER, MarkerFallbackVault, MARKER_NOTICE, StreamMasker, sleepMs, CONTROL_POLL_MS;
+function pollFifo(fd, onData, onEnd) {
+  const decoder = new StringDecoder("utf8");
+  const buf = Buffer.alloc(64 * 1024);
+  let ended = false;
+  let got = false;
+  let delay = 1;
+  const drain = () => {
+    if (ended) return "eof";
+    for (let i = 0; i < OUTPUT_READS_PER_ROUND; i++) {
+      let n;
+      try {
+        n = readSync4(fd, buf, 0, buf.length, null);
+      } catch (err) {
+        const code = err.code;
+        if (code === "EAGAIN" || code === "EWOULDBLOCK" || code === "EINTR") return "empty";
+        n = 0;
+      }
+      if (n === 0) {
+        ended = true;
+        try {
+          closeSync8(fd);
+        } catch {
+        }
+        onData(decoder.end());
+        onEnd();
+        return "eof";
+      }
+      got = true;
+      onData(decoder.write(buf.subarray(0, n)));
+    }
+    return "busy";
+  };
+  const round = () => {
+    got = false;
+    const state = drain();
+    if (state === "eof") return;
+    delay = got ? 0 : Math.min(Math.max(delay, 1) * 2, OUTPUT_POLL_MAX_MS);
+    if (delay === 0) setImmediate(round);
+    else setTimeout(round, delay);
+  };
+  setImmediate(round);
+  return { drain };
+}
+var CHUNK, LOOKBACK, KEYWORD_CONTEXT, IDLE_MS, LINE_IDLE_MS, ROUND_DEADLINE_MS, KNOWN_MAX, MASK_FAILED_NOTICE, WITHHELD_STREAM_NOTICE, UNMASKABLE_NOTICE, UNRESTORABLE_MARKER, MarkerFallbackVault, MARKER_NOTICE, StreamMasker, sleepMs, CONTROL_POLL_MS, BG_SETTLE_MS, OUTPUT_POLL_MAX_MS, OUTPUT_READS_PER_ROUND;
 var init_mask_stream = __esm({
   "src/mask-stream.ts"() {
     "use strict";
@@ -10471,6 +10526,9 @@ ${UNSCANNED_OUTPUT_NOTICE}
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
     };
     CONTROL_POLL_MS = 10;
+    BG_SETTLE_MS = 200;
+    OUTPUT_POLL_MAX_MS = 10;
+    OUTPUT_READS_PER_ROUND = 16;
   }
 });
 
@@ -20623,21 +20681,25 @@ var WRAPPER_COMMANDS = [
   "unset",
   "true",
   "exit",
+  "kill",
   "case",
   "if",
   "for",
   "["
 ];
 var CLEAN = `if [ -n "$__sg_d" ]; then for __sg_f in o e c a; do unlink "$__sg_d/$__sg_f" || true; done; rmdir "$__sg_d" || true; fi 2>/dev/null`;
-var EXIT_TRAP = ` { set +x; } 2>/dev/null; if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; read -t 10 -u 7 __sg_x || true; __sg_d=; fi`;
+var DONE_WAIT_S = 5;
+var STOP_MASKER = `if [ -z "$__sg_x" ] && [ -n "$__sg_p" ]; then kill $__sg_p || true; fi 2>/dev/null`;
+var STOPPED_NOTICE = `[secretgate: the output masker did not finish within ${DONE_WAIT_S} s and was stopped, so the end of this output may be missing]`;
+var EXIT_TRAP = ` { set +x; } 2>/dev/null; if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; __sg_x=; read -t ${DONE_WAIT_S} -u 7 __sg_x || true; ${STOP_MASKER}; __sg_d=; fi`;
 var SETUP = (masker) => [
   `if __sg_d=$(mktemp -d -t secretgate-mask.XXXXXX 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a"; then :; else ${CLEAN}; __sg_d=; fi`,
-  `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d"; echo fail >&7 ) </dev/null >&8 2>&9 & ); __sg_x=; read -t 10 -u 7 __sg_x || true; if [ "$__sg_x" != ready ]; then exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=; else trap '${EXIT_TRAP}' EXIT; fi; fi`
+  `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d" >&8 2>&9; echo fail >&7 ) </dev/null >/dev/null 2>&1 & ); __sg_x=; __sg_p=; read -t 10 -u 7 __sg_x __sg_p || true; case $__sg_x in ready*) trap '${EXIT_TRAP}' EXIT;; *) exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=;; esac; fi`
 ].join("\n");
 var TEARDOWN = [
   "{ __sg_rc=$?; __sg_xt=; case $- in *x*) __sg_xt=1; set +x;; esac; } 2>/dev/null",
-  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; read -t 10 -u 7 __sg_x || true; exec 6>&- 7<&-; fi`,
-  "__sg_d=; unset __sg_x __sg_f",
+  `if [ -n "$__sg_d" ]; then exec 1>&8 2>&9 8>&- 9>&-; echo done >&6; __sg_x=; read -t ${DONE_WAIT_S} -u 7 __sg_x || true; case $__sg_x in done|bg) ;; *) ${STOP_MASKER}; echo "${STOPPED_NOTICE}" >&2;; esac; exec 6>&- 7<&-; fi`,
+  "__sg_d=; unset __sg_x __sg_p __sg_f",
   `if [ -n "$__sg_xt" ]; then unset __sg_xt; { set -x; (exit $__sg_rc); } 2>/dev/null; else unset __sg_xt; (exit $__sg_rc); fi`
 ].join("\n");
 function wrapBashCommand(command, masker) {
@@ -25243,7 +25305,7 @@ init_config2();
 import { randomBytes as randomBytes4 } from "crypto";
 import { spawn as spawn4 } from "child_process";
 import { constants as constants4 } from "os";
-import { StringDecoder } from "string_decoder";
+import { StringDecoder as StringDecoder2 } from "string_decoder";
 init_scan_budget();
 init_mask_stream();
 init_redact();
@@ -25607,7 +25669,7 @@ async function maskStdin(io, mask) {
   try {
     if (io.stdin) out.push(masker.push(await io.stdin()));
     else {
-      const decoder = new StringDecoder("utf8");
+      const decoder = new StringDecoder2("utf8");
       const reader = process.stdin[Symbol.asyncIterator]();
       let timer;
       const first = reader.next();
@@ -26861,7 +26923,7 @@ function maskedCopySaved(home, raw) {
 }
 function spawnHook(agent, event, payload, env2) {
   const self = runningInvocation();
-  return execFileSync5(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env: env2, encoding: "utf8" });
+  return execFileSync5(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env: env2, encoding: "utf8", timeout: 3e4 });
 }
 function rulesInTheWay(cwd, env2, command) {
   const keys = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];

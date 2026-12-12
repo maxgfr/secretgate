@@ -1155,10 +1155,11 @@ function maskedCopySaved(home: string, raw: string): boolean {
   }
 }
 
-// Exercise the running version's hook entrypoint (binary or bundle).
+// Exercise the running version's hook entrypoint (binary or bundle), bounded:
+// a hook that hangs fails the check instead of holding `init`.
 function spawnHook(agent: "claude-code" | "codex", event: string, payload: unknown, env: NodeJS.ProcessEnv): string {
   const self = runningInvocation();
-  return execFileSync(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8" });
+  return execFileSync(self.file, [...self.args, "hook", agent, event], { input: JSON.stringify(payload), env, encoding: "utf8", timeout: 30_000 });
 }
 
 // Where a permission rule the hook sees (it runs with env, from cwd) could
