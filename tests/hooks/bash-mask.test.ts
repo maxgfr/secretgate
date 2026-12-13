@@ -80,6 +80,8 @@ interface Ran {
   cwd: string | undefined;
   /** ms until the shell itself exited (its output may still be coming) */
   exitedAfter: number;
+  /** ms until its output closed (the masker, a background job, are done) */
+  closedAfter: number;
 }
 
 // Past this, a shell and all it started (its process group: the masker
@@ -111,11 +113,11 @@ function spawnBounded(shell: string, args: string[], opts: { cwd?: string; env: 
       }
       child.stdout.destroy();
       child.stderr.destroy();
-      resolve({ stdout, stderr: `${stderr}[test: killed after ${timeoutMs} ms]`, status: null, exitedAfter });
+      resolve({ stdout, stderr: `${stderr}[test: killed after ${timeoutMs} ms]`, status: null, exitedAfter, closedAfter: timeoutMs });
     }, timeoutMs);
     child.on("close", (status) => {
       clearTimeout(timer);
-      resolve({ stdout, stderr, status, exitedAfter });
+      resolve({ stdout, stderr, status, exitedAfter, closedAfter: performance.now() - start });
     });
   });
 }
@@ -249,18 +251,25 @@ describe.each(SHELLS)("the wrapped command under %s", (shell) => {
 
   it("never stops the masker of a job that prints without a pause past the shell's wait (5 s)", async () => {
     const dir = mkdtempSync(join(work, "busy-"));
-    const job = `(i=0; while [ $i -lt 300 ]; do echo "tick $i"; i=$((i+1)); sleep 0.02; done; echo "end ${PAT}"; echo ok > "${dir}/ok") & echo started`;
-    const r = await runAs(shell, wrapped(job), work, 25_000);
+    // Ticks for 6 to 7 s by the clock (`$SECONDS`, in bash and zsh alike),
+    // however slow the runner forks its `sleep`s: past the shell's 5 s.
+    const job = `(SECONDS=0; i=0; while [ $SECONDS -lt 7 ]; do echo "tick $i"; i=$((i+1)); sleep 0.02; done; echo "end ${PAT}"; echo ok > "${dir}/ok") & echo started`;
+    const r = await runAs(shell, wrapped(job), work, 40_000);
     expect(r.status).toBe(0);
     expect(r.exitedAfter).toBeLessThan(3000);
+    // The masker outlived the shell's wait, still masking.
+    expect(r.closedAfter - r.exitedAfter).toBeGreaterThan(5500);
     expect(r.stderr).toBe("");
     // The job may print before the `echo` runs: only order within the job is certain.
-    expect(r.stdout.split("\n")).toContain("started");
-    expect(r.stdout).toMatch(/(?:^|\n)tick 0\n/);
-    expect(r.stdout).toContain("\ntick 299\n");
+    const lines = r.stdout.split("\n");
+    expect(lines).toContain("started");
+    // Every tick, in order, none lost.
+    const ticks = lines.filter((l) => l.startsWith("tick ")).map((l) => Number(l.slice(5)));
+    expect(ticks.length).toBeGreaterThan(10);
+    expect(ticks).toEqual(ticks.map((_, i) => i));
     expect(r.stdout).toMatch(/\nend SECRETGATE_[0-9a-f]{12,16}\n$/);
     expect(existsSync(join(dir, "ok"))).toBe(true);
-  }, 30_000);
+  }, 50_000);
 
   it("lets a bare `wait` in the command return: the masker is not one of its jobs", async () => {
     const r = await runAs(shell, wrapped("sleep 0.2 & wait; echo waited"));
