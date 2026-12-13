@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+## [1.13.1](https://github.com/maxgfr/secretgate/compare/v1.13.0...v1.13.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **opencode:** start the history scrubber at idle and look at OpenCode's log again once it is written out, so an unwrapped run leaves no raw prompt there ([be992a2](https://github.com/maxgfr/secretgate/commit/be992a2856b0711937840f34d831c1f5822d4108))
+
 # [1.13.0](https://github.com/maxgfr/secretgate/compare/v1.12.1...v1.13.0) (2026-12-13)
 
 
