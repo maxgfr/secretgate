@@ -187,8 +187,3 @@ export function verifierFromModule(module: WasmModule, modelBytes: Uint8Array, w
     },
   };
 }
-
-/** Synchronous compile and load (Node, Bun). */
-export function loadVerifier(wasmBytes: Uint8Array, modelBytes: Uint8Array, wordsBytes: Uint8Array): WasmVerifier {
-  return verifierFromModule(new (webAssembly().Module)(wasmBytes), modelBytes, wordsBytes);
-}

@@ -867,11 +867,6 @@ export function staleHookTrustKeys(content: string, hooksPath: string, hashes: S
   return stale;
 }
 
-/** Does config.toml configure hooks (other than trust state) or plugins, which the shared feature gate also enables? */
-export function configUsesHooksFeature(content: string): boolean {
-  return configDefinesHooks(content) || configHasPlugins(content);
-}
-
 /** Does config.toml define hooks of its own (inline `[hooks.<event>]`, not trust state)? Unreadable: assume so. */
 export function configDefinesHooks(content: string): boolean {
   let doc: TomlDoc;
