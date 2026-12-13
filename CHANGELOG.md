@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+# [1.13.0](https://github.com/maxgfr/secretgate/compare/v1.12.1...v1.13.0) (2026-12-13)
+
+
+### Bug Fixes
+
+* **ci:** give init's Bash self-test the system tools, wait longer for background scrubs in tests ([5aba76d](https://github.com/maxgfr/secretgate/commit/5aba76d5390608f34444a9163e443763b3c95944))
+* **mask-stream:** poll the output FIFOs so a missed end of file can no longer hang a wrapped command; keep masking background jobs ([a249b59](https://github.com/maxgfr/secretgate/commit/a249b5918722b96b6ed447a28f04360d8bc5170b))
+* never change the host's permission outcome; harden sensitive mode, copies, the wrapper and purge ([31707d9](https://github.com/maxgfr/secretgate/commit/31707d9f56d71739098633314ecd5e8359c17dbb))
+
+
+### Features
+
+* never block — mask or withhold instead of denying, stopping or refusing; uninstall --purge ([169337d](https://github.com/maxgfr/secretgate/commit/169337dad7408aae50a7dd4684a7c4e22a00242b))
+
 ## [1.12.1](https://github.com/maxgfr/secretgate/compare/v1.12.0...v1.12.1) (2026-12-11)
 
 
