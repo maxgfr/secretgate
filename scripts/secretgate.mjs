@@ -19251,6 +19251,15 @@ function backgroundScrub() {
   if (historyScrubDisabled() || !scrubMayWrite(defaultVaultHome())) return { status: "done", results: [] };
   return scrubHistory(HISTORY_AGENTS, { budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
 }
+var OPENCODE_LOG_SETTLE_FLAG = "--settle-opencode-log";
+var OPENCODE_LOG_SETTLE_MS = 2e3;
+function settleOpencodeLog(env2 = process.env) {
+  const off = () => historyScrubDisabled(env2) || !scrubMayWrite(defaultVaultHome());
+  if (off() || opencodeLogs(env2).length === 0) return { status: "done", results: [] };
+  Atomics.wait(sleeper2, 0, 0, OPENCODE_LOG_SETTLE_MS);
+  if (off()) return { status: "done", results: [] };
+  return scrubHistory(["opencode"], { budgetMs: BACKGROUND_SCRUB_BUDGET_MS }, env2);
+}
 function agentsOfCommand(command) {
   const name = command.split(/[\\/]/).pop()?.toLowerCase() ?? "";
   if (name.includes("opencode")) return ["opencode"];
@@ -27385,6 +27394,12 @@ async function cmdScrubHistory(args, io) {
     } catch {
     }
     resumeSweep();
+    if (args.includes(OPENCODE_LOG_SETTLE_FLAG)) {
+      try {
+        settleOpencodeLog();
+      } catch {
+      }
+    }
     return 0;
   }
   if (args.includes(SWEEP_FLAG)) {

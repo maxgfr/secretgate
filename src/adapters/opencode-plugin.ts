@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
-import { AUTO_PASS_FLAG, historyScrubDisabled, scrubHistoryAsync } from "../history/agents.js";
+import { AUTO_PASS_FLAG, historyScrubDisabled, OPENCODE_LOG_SETTLE_FLAG, scrubHistoryAsync } from "../history/agents.js";
 import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
@@ -571,9 +571,10 @@ const SecretgatePlugin = {
         running = undefined;
       })();
     };
+    const canSpawn = (): boolean => !!scrubber && [scrubber.file, ...scrubber.args].every((p) => !isAbsolute(p) || existsSync(p));
     const scrub = (job: Job | undefined): void => {
       if (!job || disposed) return;
-      if (!scrubber || ![scrubber.file, ...scrubber.args].every((p) => !isAbsolute(p) || existsSync(p))) {
+      if (!scrubber || !canSpawn()) {
         inProcess(job);
         return;
       }
@@ -584,7 +585,10 @@ const SecretgatePlugin = {
         inProcess(job);
       };
       try {
-        const child = spawn(scrubber.file, [...scrubber.args, "scrub-history", AUTO_PASS_FLAG], {
+        // The detached pass goes over OpenCode's log again a little later:
+        // OpenCode writes its log out only about once a second (see
+        // settleOpencodeLog).
+        const child = spawn(scrubber.file, [...scrubber.args, "scrub-history", AUTO_PASS_FLAG, OPENCODE_LOG_SETTLE_FLAG], {
           cwd,
           env: job.env,
           detached: true,
@@ -628,10 +632,18 @@ const SecretgatePlugin = {
         await Promise.race([Promise.all([...children, running]), new Promise((r) => setTimeout(r, 50))]);
       }
     });
-    // OpenCode's session loop waits for its idle hooks: the pass is only
-    // scheduled here, and the hook returns at once.
+    // OpenCode's session loop waits for its idle hooks, and `opencode run`
+    // stops this process a few milliseconds after its idle hook (measured on
+    // 2.5.1: before any timer of SCRUB_DELAY_MS fires). So the detached
+    // scrubber is started here at once, a spawn and nothing more; the hook
+    // never waits for it. Without one, the in-process pass is only scheduled,
+    // and the hook returns at once.
     try {
-      await ctx.session.hook("experimental.idle", (event) => later(jobFor(event?.sessionID)));
+      await ctx.session.hook("experimental.idle", (event) => {
+        const job = jobFor(event?.sessionID);
+        if (canSpawn()) scrub(job);
+        else later(job);
+      });
     } catch {
       // An OpenCode without the idle hook: the prompt hook's pass remains.
     }

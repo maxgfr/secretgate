@@ -1174,6 +1174,37 @@ export function backgroundScrub(): HistoryScrubOutcome {
   return scrubHistory(HISTORY_AGENTS, { budgetMs: BACKGROUND_SCRUB_BUDGET_MS });
 }
 
+/**
+ * The option of `scrub-history --background` the OpenCode plugin adds: once
+ * the pass is done, OpenCode's newest log is gone over again after
+ * OPENCODE_LOG_SETTLE_MS (see settleOpencodeLog).
+ */
+export const OPENCODE_LOG_SETTLE_FLAG = "--settle-opencode-log";
+
+// OpenCode 2.5.1 buffers its log and writes it out about once a second, and
+// when it exits (measured): the `cli starting … args=[…]` record of
+// `opencode run "<prompt>"`, logged at start-up, reaches the disk up to a
+// second later, or only as the run ends, right after its idle hook. A pass the
+// plugin starts can look before it lands: the log is looked at once more,
+// after more than that interval.
+export const OPENCODE_LOG_SETTLE_MS = 2_000;
+
+/**
+ * The second look of the OpenCode plugin's background pass: wait
+ * OPENCODE_LOG_SETTLE_MS, then scrub OpenCode's files (the newest log
+ * included) again, incrementally. Runs in the detached scrubber, never in a
+ * hook. Nothing to wait for when OpenCode has no log here (`__verify-opencode`
+ * in its scratch profile), nor when scrubbing is off or secretgate is being
+ * uninstalled, before or after the wait.
+ */
+export function settleOpencodeLog(env: NodeJS.ProcessEnv = process.env): HistoryScrubOutcome {
+  const off = () => historyScrubDisabled(env) || !scrubMayWrite(defaultVaultHome());
+  if (off() || opencodeLogs(env).length === 0) return { status: "done", results: [] };
+  Atomics.wait(sleeper, 0, 0, OPENCODE_LOG_SETTLE_MS);
+  if (off()) return { status: "done", results: [] };
+  return scrubHistory(["opencode"], { budgetMs: BACKGROUND_SCRUB_BUDGET_MS }, env);
+}
+
 /** Which agent a wrapped command runs, by its name; all of them when unknown (an alias). */
 export function agentsOfCommand(command: string): HistoryAgent[] {
   const name = command.split(/[\\/]/).pop()?.toLowerCase() ?? "";

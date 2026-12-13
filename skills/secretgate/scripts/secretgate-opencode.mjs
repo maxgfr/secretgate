@@ -10970,6 +10970,7 @@ function* scrubTargetsSteps(targets, opts, sliced) {
   return { status: "done", results: all };
 }
 var AUTO_PASS_FLAG = "--background";
+var OPENCODE_LOG_SETTLE_FLAG = "--settle-opencode-log";
 
 // src/hooks/policy.ts
 import { readFileSync as readFileSync9, statSync as statSync9 } from "fs";
@@ -12645,9 +12646,10 @@ ${masked}`;
         running = void 0;
       })();
     };
+    const canSpawn = () => !!scrubber && [scrubber.file, ...scrubber.args].every((p) => !isAbsolute9(p) || existsSync7(p));
     const scrub = (job) => {
       if (!job || disposed) return;
-      if (!scrubber || ![scrubber.file, ...scrubber.args].every((p) => !isAbsolute9(p) || existsSync7(p))) {
+      if (!scrubber || !canSpawn()) {
         inProcess(job);
         return;
       }
@@ -12658,7 +12660,7 @@ ${masked}`;
         inProcess(job);
       };
       try {
-        const child = spawn2(scrubber.file, [...scrubber.args, "scrub-history", AUTO_PASS_FLAG], {
+        const child = spawn2(scrubber.file, [...scrubber.args, "scrub-history", AUTO_PASS_FLAG, OPENCODE_LOG_SETTLE_FLAG], {
           cwd,
           env: job.env,
           detached: true,
@@ -12701,7 +12703,11 @@ ${masked}`;
       }
     });
     try {
-      await ctx.session.hook("experimental.idle", (event) => later(jobFor(event?.sessionID)));
+      await ctx.session.hook("experimental.idle", (event) => {
+        const job = jobFor(event?.sessionID);
+        if (canSpawn()) scrub(job);
+        else later(job);
+      });
     } catch {
     }
     await ctx.session.hook("prompt", async (event) => {

@@ -1,20 +1,37 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { run } from "../../src/cli.js";
 import {
   backgroundScrub,
   claudeTranscripts,
   historyFiles,
+  OPENCODE_LOG_SETTLE_MS,
   opencodeLogs,
   queuedTarget,
   scrubHistoryAsync,
   scrubTargets,
   setScrubSpawner,
+  settleOpencodeLog,
 } from "../../src/history/agents.js";
 import { scrubFiles } from "../../src/history/scrub.js";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
+import { bakeInvocation } from "../../src/install/opencode.js";
+import { childInvocation } from "../../src/self.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { openCodeHooks } from "../fixtures/opencode-context.js";
@@ -396,6 +413,56 @@ describe("OpenCode logs", () => {
     await handleClaudeCode("stop", event("Stop"));
     expect(spawned).toBe(1);
     expect(readFileSync(path, "utf8")).not.toContain(SECRET);
+  });
+
+  // OpenCode 2.5.1 writes its log out about once a second and when it exits:
+  // `opencode run`'s command line lands after the plugin's first look, and
+  // OpenCode stops the plugin's process a few milliseconds after its idle
+  // hook, before any timer fires. The installed plugin (a scrubber baked in)
+  // starts its detached scrubber at idle at once, and that scrubber looks at
+  // the log again once OpenCode has written it out.
+  it("the installed plugin's idle pass outlives OpenCode stopping, and masks the command line written out after it", async () => {
+    const path = join(dir, "xdg-data", "opencode", "log", "opencode.log");
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'timestamp=2026-12-11T10:02:10.100Z level=INFO run=09c823af message="loading config"\n');
+    const bundle = readFileSync(join(__dirname, "..", "..", "scripts", "secretgate-opencode.mjs"), "utf8");
+    const plugin = join(dir, "secretgate.mjs");
+    writeFileSync(plugin, bakeInvocation(bundle, childInvocation()));
+    // The plugin's drain (see opencode-plugin.ts): it cancels what is only scheduled, as OpenCode stopping does.
+    const g = globalThis as { [k: symbol]: Set<() => Promise<void>> | undefined };
+    const drains = (g[Symbol.for("secretgate.opencode.drain")] ??= new Set());
+    const before = new Set(drains);
+    const registered: Record<string, (event: unknown) => unknown> = {};
+    const hook = async (name: string, callback: (event: unknown) => unknown) => {
+      registered[name] = callback;
+    };
+    const definition = (await import(pathToFileURL(plugin).href)).default;
+    await definition.setup({ location: { directory: dir }, session: { hook, get: async () => ({}) }, tool: { hook } });
+    await registered["experimental.idle"]!({ sessionID: "oc-run" });
+    // OpenCode stops: what the plugin only scheduled never runs.
+    const mine = [...drains].filter((d) => !before.has(d));
+    expect(mine).toHaveLength(1);
+    drains.delete(mine[0]!);
+    const stopped = mine[0]!();
+    // Then its log is written out, after the scrubber's first look.
+    await new Promise((r) => setTimeout(r, 700));
+    const args = JSON.stringify(["run", "--format", "json", `Token ${SECRET} deploy`]);
+    appendFileSync(
+      path,
+      `timestamp=2026-12-11T10:02:10.225Z level=INFO run=09c823af message="cli starting" version=2.5.1 args=${JSON.stringify(args)} role=cli\n`,
+    );
+    await stopped;
+    const until = Date.now() + 10_000;
+    while ((readFileSync(path, "utf8").includes(SECRET) || existsSync(join(dir, "state", "scrub", "lock"))) && Date.now() < until)
+      await new Promise((r) => setTimeout(r, 50));
+    expect(readFileSync(path, "utf8")).not.toContain(SECRET);
+    expect(readFileSync(path, "utf8")).toContain(`Token ${MASK} deploy`);
+  }, 30_000);
+
+  it("the plugin's second look waits for nothing where OpenCode has no log", () => {
+    const t0 = performance.now();
+    expect(settleOpencodeLog()).toEqual({ status: "done", results: [] });
+    expect(performance.now() - t0).toBeLessThan(OPENCODE_LOG_SETTLE_MS / 2);
   });
 });
 

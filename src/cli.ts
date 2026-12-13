@@ -33,7 +33,9 @@ import {
   type HistoryAgent,
   historyFiles,
   historyScrubDisabled,
+  OPENCODE_LOG_SETTLE_FLAG,
   scrubHistory,
+  settleOpencodeLog,
 } from "./history/agents.js";
 import { readScrubState } from "./history/scrub.js";
 import {
@@ -1705,7 +1707,9 @@ function historySummary({ status, results }: HistoryScrubOutcome): string {
 // low-priority sweeper (history/sweep.ts) and returns. Internal:
 // `--background` (alias `--auto`) is the pass the hooks and the plugin start
 // (every agent, a budget, no output, exit 0 whatever happens), which also
-// starts the sweeper again when a sweep is pending; hooks and plugins
+// starts the sweeper again when a sweep is pending (with
+// `--settle-opencode-log`, the plugin's, OpenCode's log is gone over once
+// more a little later: see settleOpencodeLog); hooks and plugins
 // installed by earlier releases run it under that name, so it keeps it.
 // `--sweeper` is the sweeper.
 async function cmdScrubHistory(args: string[], io: Io): Promise<number> {
@@ -1716,6 +1720,14 @@ async function cmdScrubHistory(args: string[], io: Io): Promise<number> {
       // Housekeeping: the next hook retries.
     }
     resumeSweep();
+    // The OpenCode plugin's pass: its log once more, once OpenCode has written it out.
+    if (args.includes(OPENCODE_LOG_SETTLE_FLAG)) {
+      try {
+        settleOpencodeLog();
+      } catch {
+        // Housekeeping: the next prompt or idle retries.
+      }
+    }
     return 0;
   }
   if (args.includes(SWEEP_FLAG)) {
