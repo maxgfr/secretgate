@@ -23,6 +23,12 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: pnpm
 
+      # The wrapper's terminal path (`secretgate run`) runs on Bun: without it
+      # its tests are skipped here and would first run at release time.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -104,7 +110,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.2
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
       - run: pnpm run build:binaries --native
@@ -145,7 +151,7 @@ jobs:
       # closed without it); the same pin as binary-smoke.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.2
+          bun-version: 1.4.5
       - name: Install pinned agent CLI
         shell: bash
         run: |
