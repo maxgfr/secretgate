@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import { PLACEHOLDER_PREFIX } from "../vault/placeholder.js";
+import { linesOf, parsePatch, takesChunks } from "./codex-patch.js";
 
 // A patch in Codex's format (`*** Begin Patch` … `*** End Patch`), which
 // OpenCode takes too. Every line of a file in it carries its own marker (`+`,
@@ -18,121 +19,104 @@ export function patchLines(text: string, at: number, value: string): string {
   return marker === "+" || marker === "-" || marker === " " ? value.replaceAll("\n", `\n${marker}`) : value;
 }
 
-// A line as the host compares it at its loosest (codex-rs/apply-patch,
-// seek_sequence.rs): without the spaces around it, whatever kind of space,
-// dash or quote it holds. Not stricter, or a patch the host applies would keep
-// its placeholders; not looser either: `KEY=value` for `KEY = value` is a line
-// the host does not find, and quotes.
-const loose = (line: string): string =>
-  line
-    .replace(/[\p{Zs}\u0085]/gu, " ")
-    .replace(/[\p{Pd}\u2212]/gu, "-")
-    .replace(/[\u2018-\u201b]/g, "'")
-    .replace(/[\u201c-\u201f]/g, '"')
-    .trim();
+// A larger file is not looked through: reading it would cost the hook more time and memory than the check is worth.
+const FILE_MAX = 8 * 1024 * 1024;
 
-// Where `wanted` ends in `file`, first found at or after line `from`; undefined when it is not there.
-function endOf(file: readonly string[], wanted: readonly string[], from: number): number | undefined {
-  for (let i = Math.max(0, from); i + wanted.length <= file.length; i++) if (wanted.every((w, k) => file[i + k] === w)) return i + wanted.length;
-  return undefined;
-}
+const holds = (text: string | undefined): boolean => text?.includes(PLACEHOLDER_PREFIX) === true;
 
 /**
- * Will the host refuse this patch and quote it? `original` holds the
- * placeholders, `restored` the values. True when a placeholder sits on a line
- * no patch takes where it stands, or when a hunk's lines are not in its file
- * where the host looks for them: each hunk after the one before it, a hunk
- * that ends on `*** End of File` at the end only (codex-rs/apply-patch,
- * file_update.rs). Every match here is at or before the host's own.
+ * Will Codex refuse this patch, and answer with a value that is in it?
+ * `original` holds the placeholders, `restored` the values. It quotes the line
+ * that is no part of a patch, the lines a file does not hold, and the name of
+ * a file it cannot read or write. Codex checks every file before it writes
+ * any, so one refusal is a refusal of the whole patch.
+ *
+ * What cannot be known here (a device, a pipe, a file too large to look
+ * through) counts as a refusal when a placeholder is where Codex would quote
+ * it: the patch then goes with its placeholders, and fails without a value.
  */
 export function patchRefused(original: string, restored: string, cwd: string): boolean {
-  return misplaced(body(original)) || !applies(body(restored), cwd);
-}
-
-const HEADER = /^\*\*\* (Add|Delete|Update) File: (.+?)\s*$/;
-const MOVE = /^\*\*\* Move to: /;
-// A file's header, spaces before it or not; in an update, such a line is one of the file's.
-const headerOf = (line: string, updating: boolean): RegExpExecArray | null => HEADER.exec(updating ? line : line.trim());
-const END_OF_FILE = /^\*\*\* End of File\s*$/;
-
-// Is a placeholder on a line the host would quote as no part of a patch? What
-// a line may start with depends on what came before it.
-function misplaced(lines: readonly string[]): boolean {
-  let takes = "";
-  let named = false; // just after an `Update File` header
-  for (const line of lines) {
-    const kind = headerOf(line, takes !== "" && takes !== "+")?.[1];
-    // A value in a file's name goes where the name does.
-    if (kind || (named && MOVE.test(line))) {
-      if (kind) takes = kind === "Add" ? "+" : kind === "Update" ? "+- @" : "";
-      named = kind === "Update";
-      continue;
+  const patch = parsePatch(restored);
+  // The same patch, to know where the placeholders are.
+  const masked = parsePatch(original);
+  if (!patch || !masked || patch.files.length === 0 || patch.files.length !== masked.files.length) return true;
+  if (holds(masked.environment)) return true;
+  const seen = new Set<string>();
+  for (const [i, file] of patch.files.entries()) {
+    const from = masked.files[i]!;
+    const named = holds(from.path);
+    const path = resolve(cwd, file.path);
+    if (holds(from.moveTo) && !writable(resolve(cwd, file.moveTo!))) return true;
+    if (file.kind === "Add") {
+      if (named && (seen.has(path) || !writable(path))) return true;
+    } else {
+      const quoted = from.chunks.some((c) => holds(c.context) || c.old.some(holds));
+      // The same file twice: this version of Codex refuses, naming it; another takes the second on what the first one left.
+      const content = seen.has(path) ? undefined : contentOf(path);
+      if (named && (typeof content !== "string" || !writable(path))) return true;
+      if (content === undefined && quoted) return true;
+      if (typeof content === "string" && file.kind === "Update") {
+        const fits = takesChunks(linesOf(content), file.chunks);
+        if (fits === false || (fits === undefined && quoted)) return true;
+        // Earlier versions take a lone carriage return for a part of its line.
+        if (quoted && /\r(?!\n)/.test(content) && takesChunks(content.replace(/\r?\n$/, "").split(/\r?\n/), file.chunks) !== true) return true;
+      }
     }
-    named = false;
-    if (line.includes(PLACEHOLDER_PREFIX) && !(takes.includes(line[0]!) && (line[0] !== "@" || line.startsWith("@@ ")))) return true;
-    if (takes === "+" || takes === "") continue;
-    else if (END_OF_FILE.test(line)) takes = "@";
-    else if (line.startsWith("@@")) takes = "+- ";
-    else if (takes === "+- ") takes = "+- @";
+    seen.add(path);
   }
   return false;
 }
 
-function applies(lines: readonly string[], cwd: string): boolean {
-  let file: string[] | undefined;
-  let updating = false;
-  let at = 0;
-  let hunk: string[] = [];
-  const close = (atEnd = false): boolean => {
-    // The host retries without the blank line a hunk ends on.
-    const from = file && atEnd ? Math.max(at, file.length - hunk.length) : at;
-    while (hunk.at(-1) === "") hunk.pop();
-    const end = file && hunk.length > 0 ? endOf(file, hunk, from) : at;
-    hunk = [];
-    if (end === undefined) return false;
-    at = end;
-    return true;
-  };
-  for (const line of lines) {
-    const header = headerOf(line, updating);
-    if (header) {
-      if (!close()) return false;
-      updating = header[1] === "Update";
-      file = updating ? linesOf(isAbsolute(header[2]!) ? header[2]! : join(cwd, header[2]!)) : undefined;
-      at = 0;
-    } else if (END_OF_FILE.test(line)) {
-      if (!close(true)) return false;
-    } else if (line.startsWith("@@")) {
-      if (!close()) return false;
-      if (file && line.startsWith("@@ ") && line.trim() !== "@@") {
-        const end = endOf(file, [loose(line.slice(3))], at);
-        if (end === undefined) return false;
-        at = end;
-      }
-    } else if (line === "" || line[0] === " " || line[0] === "-") hunk.push(loose(line.slice(1)));
-  }
-  return close();
-}
-
-function body(patch: string): string[] {
-  const lines = patch.split(/\r?\n/);
-  const begin = lines.findIndex((l) => l.trim() === "*** Begin Patch");
-  const end = lines.findIndex((l) => l.trim() === "*** End Patch");
-  return lines.slice(begin + 1, end === -1 ? undefined : end);
-}
-
-// Undefined: not readable here, so nothing is known of it.
-function linesOf(path: string): string[] | undefined {
+// Can a file be written there? When it cannot, Codex says so with the name.
+function writable(path: string): boolean {
+  if (path.includes("\0") || Buffer.byteLength(basename(path)) > 255) return false;
   try {
-    const text = readFileSync(path, "utf8");
-    // A lone carriage return ends a line for some versions of the host only.
-    if (/\r(?!\n)/.test(text)) return undefined;
-    // What follows the last line's end is no line.
-    return text
-      .replace(/\r?\n$/, "")
-      .split("\n")
-      .map(loose);
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.W_OK);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  // Codex makes the folders that are missing: the first one that is there decides.
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    try {
+      if (!statSync(dir).isDirectory()) return false;
+      accessSync(dir, constants.W_OK | constants.X_OK);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || Buffer.byteLength(basename(dir)) > 255 || dirname(dir) === dir) return false;
+    }
+  }
+}
+
+// A file's text; null when Codex cannot read it either (it then names the
+// file and nothing else); undefined when nothing can be said of it. A device
+// or a pipe is never opened: reading one could wait forever, or never end.
+function contentOf(path: string): string | null | undefined {
+  let fd: number | undefined;
+  try {
+    const found = statSync(path);
+    if (found.isDirectory()) return null;
+    if (!found.isFile() || found.size > FILE_MAX) return undefined;
+    // It may have been replaced since: not waiting for a pipe's other end, and looked at again.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size > FILE_MAX) return undefined;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.max(64 * 1024, opened.size - total + 1));
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > FILE_MAX) return undefined;
+      chunks.push(chunk.subarray(0, read));
+    }
+    // Codex reads valid UTF-8 only, and keeps the byte order mark.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
   } catch {
-    return undefined;
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }

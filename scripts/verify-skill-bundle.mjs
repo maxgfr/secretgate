@@ -51,6 +51,12 @@ for (const name of ["secretgate.mjs", "secretgate-opencode.mjs"]) {
   else ok(`skill ${name} is byte-identical to the tested bundle`);
 }
 
+// The licences of the third-party code in the bundles ship with them.
+const licences = join(skillDir, "THIRD-PARTY-LICENSES.txt");
+existsSync(licences) && readFileSync(licences, "utf8") === readFileSync(join(root, "THIRD-PARTY-LICENSES.txt"), "utf8")
+  ? ok("third-party licences ship with the skill")
+  : bad("skills/secretgate/THIRD-PARTY-LICENSES.txt is missing or differs — run `pnpm run build`");
+
 // One version everywhere: what `--version` prints, what the skill declares and
 // what the package is released as. sync-version.mjs keeps them in lockstep.
 const versions = {

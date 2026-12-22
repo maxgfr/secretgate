@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -193,6 +194,176 @@ describe("Codex PreToolUse", () => {
       expect(await refused("*** Update File: mac.txt", "@@", "-two", `+${placeholder}`)).toBe(false);
       // A file it cannot read: nothing is known, the value is restored as before.
       expect(await refused("*** Update File: elsewhere.txt", "@@", `-${placeholder}`)).toBe(false);
+    });
+  });
+
+  // What Codex 0.179.0 does (codex-rs/apply-patch), checked against the program
+  // itself: each comparison is tried on the whole file before a looser one.
+  describe("the lines of a patch are looked for as Codex does", () => {
+    const refused = async (...body: string[]) =>
+      (await handleCodex("pre-tool-use", pre("apply_patch", { command: ["*** Begin Patch", ...body, "*** End Patch"].join("\n") }))).stdout === "";
+    let placeholder: string;
+    const file = (content: string | Buffer): void => writeFileSync(join(home, "f.txt"), content);
+    const update = (...lines: string[]) => refused("*** Update File: f.txt", "@@", ...lines);
+    beforeEach(() => {
+      placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    });
+
+    it("takes the exact line over a looser one before it, so what follows may be missing after it", async () => {
+      file(`  key\nTOKEN=${FAKE.githubPat}\nkey\nend\n`);
+      expect(await update(" key", `-TOKEN=${placeholder}`)).toBe(false);
+      expect(await refused("*** Update File: f.txt", "@@ key", `-TOKEN=${placeholder}`)).toBe(true);
+      expect(await update("-key", "@@", `-TOKEN=${placeholder}`)).toBe(true);
+      expect(await update("-  key", "@@", `-TOKEN=${placeholder}`)).toBe(false);
+    });
+
+    it("looks for an empty line as for any other, and only leaves out the last one when the rest is not found", async () => {
+      file(`TOKEN=${FAKE.githubPat}\nend\n\nlast\n`);
+      expect(await update(`-TOKEN=${placeholder}`, " ")).toBe(false);
+      expect(await update(`-TOKEN=${placeholder}`, " ", " ")).toBe(true);
+      expect(await update(" end", "", "@@", " last", `+NEW=${placeholder}`)).toBe(false);
+      expect(await update("-", "@@", `-TOKEN=${placeholder}`)).toBe(true);
+      // Spaces alone are no blank line to leave out.
+      expect(await update(`-TOKEN=${placeholder}`, "   ")).toBe(true);
+    });
+
+    it("forgives the spaces, dashes and quotes Codex does, and no other", async () => {
+      file(`a b-c 'd' "e" ${FAKE.githubPat}\n`);
+      const line = ([sp, dash, single, double]: readonly string[]): string => `-a${sp}b${dash}c ${single}d${single} ${double}e${double} ${placeholder}`;
+      for (const args of [
+        ["\u00a0", "\u2010", "\u2018", "\u201c"],
+        ["\u2002", "\u2015", "\u201b", "\u201f"],
+        ["\u3000", "\u2212", "\u201a", "\u201e"],
+      ] as const)
+        expect(await update(line(args)), JSON.stringify(args)).toBe(false);
+      for (const args of [
+        ["\u1680", "-", "'", '"'],
+        ["\u2000", "-", "'", '"'],
+        ["\u0085", "-", "'", '"'],
+        [" ", "\u2e3a", "'", '"'],
+        [" ", "\uff0d", "'", '"'],
+        [" ", "\u058a", "'", '"'],
+        [" ", "-", "\u2032", '"'],
+        [" ", "-", "'", "\u2033"],
+      ] as const)
+        expect(await update(line(args)), JSON.stringify(args)).toBe(true);
+      // Around the line it takes any white space off, but a byte order mark is none.
+      for (const [mark, no] of [
+        ["\u0085", false],
+        ["\u1680", false],
+        ["\u2028", false],
+        ["\ufeff", true],
+        ["\u200b", true],
+      ] as const)
+        expect(await update(`-${mark}a b-c 'd' "e" ${placeholder}${mark}`), JSON.stringify(mark)).toBe(no);
+    });
+
+    it("keeps the byte order mark on the first line, and reads valid UTF-8 only", async () => {
+      file(`\ufeffTOKEN=${FAKE.githubPat}\nend\n`);
+      expect(await update(`-TOKEN=${placeholder}`)).toBe(true);
+      expect(await update(`-\ufeffTOKEN=${placeholder}`)).toBe(false);
+      // Codex cannot read this one: it names the file and quotes nothing.
+      file(Buffer.concat([Buffer.from("one\n"), Buffer.from([0xff, 0xfe, 0x0a])]));
+      expect(await update(`-TOKEN=${placeholder}`)).toBe(false);
+    });
+
+    it("ends lines at a lone carriage return too, unless an earlier version would then quote a value", async () => {
+      file(`one\rTOKEN=${FAKE.githubPat}\rend\r`);
+      expect(await update("-end", `+${placeholder}`)).toBe(false);
+      expect(await update(`-TOKEN=${placeholder}`)).toBe(true);
+      file(`one\r\nTOKEN=${FAKE.githubPat}\r\nend\r\n`);
+      expect(await update(`-TOKEN=${placeholder}`)).toBe(false);
+    });
+
+    it("refuses what the text of a patch may not hold", async () => {
+      file(`TOKEN=${FAKE.githubPat}\nend\n`);
+      const token = [`-TOKEN=${placeholder}`, "+x"];
+      expect(await update(...token)).toBe(false);
+      expect(await update(...token, "*** End of File")).toBe(true);
+      // A hunk without a line, a header without a hunk, a line no patch has.
+      expect(await update("@@", ...token)).toBe(true);
+      expect(await update(...token, "@@")).toBe(true);
+      expect(await refused("*** Update File: f.txt", "*** Add File: g.txt", `+${placeholder}`)).toBe(true);
+      expect(await update(...token, "*** Move to: g.txt")).toBe(true);
+      expect(await refused("*** Add File: g.txt", `+${placeholder}`, "plain")).toBe(true);
+      expect(await refused("*** Environment ID:", "*** Add File: g.txt", `+${placeholder}`)).toBe(true);
+      expect(await refused("*** Environment ID: local", "*** Add File: g.txt", `+${placeholder}`)).toBe(false);
+      // As a here-document, which Codex unwraps; anything around it, which it does not.
+      const patch = `*** Begin Patch\n*** Add File: g.txt\n+${placeholder}\n*** End Patch`;
+      const sent = async (command: string) => (await handleCodex("pre-tool-use", pre("apply_patch", { command }))).stdout !== "";
+      expect(await sent(`<<'EOF'\n${patch}\nEOF\n`)).toBe(true);
+      expect(await sent(`\n  ${patch}  \n`)).toBe(true);
+      expect(await sent(`see:\n${patch}`)).toBe(false);
+      expect(await sent(`${patch}\nmore`)).toBe(false);
+    });
+  });
+
+  describe("a value in a patch's file name", () => {
+    const name = "Kd8sPq2vXw9z";
+    let placeholder: string;
+    const refused = async (...body: string[]) =>
+      (await handleCodex("pre-tool-use", pre("apply_patch", { command: ["*** Begin Patch", ...body, "*** End Patch"].join("\n") }))).stdout === "";
+    beforeEach(() => {
+      placeholder = new Vault().recordSecret(name, "sensitive-file", "test");
+    });
+
+    it("stays a placeholder when Codex could not read or write that file: it answers with the name", async () => {
+      expect(await refused(`*** Update File: ${placeholder}.txt`, "@@", "-a", "+b")).toBe(true);
+      expect(await refused(`*** Delete File: ${placeholder}.txt`)).toBe(true);
+      expect(await refused(`*** Update File: gone/${placeholder}/x.txt`, "@@", "-a", "+b")).toBe(true);
+      writeFileSync(join(home, `${name}.txt`), "a\n");
+      expect(await refused(`*** Update File: ${placeholder}.txt`, "@@", "-a", "+b")).toBe(false);
+      expect(await refused(`*** Delete File: ${placeholder}.txt`)).toBe(false);
+      // The same file twice.
+      expect(await refused(`*** Update File: ${placeholder}.txt`, "@@", "-a", "+b", `*** Delete File: ${placeholder}.txt`)).toBe(true);
+      expect(await refused(`*** Add File: ${placeholder}.txt/x`, "+a")).toBe(true);
+      mkdirSync(join(home, name));
+      for (const header of ["Update", "Add", "Delete"])
+        expect(await refused(`*** ${header} File: ${placeholder}`, ...(header === "Update" ? ["@@", "-a"] : header === "Add" ? ["+a"] : [])), header).toBe(
+          true,
+        );
+      expect(await refused(`*** Update File: ${placeholder}.txt`, `*** Move to: ${placeholder}`, "@@", "-a", "+b")).toBe(true);
+      expect(await refused(`*** Update File: ${placeholder}.txt`, `*** Move to: ${placeholder}/new.txt`, "@@", "-a", "+b")).toBe(false);
+    });
+  });
+
+  // The hook reads the file the patch names: whatever that is, it answers.
+  describe("a patch that names something else than an ordinary file", () => {
+    const patch = (path: string, ...lines: string[]) =>
+      pre("apply_patch", { command: ["*** Begin Patch", `*** Update File: ${path}`, "@@", ...lines, "*** End Patch"].join("\n") });
+    const refused = async (path: string, ...lines: string[]) => (await handleCodex("pre-tool-use", patch(path, ...lines))).stdout === "";
+    let placeholder: string;
+    beforeEach(() => {
+      placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    });
+
+    it.skipIf(process.platform === "win32")("is never read, and keeps a placeholder Codex could quote", async () => {
+      const fifo = join(home, "pipe");
+      execFileSync("mkfifo", [fifo]);
+      for (const path of ["/dev/zero", "/dev/random", fifo]) {
+        const from = performance.now();
+        expect(await refused(path, `-TOKEN=${placeholder}`), path).toBe(true);
+        expect(await refused(path, "-one", `+TOKEN=${placeholder}`), path).toBe(false);
+        expect(performance.now() - from, path).toBeLessThan(2000);
+      }
+    });
+
+    it("is not looked through past 8 MiB", async () => {
+      const big = join(home, "big.log");
+      writeFileSync(big, `TOKEN=${FAKE.githubPat}\n`);
+      expect(await refused(big, `-TOKEN=${placeholder}`)).toBe(false);
+      truncateSync(big, 3 * 1024 * 1024 * 1024);
+      const from = performance.now();
+      expect(await refused(big, `-TOKEN=${placeholder}`)).toBe(true);
+      expect(await refused(big, "-one", `+TOKEN=${placeholder}`)).toBe(false);
+      expect(performance.now() - from).toBeLessThan(2000);
+    });
+
+    it("answers in a bounded time however much there is to compare", async () => {
+      writeFileSync(join(home, "same.txt"), "a\n".repeat(400_000));
+      const from = performance.now();
+      expect(await refused("same.txt", ...Array.from({ length: 20_000 }, () => " a"), `-TOKEN=${placeholder}`)).toBe(true);
+      expect(performance.now() - from).toBeLessThan(10_000);
     });
   });
 
