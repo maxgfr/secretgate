@@ -30,6 +30,7 @@ import { filterSearchOutput, promptMentions, promptScopeViolations } from "../sc
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 import { UNRESTORABLE_MARKER } from "../mask-stream.js";
 import type { Seen } from "../verifier/hook.js";
+import { isPatchTool, patchLines, patchRefused } from "./patch.js";
 import { type PreDecision, preToolPolicy } from "./policy.js";
 import {
   eventRedactor,
@@ -1076,7 +1077,16 @@ function restoredInput(input: Record<string, any>, cfg: Pick<SecretgateConfig, "
   if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return undefined;
   const vault = new Vault();
   const used = new Set<string>();
-  const { value, changed } = mapStrings(toolInput, (s) => restorePlaceholders(s, vault, used).text);
+  const cwd = str(input.cwd) ?? process.cwd();
+  const patch = isPatchTool(String(input.tool_name ?? ""));
+  let refused = false;
+  const { value, changed } = mapStrings(toolInput, (s) => {
+    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : undefined);
+    if (patch && restored > 0 && patchRefused(s, text, cwd)) refused = true;
+    return text;
+  });
+  // It cannot apply, and the host's answer quotes it to the model: with its placeholders.
+  if (refused) return undefined;
   // A file the host sends to the model on every session keeps its placeholders (see hostLoadedNote).
   if (changed && hostLoadedTargets(input, cfg).length > 0) return undefined;
   // The values are on disk now: every later output is looked through for them (knownSensitiveValues).

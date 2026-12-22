@@ -222,15 +222,24 @@ export interface RestoreResult {
 // bounded, so a vault that loops on itself cannot hang a hook).
 const MAX_NESTING = 4;
 
-/** `used`: collects every placeholder that was replaced. */
-export function restorePlaceholders(text: string, vault: Vault, used?: Set<string>): RestoreResult {
+/**
+ * `used`: collects every placeholder that was replaced. `place`: what a value
+ * becomes where it goes (`text` is the text it goes into, `at` its offset).
+ */
+export function restorePlaceholders(
+  text: string,
+  vault: Vault,
+  used?: Set<string>,
+  place: (text: string, at: number, value: string) => string = (_text, _at, value) => value,
+): RestoreResult {
   if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
   const lookup = vault.lookup();
   let restored = 0;
   let out = text;
   for (let depth = 0; depth < MAX_NESTING; depth++) {
     const before = restored;
-    out = out.replace(PLACEHOLDER_RE, (match) => {
+    const from = out;
+    out = out.replace(PLACEHOLDER_RE, (match, at: number) => {
       const hex = match.slice(PLACEHOLDER_PREFIX.length);
       for (const len of PLACEHOLDER_LENGTHS) {
         if (hex.length < len) continue;
@@ -239,7 +248,7 @@ export function restorePlaceholders(text: string, vault: Vault, used?: Set<strin
         if (secret === undefined) continue;
         restored++;
         used?.add(placeholder);
-        return secret + hex.slice(len);
+        return place(from, at, secret) + hex.slice(len);
       }
       return match;
     });

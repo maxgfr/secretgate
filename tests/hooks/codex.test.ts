@@ -78,6 +78,106 @@ describe("Codex PreToolUse", () => {
     expect(out.hookSpecificOutput.updatedInput.command).toContain(FAKE.githubPat);
   });
 
+  // A patch line without a marker is no patch: Codex refused the call and quoted
+  // the key's second line to the model ("'MIIE…' is not a valid hunk header").
+  it("gives every line of a restored key its patch line's marker", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.privateKey, "private-key", "test");
+    writeFileSync(join(home, "old.txt"), `head\n${FAKE.privateKey}\ntail\n`);
+    const patch = [
+      "*** Begin Patch",
+      "*** Add File: copy.txt",
+      `+${placeholder}`,
+      "+end",
+      "*** Update File: old.txt",
+      "@@",
+      " head",
+      `-${placeholder}`,
+      "+gone",
+      "*** End Patch",
+    ];
+    const out = JSON.parse((await handleCodex("pre-tool-use", pre("apply_patch", { command: patch.join("\n") }))).stdout);
+    const [first, second, third] = FAKE.privateKey.split("\n");
+    expect(out.hookSpecificOutput.updatedInput.command.split("\n")).toEqual([
+      ...patch.slice(0, 2),
+      `+${first}`,
+      `+${second}`,
+      `+${third}`,
+      ...patch.slice(3, 7),
+      `-${first}`,
+      `-${second}`,
+      `-${third}`,
+      ...patch.slice(8),
+    ]);
+  });
+
+  // Codex answers a patch that does not apply with the lines it looked for,
+  // and runs no PostToolUse: a value restored into them went to the model.
+  describe("a patch Codex will refuse keeps its placeholders", () => {
+    const refused = async (...body: string[]) =>
+      (await handleCodex("pre-tool-use", pre("apply_patch", { command: ["*** Begin Patch", ...body, "*** End Patch"].join("\n") }))).stdout === "";
+    let placeholder: string;
+    beforeEach(() => {
+      placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+      writeFileSync(join(home, "ci.txt"), `[prod]\nTOKEN = "${FAKE.githubPat}"\n\nURL=https://example.com\n`);
+    });
+
+    it("when the file does not hold the lines it removes or keeps", async () => {
+      expect(await refused("*** Update File: ci.txt", "@@", `-NAME=${placeholder}`, "+NAME=x")).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@", " [staging]", `-TOKEN = "${placeholder}"`, "+TOKEN = x")).toBe(true);
+      expect(await refused("*** Update File: ci.txt", `@@ NAME=${placeholder}`, "-URL=https://example.com", "+URL=x")).toBe(true);
+      // Every file is checked before any is written.
+      expect(await refused("*** Add File: b.txt", `+${placeholder}`, "*** Update File: ci.txt", "@@", "-absent", "+x")).toBe(true);
+    });
+
+    // It looks for each hunk after the one before it.
+    it("when its hunks are not in the file's order", async () => {
+      const token = [`-TOKEN = "${placeholder}"`, "+TOKEN = x"];
+      const url = ["-URL=https://example.com", "+URL=x"];
+      expect(await refused("*** Update File: ci.txt", "@@", ...url, "@@", ...token)).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@ URL=https://example.com", ...token)).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@ [prod]", ...url, "@@ [prod]", ...token)).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@", ...token, "@@", ...token)).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@", ...token, "@@", ...url)).toBe(false);
+      expect(await refused("*** Update File: ci.txt", "@@ [prod]", ...token, "@@", ...url)).toBe(false);
+    });
+
+    it("when a hunk that ends the file is not at its end", async () => {
+      expect(await refused("*** Update File: ci.txt", "@@", `-TOKEN = "${placeholder}"`, "+TOKEN = x", "*** End of File")).toBe(true);
+    });
+
+    it("when any of its files does not take its hunks, each looked through from its start", async () => {
+      writeFileSync(join(home, "a.txt"), "one\ntwo\n");
+      const first = ["*** Update File: a.txt", "@@", "-two", "+2"];
+      const token = [`-TOKEN = "${placeholder}"`, "+TOKEN = x"];
+      expect(await refused(...first, "*** Update File: ci.txt", "@@", ...token)).toBe(false);
+      expect(await refused("*** Update File: ci.txt", "@@", ...token, ...first)).toBe(false);
+      expect(await refused("*** Update File: ci.txt", "@@", ...token, ...first, "@@", "-one", "+1")).toBe(true);
+      expect(await refused(...first, "*** Update File: ci.txt", "@@", "-two", "+2", "@@", ...token)).toBe(true);
+    });
+
+    it("when a line holding one has no marker, or one its place does not take", async () => {
+      expect(await refused("*** Add File: b.txt", `TOKEN=${placeholder}`)).toBe(true);
+      expect(await refused("*** Add File: b.txt", ` TOKEN=${placeholder}`)).toBe(true);
+      expect(await refused("*** Add File: b.txt", "+one", `-TOKEN=${placeholder}`)).toBe(true);
+      expect(await refused("*** Delete File: ci.txt", `+${placeholder}`)).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@", "-URL=https://example.com", "*** End of File", `+${placeholder}`)).toBe(true);
+      expect(await refused("*** Update File: ci.txt", "@@", "-URL=https://example.com", `@@${placeholder}`)).toBe(true);
+    });
+
+    it("and not one it applies, however loosely the lines match", async () => {
+      expect(await refused("*** Update File: ci.txt", "@@", `-TOKEN = "${placeholder}"`, "+TOKEN=x")).toBe(false);
+      expect(
+        await refused("*** Update File: ci.txt", "@@ [prod]", `-  TOKEN = \u201c${placeholder}\u201d  `, "+TOKEN=x", " ", "-URL=https://example.com", ""),
+      ).toBe(false);
+      expect(await refused("*** Update File: ci.txt", "@@", "-URL=https://example.com", `+NEW=${placeholder}`, "*** End of File")).toBe(false);
+      expect(await refused(`*** Update File: ${join(home, "ci.txt")}`, "*** Move to: d.txt", "@@", "-URL=https://example.com", `+URL=${placeholder}`)).toBe(
+        false,
+      );
+      // A file it cannot read: nothing is known, the value is restored as before.
+      expect(await refused("*** Update File: elsewhere.txt", "@@", `-${placeholder}`)).toBe(false);
+    });
+  });
+
   it("never refuses a guarded command: Codex has no warning channel, so it stays silent", async () => {
     expect(await handleCodex("pre-tool-use", pre("exec_command", { cmd: "secretgate disable --forever" }))).toEqual({ stdout: "", exit: 0 });
   });

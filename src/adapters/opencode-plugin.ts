@@ -6,6 +6,7 @@ import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
 import { AUTO_PASS_FLAG, historyScrubDisabled, OPENCODE_LOG_SETTLE_FLAG, scrubHistoryAsync } from "../history/agents.js";
+import { isPatchTool, patchLines } from "../hooks/patch.js";
 import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
@@ -758,7 +759,8 @@ const SecretgatePlugin = {
         try {
           const vault = new Vault();
           const used = new Set<string>();
-          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault, used).text);
+          const place = isPatchTool(tool) ? patchLines : undefined;
+          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault, used, place).text);
           // The values are on disk now: later results are looked through for them.
           vault.markRestored(used);
         } catch {

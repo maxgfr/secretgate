@@ -103,6 +103,13 @@ describe("execute.before — decide + restore (never refuse)", () => {
     expect(input.patchText).toContain(FAKE.githubPat);
   });
 
+  it("gives every line of a restored key its patch line's marker", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.privateKey, "private-key", "test");
+    const input = { patchText: `*** Begin Patch\n*** Add File: copy.txt\n+${placeholder}\n*** End Patch` };
+    await runBefore("apply_patch", input);
+    expect(input.patchText).toBe(`*** Begin Patch\n*** Add File: copy.txt\n+${FAKE.privateKey.replaceAll("\n", "\n+")}\n*** End Patch`);
+  });
+
   it("allows a configured sensitive path while still redacting its output", async () => {
     writeFileSync(join(home, "allowlist.json"), JSON.stringify({ paths: [".env"] }));
     await expect(runBefore("read", { path: join(home, ".env") })).resolves.toBeUndefined();
