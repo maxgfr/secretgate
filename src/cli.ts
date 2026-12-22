@@ -2019,7 +2019,7 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
     io.stdout(`claude-code ${label}  ${wired > 0 ? `wired (${wired} hooks)` : "not wired"}  ${path}\n`);
     reportMissingPrograms(ccCommands, `claude-code ${label}  `, io);
     if (wired > 0 && !claudeCodeMatcherCurrent(settings))
-      io.stdout(`claude-code ${label}  outdated tool matcher (Glob/LS/NotebookRead/MCP not checked) — run \`secretgate init\` to update\n`);
+      io.stdout(`claude-code ${label}  outdated tool matcher (some of Glob/LS/NotebookRead/Monitor/MCP not checked) — run \`secretgate init\` to update\n`);
     if (wired > 0 && !claudeCodeBatchHookWired(settings))
       io.stdout(
         `claude-code ${label}  no PostToolBatch hook (the output of a FAILED tool call is not checked) — ${claudeCodeTakesBatchHook(ccVersion) ? "run `secretgate init` to add it" : batchHookAbsence(ccVersion)}\n`,

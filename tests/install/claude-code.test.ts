@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   claudeCodeBatchHookWired,
+  claudeCodeMatcherCurrent,
   claudeCodeTakesBatchHook,
   installClaudeCode,
   RETIRED_DENY_RULES,
@@ -108,11 +109,31 @@ describe("installClaudeCode", () => {
     expect(r.changed).toBe(true);
     const s = read();
     expect(s.hooks.UserPromptSubmit[0].hooks[0].command).toBe(`${command} hook claude-code user-prompt-submit`);
-    expect(s.hooks.PreToolUse[0].matcher).toBe("Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|mcp__.*");
+    expect(s.hooks.PreToolUse[0].matcher).toBe("Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|Monitor|mcp__.*");
     // PostToolUse redacts EVERY tool's output (incl. MCP/custom), so matcher is "*"
     expect(s.hooks.PostToolUse[0].matcher).toBe("*");
     // A deny rule makes Claude Code refuse the call natively; secretgate never stops the agent.
     expect(s.permissions).toBeUndefined();
+  });
+
+  // Claude Code 2.1.314+: under a matcher that names Bash but not Monitor, a
+  // Monitor call reaches the hook as a Bash call and its updatedInput is
+  // dropped, so its command ran unmasked and its events went to the model raw.
+  it("matches a Monitor call by its own name, so the masked command it answers with is applied", () => {
+    installClaudeCode({ settingsPath, command });
+    const matcher = read().hooks.PreToolUse[0].matcher as string;
+    for (const tool of ["Bash", "Monitor", "mcp__db__query"]) expect(tool).toMatch(new RegExp(`^(?:${matcher})$`));
+  });
+
+  it("an install from before Monitor was named is out of date, and init brings it up to date", () => {
+    installClaudeCode({ settingsPath, command });
+    const s = read();
+    s.hooks.PreToolUse[0].matcher = s.hooks.PreToolUse[0].matcher.replace("Monitor|", "");
+    writeFileSync(settingsPath, JSON.stringify(s));
+    expect(claudeCodeMatcherCurrent(read())).toBe(false);
+    installClaudeCode({ settingsPath, command });
+    expect(claudeCodeMatcherCurrent(read())).toBe(true);
+    expect(read().hooks.PreToolUse).toHaveLength(1);
   });
 
   it("removes every deny rule an earlier secretgate installed and recorded, and only those", () => {

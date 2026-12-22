@@ -22610,7 +22610,7 @@ function retiredRulesToRemove(deny, owned) {
   const legacyInstall = LEGACY_DENY_RULES.every((r) => deny.includes(r));
   return RETIRED_DENY_RULES.filter((r) => deny.includes(r) && (owned.includes(r) || legacyInstall));
 }
-var PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|mcp__.*";
+var PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|Monitor|mcp__.*";
 var BATCH_HOOK_MIN_VERSION = "2.1.101";
 function claudeCodeVersionOf(output) {
   const m = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?: \(Claude Code\))?$/.exec((output ?? "").trim());
@@ -27687,7 +27687,7 @@ async function cmdStatus(args, io) {
 `);
     reportMissingPrograms(ccCommands, `claude-code ${label}  `, io);
     if (wired > 0 && !claudeCodeMatcherCurrent(settings))
-      io.stdout(`claude-code ${label}  outdated tool matcher (Glob/LS/NotebookRead/MCP not checked) \u2014 run \`secretgate init\` to update
+      io.stdout(`claude-code ${label}  outdated tool matcher (some of Glob/LS/NotebookRead/Monitor/MCP not checked) \u2014 run \`secretgate init\` to update
 `);
     if (wired > 0 && !claudeCodeBatchHookWired(settings))
       io.stdout(
