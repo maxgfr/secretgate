@@ -282,6 +282,12 @@ to Fable 5.1. Distinguish these checks in reports.
   the turn goes on, and the transcript is masked in the background. That check
   needs Claude Code 2.1.101 or later; `secretgate status` says when it is not
   installed.
+- Codex shows the model what a shell command printed so far when the command
+  outlasts its yield time (10 s by default), with no hook: a long-running
+  command that prints a secret under Codex is not covered.
+- A Claude Code skill or slash command holding `` !`command` `` puts that
+  command's output in the prompt with no hook that could mask it. Warn before
+  using one from a repository that reads credentials.
 - Failed MCP calls can bypass Codex's post hook. Raw tool output can remain in
   agents' local logs/telemetry even when model-bound output is masked.
 - What cannot be scanned in time is withheld: the tool's result keeps its
