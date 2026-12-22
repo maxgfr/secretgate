@@ -113,19 +113,19 @@ const USAGE = `secretgate ${VERSION} — local secrets firewall for coding agent
 Usage: secretgate <command> [options]
 
 Commands:
-  init        One-shot: install for the agents on this machine, wire the shell wrappers (--no-shell: skip them) and verify the firewall fires
-  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell; --all wires the shell too unless --no-shell)
-  uninstall   Remove exactly what install added (--shell removes the shell wrapper; --purge removes every trace, the vault included [--yes] [--dry-run])
-  run         Run a command with arguments, stdin and terminal pastes masked
+  init        One-shot: install for the agents on this machine (or --claude-code | --codex | --opencode | --all; --project: Claude Code's settings in this project), wire the shell wrappers (--no-shell: skip them), mask the secrets in local histories and verify the firewall fires
+  install     Wire secretgate into an agent (--claude-code | --codex | --opencode | --all | --shell; --all wires the shell too unless --no-shell; --project: Claude Code's settings in this project)
+  uninstall   Remove exactly what install added, the vault kept (--claude-code | --codex | --opencode | --all [--project]; --shell removes the shell wrapper; --purge removes every trace, the vault included [--yes] [--dry-run])
+  run         \`run -- <agent>\`: run a command with arguments, stdin and terminal pastes masked
   shell-init  Print shell wrapper functions (zsh | bash; init wires them)
   status      Doctor: what is wired, versions, vault health, known limitations
   scan        Scan a file, directory or stdin (-) for secrets; exit 1 on findings (--no-gitleaks: JS engine only)
   pipe        Read stdin, write it back with secrets redacted to placeholders
   mask-stream Like pipe, as the text comes (--sensitive: every value; --withhold: nothing). The Bash hook pipes a call's output through it
-  allow       Allowlist a value (hashed; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_…\` takes it from the vault), a rule id (--rule) or a path glob (--path)
+  allow       Stop masking a value (kept as a hash; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_…\` takes it from the vault), a rule id (--rule) or a path glob (--path)
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path…>\` exits 1 if a path is outside it
-  vault       Manage the placeholder vault (list | clear) — never prints secrets
+  vault       Manage the placeholder vault — never prints secrets (list | clear: cannot be undone, placeholders already written can never be restored)
   scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --sweep: in a low-priority background process)
   verifier    The experimental, opt-in ML verifier (status | fetch | on [--threshold f1|f05|f2] | off)
   disable     Turn the firewall off for this run (--minutes N | --forever | --session, --project, --session <id>; --scope also lifts the project scope)
