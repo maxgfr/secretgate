@@ -1,8 +1,16 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MARKER_NOTICE, MASK_FAILED_NOTICE, MarkerFallbackVault, StreamMasker, UNRESTORABLE_MARKER, WITHHELD_STREAM_NOTICE } from "../src/mask-stream.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  HOLD_MS,
+  MARKER_NOTICE,
+  MASK_FAILED_NOTICE,
+  MarkerFallbackVault,
+  StreamMasker,
+  UNRESTORABLE_MARKER,
+  WITHHELD_STREAM_NOTICE,
+} from "../src/mask-stream.js";
 import { knownSensitiveValues } from "../src/redact.js";
 import { WINDOW_CHARS, WINDOW_OVERLAP } from "../src/redact.js";
 import { Vault } from "../src/vault/vault.js";
@@ -195,5 +203,103 @@ describe("StreamMasker: a long line cut between a keyword and its value", () => 
     m.flush(false, true);
     expect(out()).not.toContain(SECRET);
     expect(out()).toContain(key);
+  });
+});
+
+// `flush()` is what a pause of LINE_IDLE_MS does, a line unfinished or not.
+describe("StreamMasker: a line printed in several writes, with pauses", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([4, 12, 20, PAT.length - 1])("masks a token whole when the pause falls %i characters into it", (n) => {
+    const { m, out } = masker();
+    m.push(`token ${PAT.slice(0, n)}`);
+    m.flush();
+    expect(out()).toBe("token ");
+    expect(m.holding).toBe(true);
+    m.push(`${PAT.slice(n)} end\n`);
+    m.flush(true);
+    expect(out()).toMatch(/^token SECRETGATE_[0-9a-f]{12,16} end\n$/);
+    expect(m.holding).toBe(false);
+  });
+
+  it("lets a prompt, a progress bar and plain words out at once", () => {
+    for (const text of [
+      "Password: ",
+      "Continue? [y/N] ",
+      "Enter your API key: ",
+      "Downloading 45%",
+      "12.3MB/s",
+      "\r[####    ] 1024/2048",
+      "Waiting for the server",
+      "user@host-1234:/srv/app1234$ ",
+      "mysql> ",
+    ]) {
+      const { m, out } = masker();
+      m.push(text);
+      m.flush();
+      expect(out(), text).toBe(text);
+      expect(m.holding, text).toBe(false);
+    }
+  });
+
+  it("holds nothing forever: past the bound the word goes out, however the output drips, and the end of the value is masked", () => {
+    const { m, out } = masker();
+    m.push(`token ${PAT.slice(0, 20)}`);
+    m.flush();
+    expect(out()).toBe("token ");
+    vi.advanceTimersByTime(HOLD_MS / 2);
+    m.push(PAT.slice(20, 22));
+    m.flush();
+    expect(out()).toBe("token ");
+    vi.advanceTimersByTime(HOLD_MS / 2);
+    m.flush();
+    expect(out()).toBe(`token ${PAT.slice(0, 22)}`);
+    expect(m.holding).toBe(false);
+    m.push(`${PAT.slice(22)} end\nagain ${PAT}\n`);
+    m.flush(true);
+    expect(out()).toMatch(new RegExp(`^token ${PAT.slice(0, 22)}\\[secretgate:masked\\] end\nagain SECRETGATE_[0-9a-f]{12,16}\n$`));
+  });
+
+  it("masks a value that comes after its name went out, by the name", () => {
+    const { m, out } = masker();
+    m.push('{"client_secret": ');
+    m.flush();
+    expect(out()).toBe('{"client_secret": ');
+    m.push(`"${FAKE.genericSecret}"}\n`);
+    m.flush(true);
+    expect(out()).toMatch(/^\{"client_secret": "SECRETGATE_[0-9a-f]{12,16}"\}\n$/);
+  });
+
+  it("masks a value it knows, cut anywhere, and holds its start back", () => {
+    const vault = new Vault();
+    vault.recordSecret("tiger-Maple-93x7q", "sensitive-file", "test");
+    let out = "";
+    const m = new StreamMasker({ vault, known: knownSensitiveValues(vault), source: "test", write: (t) => (out += t) });
+    m.push("say tiger-Ma");
+    m.flush();
+    expect(out).toBe("say ");
+    vi.advanceTimersByTime(HOLD_MS);
+    m.flush();
+    expect(out).toBe("say tiger-Ma");
+    m.push("ple-93x7q now\n");
+    m.end();
+    expect(out).toBe(`say tiger-Ma${UNRESTORABLE_MARKER} now\n`);
+  });
+
+  it("gives everything at the end, and forgets a line once it has ended", () => {
+    const { m, out } = masker();
+    m.push("build ab12cd34");
+    m.flush();
+    expect(out()).toBe("build ");
+    m.end();
+    expect(out()).toBe("build ab12cd34");
+    m.push("\nplain\n");
+    m.end();
+    expect(out()).toBe("build ab12cd34\nplain\n");
   });
 });

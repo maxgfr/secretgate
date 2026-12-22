@@ -18,7 +18,7 @@ import { childInvocation, type Invocation } from "../self.js";
 //   - The command runs only once the masker says `ready <pid>`. One that
 //     does not start (`fail`, or nothing in 10 s) leaves the command
 //     unmasked (PostToolUse still sees a successful call), never stuck on a
-//     full pipe.
+//     full pipe; a line on stderr says so.
 //   - After the command: fds restored, `done` sent, and the shell waits for
 //     the masker's answer: `done` (all the command printed is out) or `bg`
 //     (it is out, and a job the command left in the background still holds
@@ -111,10 +111,13 @@ const STOPPED_NOTICE = `[secretgate: the output masker did not finish within ${D
 // (The leading space keeps a quote off the brace.)
 const EXIT_TRAP = ` { set +x; } 2>/dev/null; if [ -n "$__sg_d" ]; then exec 1>/dev/null 2>/dev/null; echo done >&6; __sg_x=; read -t ${DONE_WAIT_S} -u 7 __sg_x || true; ${STOP_MASKER}; __sg_d=; fi`;
 
+const UNMASKED_NOTICE =
+  "[secretgate: the output masker could not start, so this output was not masked as it was printed: if the command fails, a secret in it is sent as it is]";
+
 const SETUP = (masker: string): string =>
   [
-    `if __sg_d=$(mktemp -d -t secretgate-mask.XXXXXX 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a"; then :; else ${CLEAN}; __sg_d=; fi`,
-    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d" >&8 2>&9; echo fail >&7 ) </dev/null >/dev/null 2>&1 & ); __sg_x=; __sg_p=; read -t 10 -u 7 __sg_x __sg_p || true; case $__sg_x in ready*) trap '${EXIT_TRAP}' EXIT;; *) exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=;; esac; fi`,
+    `if __sg_d=$(mktemp -d -t secretgate-mask.XXXXXX 2>/dev/null) && mkfifo "$__sg_d/o" "$__sg_d/e" "$__sg_d/c" "$__sg_d/a" 2>/dev/null && exec 6<>"$__sg_d/c" 7<>"$__sg_d/a"; then :; else ${CLEAN}; __sg_d=; echo "${UNMASKED_NOTICE}" >&2; fi`,
+    `if [ -n "$__sg_d" ]; then exec 8>&1 9>&2 1<>"$__sg_d/o" 2<>"$__sg_d/e"; ( ( ${masker} --wrap "$__sg_d" >&8 2>&9; echo fail >&7 ) </dev/null >/dev/null 2>&1 & ); __sg_x=; __sg_p=; read -t 10 -u 7 __sg_x __sg_p || true; case $__sg_x in ready*) trap '${EXIT_TRAP}' EXIT;; *) exec 1>&8 2>&9 8>&- 9>&- 6>&- 7<&-; ${CLEAN}; __sg_d=; echo "${UNMASKED_NOTICE}" >&2;; esac; fi`,
   ].join("\n");
 
 // After the command: its status kept, tracing (`set -x`) off for the

@@ -340,6 +340,30 @@ describe.each(SHELLS)("the wrapped command under %s", (shell) => {
     expect(r.exitedAfter).toBeLessThan(5000);
   });
 
+  it("says on stderr that the output was not masked when the masker cannot start, or has no directory to start in", async () => {
+    // A shell may say first that it found no such program.
+    const said = /^(?:[^\n]*no-such-secretgate[^\n]*\n)?\[secretgate: the output masker could not start[^\n]*\]\n$/;
+    const broken = maskerCommand({ file: join(work, "no-such-secretgate"), args: [] })!;
+    const quits = maskerCommand({ file: "/bin/sh", args: ["-c", "exit 1"] })!;
+    for (const program of [broken, quits]) {
+      const r = await runAs(shell, wrapBashCommand("echo ran; exit 5", program)!);
+      expect(r).toMatchObject({ status: 5, stdout: "ran\n" });
+      expect(r.stderr).toMatch(said);
+    }
+    const bin = mkdtempSync(join(work, "no-mktemp-"));
+    writeFileSync(join(bin, "mktemp"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const r = await runAs(shell, `PATH="${bin}:$PATH"\n${wrapped("echo ran; exit 5")}`);
+    expect(r).toMatchObject({ status: 5, stdout: "ran\n" });
+    expect(r.stderr).toMatch(said);
+    // One that starts says nothing.
+    expect((await runAs(shell, wrapped("echo ran"))).stderr).toBe("");
+  });
+
+  it("masks a token printed in two writes more than a second apart on one line", async () => {
+    const r = await runAs(shell, wrapped(`printf '%s' 'token ${PAT.slice(0, 15)}'; sleep 1.6; printf '%s\\n' '${PAT.slice(15)} end'`));
+    expect(r.stdout).toMatch(/^token SECRETGATE_[0-9a-f]{12,16} end\n$/);
+  });
+
   it("stops a masker that never answers `done` and goes on: nothing raw, a notice on stderr", async () => {
     const stuck = join(mkdtempSync(join(work, "stuck-")), "stuck-masker.sh");
     // Takes the FIFOs and says `ready`, then neither reads nor answers.

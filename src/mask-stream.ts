@@ -26,6 +26,10 @@ import { Vault } from "./vault/vault.js";
 //
 // Text is held back until a line ends and the output goes quiet, or until a
 // window is full: a secret cut between two writes is whole when it is masked.
+// An unfinished line goes out after a longer pause (a prompt waits for an
+// answer), but for a last word that may be the start of a secret, held back a
+// little longer. Past that it goes out too, nothing is held forever, and what
+// is left of such a value is masked when it comes.
 // Nothing raw ever goes out on an internal error: the rest is withheld.
 
 /** Characters processed at once; a full window is masked without waiting for the output to go quiet. */
@@ -38,6 +42,8 @@ const KEYWORD_CONTEXT = 256;
 export const IDLE_MS = 100;
 /** Quiet time after which an unfinished line (a prompt, a progress bar) is written too. */
 export const LINE_IDLE_MS = 1000;
+/** How long, once that time is up, a last word that may be the start of a secret is still held back. */
+export const HOLD_MS = 10_000;
 /** Time budget for one round of masking. */
 const ROUND_DEADLINE_MS = 2000;
 /** Distinct values remembered, so a copy of one found earlier is masked without its context. */
@@ -48,6 +54,29 @@ export const WITHHELD_STREAM_NOTICE = "[secretgate withheld this output from the
 const UNMASKABLE_NOTICE = "[secretgate withheld this part of the output: it comes from a sensitive file and is not text that can be masked]\n";
 /** What a value becomes when the vault cannot record it (a read-only sandbox): masked, not restorable. */
 export const UNRESTORABLE_MARKER = "[secretgate:masked]";
+
+// Where the last word of an unfinished line starts, when it may be the first
+// part of a secret: a vendor's prefix, a value after a name that says so,
+// letters and digits together, or the start of a value masked before. A
+// prompt's end (`Password: `, `[y/N] `, `$ `) and a progress bar's (`45%`,
+// `12.3MB/s`) are none of these: they go out.
+const VENDOR_START =
+  /^(?:gh[pousr]_|github_pat_|gl[a-z]{2,10}-|[spr]k[-_]|xox[a-z]|xapp-|A(?:KIA|SIA|Iza)|ya29\.|eyJ|npm_|pypi-|do[opr]_v1_|hf_|SG\.|shp[a-z]{2}_|https?:\/\/[^/\s]*:)/;
+const NAMED_VALUE = /(?:pass(?:word|wd|phrase|code)?|secret|token|key|credentials?|auth|bearer)["']?\s*(?:[:=]|\bbearer\b|(?<=bearer)\s)\s*["']?(\S+)$/i;
+const MEASURE = /^[~(+-]?\d[\d.,:]*(?:[A-Za-z%]{1,5}(?:\/[A-Za-z]{1,3})?)?$/;
+
+function openValue(line: string, known: Iterable<string>): number | undefined {
+  const named = NAMED_VALUE.exec(line);
+  if (named) return line.length - named[1]!.length;
+  const word = /[^\s"'`,;(){}<>[\]|]+$/.exec(line)?.[0];
+  if (word === undefined) return undefined;
+  const at = line.length - word.length;
+  if (VENDOR_START.test(word)) return at;
+  const value = word.slice(word.lastIndexOf("=", word.length - 2) + 1);
+  if (value.length >= 8 && /[A-Za-z]/.test(value) && /\d/.test(value) && /^[\w+/=.~%@!#$^&*:?-]+$/.test(value) && !MEASURE.test(value)) return at;
+  if (word.length >= 4) for (const secret of known) if (secret.startsWith(word) || (value.length >= 4 && secret.startsWith(value))) return at;
+  return undefined;
+}
 
 export type MaskMode = "rules" | "sensitive" | "withhold";
 
@@ -84,6 +113,10 @@ export class StreamMasker {
   private pending = "";
   private failed = false;
   private noticed = false;
+  /** What is out already of a line that has not ended, as it was printed (its last LOOKBACK characters). */
+  private tail = "";
+  /** Since when a last word is held back. */
+  private heldAt: number | undefined;
   private readonly known = new Map<string, string>();
   private readonly opts: StreamMaskerOptions;
 
@@ -116,16 +149,42 @@ export class StreamMasker {
   /**
    * The output went quiet (`lines`: complete lines only), or ended (`final`:
    * everything). A PEM block printed slowly is held back while it is open:
-   * half of one is not a secret any rule can tell.
+   * half of one is not a secret any rule can tell. So is, for HOLD_MS, a last
+   * word that may be the start of a secret (see `holding`).
    */
   flush(lines = false, final = false): void {
     if (this.failed || this.pending.length === 0) return;
     let cut = lines ? this.pending.lastIndexOf("\n") + 1 : this.pending.length;
     if (!final) cut = Math.min(cut, openPemStart(this.pending, 0, this.pending.length) ?? cut);
+    if (!lines && !final && cut === this.pending.length) cut = this.holdFrom();
+    if (cut > 0) this.heldAt = !lines && !final && cut < this.pending.length ? performance.now() : undefined;
     if (cut === 0) return;
     const text = this.pending.slice(0, cut);
     this.pending = this.pending.slice(cut);
     this.emit(text);
+  }
+
+  /** Is a last word held back past the pause a prompt goes out after? */
+  get holding(): boolean {
+    return this.heldAt !== undefined;
+  }
+
+  // How much of an unfinished line goes out now.
+  private holdFrom(): number {
+    const lineAt = this.pending.lastIndexOf("\n") + 1;
+    const before = lineAt === 0 ? this.tail : "";
+    const at = openValue(before + this.pending.slice(lineAt), this.values());
+    if (at === undefined) return this.pending.length;
+    if (this.heldAt !== undefined && performance.now() - this.heldAt >= HOLD_MS) return this.pending.length;
+    const cut = lineAt + Math.max(0, at - before.length);
+    // Nothing to write before it: the wait goes on from where it began.
+    if (cut === 0) this.heldAt ??= performance.now();
+    return cut;
+  }
+
+  private *values(): Generator<string> {
+    for (const { secret } of this.opts.known ?? []) yield secret;
+    yield* this.known.keys();
   }
 
   // Where a full window is cut: LOOKBACK before its end, moved back to a line
@@ -164,7 +223,8 @@ export class StreamMasker {
     }
     let out: string;
     try {
-      out = this.mask(raw);
+      const { masked, rest } = this.afterTail(raw);
+      out = masked + (rest === "" ? "" : this.mask(rest));
     } catch {
       this.failed = true;
       this.pending = "";
@@ -172,6 +232,50 @@ export class StreamMasker {
       return;
     }
     write(out);
+    const nl = raw.lastIndexOf("\n");
+    this.tail = (nl === -1 ? this.tail + raw : raw.slice(nl + 1)).slice(-LOOKBACK);
+  }
+
+  // Text that goes on a line already written in part. The end of a value whose
+  // start is out is masked, by the fixed marker: no placeholder stands for a
+  // part of a value. A value a rule only finds with what came before it (its
+  // name, a pause, then the value) gets its placeholder.
+  private afterTail(raw: string): { masked: string; rest: string } {
+    const { vault, allowlist, source } = this.opts;
+    const at = this.tail.length;
+    if (at === 0) return { masked: "", rest: raw };
+    const text = this.tail + raw.slice(0, LOOKBACK);
+    const whole = text.length === at + raw.length;
+    let cut = 0;
+    const spans: Array<{ start: number; end: number; ruleId: string }> = [];
+    for (const f of scan(text, { allowlist, pragmas: false, deadlineMs: ROUND_DEADLINE_MS }).sort((a, b) => a.start - b.start)) {
+      if (f.end <= at) continue;
+      if (f.start < at) {
+        cut = Math.max(cut, f.end - at);
+        const [placeholder] = vault.recordSecrets([{ secret: f.secret, ruleId: f.ruleId, source }]);
+        if (placeholder && f.secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(f.secret, placeholder);
+        continue;
+      }
+      const last = spans.at(-1);
+      if (last && f.start < last.end) last.end = Math.max(last.end, f.end);
+      // One cut by the end of what is looked at here is found whole with the rest.
+      else if (whole || f.end < text.length) spans.push({ start: f.start, end: f.end, ruleId: f.ruleId });
+    }
+    for (const secret of this.values()) {
+      const from = Math.max(0, at - secret.length + 1);
+      for (let i = text.indexOf(secret, from); i !== -1 && i < at; i = text.indexOf(secret, i + 1)) cut = Math.max(cut, i + secret.length - at);
+    }
+    // It ran to the end of what is looked at here: to the end of its word.
+    if (cut > 0 && !whole && cut === text.length - at) cut += /^\S*/.exec(raw.slice(cut))![0].length;
+    const kept = spans.filter((s) => s.start - at >= cut);
+    const placeholders = vault.recordSecrets(kept.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: s.ruleId, source })));
+    let rest = "";
+    let done = cut;
+    kept.forEach((s, i) => {
+      rest += raw.slice(done, s.start - at) + placeholders[i]!;
+      done = s.end - at;
+    });
+    return { masked: cut > 0 ? UNRESTORABLE_MARKER : "", rest: rest + raw.slice(done) };
   }
 
   private mask(raw: string): string {
@@ -231,7 +335,7 @@ interface Pump {
 }
 
 // Feed output through a masker, flushing on quiet: complete lines after
-// IDLE_MS, the rest after LINE_IDLE_MS.
+// IDLE_MS, the rest after LINE_IDLE_MS, what is held back then HOLD_MS later.
 function feeder(masker: StreamMasker, onEnd: () => void): Pump {
   let idle: NodeJS.Timeout | undefined;
   let lineIdle: NodeJS.Timeout | undefined;
@@ -244,7 +348,10 @@ function feeder(masker: StreamMasker, onEnd: () => void): Pump {
       clearTimeout(idle);
       clearTimeout(lineIdle);
       idle = setTimeout(() => masker.flush(true), IDLE_MS);
-      lineIdle = setTimeout(() => masker.flush(), LINE_IDLE_MS);
+      lineIdle = setTimeout(() => {
+        masker.flush();
+        if (masker.holding) lineIdle = setTimeout(() => masker.flush(), HOLD_MS + 50);
+      }, LINE_IDLE_MS);
     },
     end: () => {
       if (state.ended) return;
