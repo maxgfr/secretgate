@@ -80,10 +80,10 @@ describe("sensitive mode", () => {
   });
 
   it("masks YAML and JSON values, keeping the keys", () => {
-    const yaml = "db:\n  user: admin\n  password: hunter2\n- token: abc\n";
+    const yaml = "db:\n  user: admin\n  password: hunter2\n- token: xyz\n";
     const y = maskSensitiveValues(yaml, vault, "test")!;
     expect(y).toContain("db:\n");
-    expect(y).not.toMatch(/admin|hunter2|abc/);
+    expect(y).not.toMatch(/admin|hunter2|xyz/);
     const json = '{"user": "admin", "nested": {"secret": "s3cr3t"}, "port": 5432}';
     const j = maskSensitiveValues(json, vault, "test")!;
     expect(j).toContain('"user": "SECRETGATE_');
