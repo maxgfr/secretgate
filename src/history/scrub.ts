@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { ScanBudgetError } from "../engine/scanner.js";
 import { writeFileAtomic } from "../fs-atomic.js";
-import { RedactionUnsettledError, redactText } from "../redact.js";
+import { RedactionUnsettledError, redactText, searchedEverywhere } from "../redact.js";
 import { PLACEHOLDER_LENGTHS, PLACEHOLDER_PREFIX, placeholderFor } from "../vault/placeholder.js";
 import { defaultVaultHome, type SecretRecord, type Vault } from "../vault/vault.js";
 
@@ -67,6 +67,13 @@ import { defaultVaultHome, type SecretRecord, type Vault } from "../vault/vault.
 // finds in a record (with the context that makes it a secret: a short
 // database password in its URL) is masked in THAT record, whatever its
 // length: its copies in the record's string values, never in a key.
+//
+// Not every vault value is a secret: sensitive mode records all of a file's
+// (NODE_ENV=production, a path, a model name), and those are also what a
+// transcript is made of (`"type":"assistant"`, `"sessionId"`, `"cwd"`). Such a
+// value (see searchedEverywhere) is masked only where a longer text assigns it
+// (`NODE_ENV=production`, a raw copy of the file), and in the record where
+// detection finds it: never as a key nor as a whole string value.
 //
 // The work is a sequence of small steps. The background process runs them
 // back to back; OpenCode's in-process fallback runs them in slices of a few
@@ -316,11 +323,11 @@ function* prefixHashes(buf: Buffer, a: number, b: number): Steps<[string, string
   return a <= b ? [first, second] : [second, first];
 }
 
-const vaultHashOf = (entries: ReadonlyArray<{ placeholder: string }>, count: number): string =>
+const vaultHashOf = (entries: ReadonlyArray<Pick<KnownValue, "placeholder" | "assignedOnly">>, count: number): string =>
   hashOf(
     entries
       .slice(0, count)
-      .map((e) => e.placeholder)
+      .map((e) => (e.assignedOnly ? `${e.placeholder} assigned` : e.placeholder))
       .join("\n"),
   );
 
@@ -334,7 +341,12 @@ export function allowlistHash(allowlist: UserAllowlist | undefined): string {
 export interface KnownValue {
   placeholder: string;
   secret: string;
+  /** ordinary text of a sensitive file: masked only as an assignment's value (see assigned) */
+  assignedOnly?: boolean;
 }
+
+const knownValues = (vault: Vault): KnownValue[] =>
+  vault.entries().map((e) => ({ placeholder: e.placeholder, secret: e.secret, ...(searchedEverywhere(e) ? {} : { assignedOnly: true }) }));
 
 // A dry run records nothing: what detection finds is kept in memory.
 class DryVault {
@@ -347,8 +359,8 @@ class DryVault {
       return p;
     });
   }
-  secrets(): KnownValue[] {
-    const known = this.real.secrets();
+  known(): KnownValue[] {
+    const known = knownValues(this.real);
     const seen = new Set(known.map((k) => k.secret));
     for (const [secret, placeholder] of this.found) if (!seen.has(secret)) known.push({ placeholder, secret });
     return known;
@@ -1098,7 +1110,7 @@ interface Opened {
   result: ScrubResult;
   /** the path leads to another file now: stop writing to this one */
   moved: boolean;
-  /** values shorter than MIN_VALUE_BYTES detection found, with the raw range of the record (or slice) it found them in */
+  /** the values detection found, with the raw range of the record (or slice) it found them in */
   found: Finding[];
   /** a Claude Code transcript: its thinking blocks are never masked */
   keepThinking: boolean;
@@ -1152,8 +1164,9 @@ export function* scrubFilesSteps(targets: readonly ScrubTarget[], realVault: Vau
       results.push({ path, status: "error", lines: 0, secrets: 0, skipped: 0, partial: false, known: 0, error: "vault" });
     return results;
   };
+  const read = (): KnownValue[] => (vault instanceof DryVault ? vault.known() : knownValues(vault));
   try {
-    vault.secrets();
+    read();
   } catch {
     return unreadable();
   }
@@ -1175,7 +1188,7 @@ export function* scrubFilesSteps(targets: readonly ScrubTarget[], realVault: Vau
     opts.onPhase?.("mask");
     let all: KnownValue[];
     try {
-      all = vault.secrets();
+      all = read();
     } catch {
       return unreadable();
     }
@@ -1269,13 +1282,13 @@ function* detectOpen(
 
   opts.onPhase?.("detect");
   const source = opts.source ?? "history";
-  // What detection records, unit by unit: a short value is masked where it was found.
+  // What detection records, unit by unit: a value not searched for everywhere is masked where it was found.
   const found: Finding[] = [];
   let unit: Finding | undefined;
   const recorder = {
     recordSecrets(items: SecretRecord[]): string[] {
       for (const { secret } of items) {
-        if (!unit || secret === "" || Buffer.byteLength(secret) >= MIN_VALUE_BYTES) continue;
+        if (!unit || secret === "") continue;
         if (found.at(-1) !== unit) found.push(unit);
         unit.secrets.add(secret);
       }
@@ -1367,10 +1380,13 @@ function* maskOpen(file: Opened, all: KnownValue[], opts: ScrubOptions): Steps<F
     if (whole < size) complete = false;
   }
   if (!complete) out.partial = true;
-  // Short values where detection found them (bounded: a record, or a slice of a huge one).
+  // The values not searched for everywhere (short, or ordinary text), where
+  // detection found them (bounded: a record, or a slice of a huge one).
+  const local = new Set(known.filter((k) => k.assignedOnly || Buffer.byteLength(k.secret) < MIN_VALUE_BYTES).map((k) => k.secret));
   for (const f of file.found) {
     if (file.moved) break;
-    yield* maskWithin(file, lines, f, opts);
+    const secrets = new Set([...f.secrets].filter((s) => local.has(s)));
+    if (secrets.size > 0) yield* maskWithin(file, lines, { ...f, secrets }, opts);
   }
   if (opts.dryRun) return undefined;
   // A line still being written was masked only in the literals it has
@@ -1402,10 +1418,12 @@ function* maskOpen(file: Opened, all: KnownValue[], opts: ScrubOptions): Steps<F
 function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly KnownValue[], opts: ScrubOptions, deadline: number | undefined): Steps<number> {
   const { buf } = file;
   const size = buf.length;
-  const needles = [...new Set(values.map((v) => v.secret))].map((s) => Buffer.from(s, "utf8")).filter((n) => n.length >= MIN_VALUE_BYTES);
+  const needles = [...new Map(values.map((v) => [v.secret, !!v.assignedOnly]))]
+    .map(([s, assignedOnly]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly }))
+    .filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
   // How far past its start a match can run, in raw bytes (every byte \u-escaped).
-  const reach = needles.reduce((n, k) => Math.max(n, k.length * 6), 0);
+  const reach = needles.reduce((n, k) => Math.max(n, k.bytes.length * 6), 0);
   let start = yield* boundaryBefore(buf, lines, from);
   while (start < size) {
     if (spent(deadline)) return start;
@@ -1415,12 +1433,14 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences: Occurrence[] = [];
-    for (const needle of needles) {
+    for (const { bytes: needle, assignedOnly } of needles) {
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);
         const e = decoded.mapEnd(at + needle.length);
-        if (!insidePlaceholder(buf, s, e) && (yield* allows(lines, s, e))) occurrences.push({ start: s, end: e });
+        if (insidePlaceholder(buf, s, e) || !(yield* allows(lines, s, e))) continue;
+        if (assignedOnly && !assigned(buf, yield* lines.at(s), s, e)) continue;
+        occurrences.push({ start: s, end: e });
       }
       yield;
     }
@@ -1430,6 +1450,16 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
   }
   return size;
 }
+
+// Is [start, end) the value of an assignment (`KEY=value`, `key: "value"`)
+// inside a longer text? A JSON record's own punctuation is outside its
+// literals, so `"type":"assistant"` is not one.
+function assigned(buf: Buffer, line: LineShape, start: number, end: number): boolean {
+  const [from, to] = literalAt(line, start, end) ?? [line.start, line.end];
+  const lead = buf.toString("latin1", Math.max(from, start - ASSIGN_REACH), start);
+  return /[=:](?: |\\t)*(?:\\*["'`])?$/.test(lead) && (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)));
+}
+const ASSIGN_REACH = 16;
 
 // Is the complete string literal closing at `close` a key (a `:` follows)?
 function isKey(buf: Buffer, close: number, lineEnd: number): boolean {

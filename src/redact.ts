@@ -859,10 +859,25 @@ export interface KnownValue {
 const KNOWN_VALUES_MAX = 4000;
 const VERSION = /^v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?$/i;
 const REGION = /^(?:us|eu|ap|sa|ca|me|af|il|mx|cn|us-gov|asia|europe|northamerica|southamerica|australia)(?:-[a-z]+)+-?\d{1,2}[a-z]?$/;
+// A piece of a name, not of a key: words of letters that change case where a
+// word begins (`MyApp`, `HTTPServer`; not `qWeRtYuI`), none too many for the
+// length and none without vowels, a number after them or not (`python3`). Or
+// four characters at most (`x86`, `S3`).
+const PIECE = /^([A-Za-z]{1,24})\d{0,4}$/;
+function wordy(piece: string): boolean {
+  if (/^(?:[a-z0-9]{0,4}|[A-Z0-9]{1,4}|\d{1,8})$/.test(piece)) return true;
+  const letters = PIECE.exec(piece)?.[1];
+  if (letters === undefined) return false;
+  const words = letters.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+/g) ?? [];
+  return words.length * 5 <= letters.length + 8 && words.every((w) => w.length <= 15 && !/[bcdfghjklmnpqrstvwxz]{5}/.test(w));
+}
 // Lowercase words joined by dashes or dots, half of them plain words (`gpt-4o-mini`, `claude-3-5-sonnet`; not a UUID).
+// A year, a date or a one- or two-digit number says nothing either way (`claude-opus-4-5-20251101`, `gpt-4o-2024-08-06`).
 const dashedName = (v: string): boolean => {
   if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)+$/.test(v)) return false;
-  const parts = v.split(/[-.]/);
+  const all = v.split(/[-.]/);
+  const parts = all.filter((p) => !/^(?:\d{1,2}|20\d\d(?:[01]\d[0-3]\d)?)$/.test(p));
+  if (parts.length === 0 || !parts.every(wordy)) return false;
   return parts.filter((p) => /^[a-z]+$/.test(p)).length * 2 >= parts.length;
 };
 const ordinary = (v: string): boolean =>
@@ -877,6 +892,36 @@ const ordinary = (v: string): boolean =>
 // Letters only: not an all-lowercase word.
 const restoredWorthy = (v: string): boolean => !ordinary(v) && (/[^A-Za-z]/.test(v) || /[A-Z]/.test(v));
 const sensitiveWorthy = (v: string): boolean => !ordinary(v) && (/\d/.test(v) || /[^A-Za-z0-9._:/\\-]/.test(v)) && !dashedName(v);
+// What a sensitive file holds beside its secrets: a word or a name
+// (`production`, `sessionId`, `tool_result`, `text/plain`), a date, a path.
+// Each is cut at its separators and every piece must be wordy: a key
+// can start with a `/` too (one base64 value in 64), or stand in a URL.
+const DATE = /^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?$/;
+const PATH_START = /^(?:~|\.{1,2})?\//;
+const URL_HOST = /^[a-z][a-z0-9+.-]{0,31}:\/\/(?=[^/])/i;
+const PLAIN_MAX = 1024;
+function plain(v: string): boolean {
+  if (v.length > PLAIN_MAX) return false;
+  if (VERSION.test(v) || REGION.test(v) || DATE.test(v) || dashedName(v)) return true;
+  const place = PATH_START.exec(v)?.[0] ?? URL_HOST.exec(v)?.[0];
+  // `é` counts as the letter it is.
+  const text = v.normalize("NFD").replace(/\p{M}/gu, "");
+  const pieces = text.slice(place?.length ?? 0).split(place === undefined ? /[_./-]/ : /[/_.:@ -]/);
+  if (URL_HOST.test(v) && v.includes("@")) return false;
+  return pieces.every(wordy) && (place !== undefined || pieces.every((p) => /^[A-Za-z]+$/.test(p)));
+}
+
+/**
+ * Whether the history scrubber may mask this vault entry wherever its bytes
+ * turn up. Not a value only sensitive mode recorded that is ordinary text:
+ * that mode masks every value of a file, and `assistant`, `sessionId`, the
+ * project's path or a model name are also what a transcript is made of.
+ */
+export function searchedEverywhere(e: { secret: string; ruleId: string; restored: boolean }): boolean {
+  if (e.ruleId !== SENSITIVE_RULE || !plain(e.secret)) return true;
+  // A capitalised word written back to a file was a password more likely than a word.
+  return e.restored && /^[A-Z][a-z]+$/.test(e.secret);
+}
 const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
 
 /** The values worth looking for in any output (see above); none when the vault cannot be read. */

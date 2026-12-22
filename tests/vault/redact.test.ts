@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { scan } from "../../src/engine/scanner.js";
-import { expandCopies, RedactionUnsettledError, redactText, restorePlaceholders } from "../../src/redact.js";
+import { expandCopies, knownSensitiveValues, RedactionUnsettledError, redactText, restorePlaceholders, searchedEverywhere } from "../../src/redact.js";
 import { placeholderFor } from "../../src/vault/placeholder.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -464,4 +464,103 @@ it("treats every non-identifier character as a copy boundary", () => {
   const seed = { secret, start: 0, end: secret.length, match: secret, ruleId: "test", line: 0, entropy: 4 };
   const text = [secret, ...["/", "-", "+", "=", "."].map((c) => c + secret + c), "X" + secret, secret + "_"].join(" ");
   expect(expandCopies(text, [seed]).map((f) => f.secret)).toEqual(Array(6).fill(secret));
+});
+
+describe("ordinary values of a sensitive file", () => {
+  const everywhere = (secret: string) => searchedEverywhere({ secret, ruleId: "sensitive-file", restored: false });
+
+  it("are words, names, dates, paths and addresses made of words", () => {
+    const plain = [
+      ..."production PRODUCTION sessionId MyApp HTTPServer OpenAIChatApp WebFetch tool_result LOG_LEVEL text/plain owner/repo user.name".split(" "),
+      ..."2026-01-01 v20.11.0 eu-west-1 gpt-4o-mini gpt-4o-2024-08-06 claude-opus-4-5-20251101 meta-llama-3-70b-instruct".split(" "),
+      ..."/work/acme/storefront /Users/jdoe42/Code/MyApp2/src /opt/python3.12/lib/x86_64 ~/Documents/Code/my-app ./dist/index.js ../shared/config.yaml".split(
+        " ",
+      ),
+      ..."http://localhost:3000 https://api.example.com/v1/users https://github.com/owner/repo.git".split(" "),
+      "/home/zo\u00e9/Projets/caf\u00e9",
+      "~/Library/Application Support/Code",
+    ];
+    expect(plain.filter(everywhere)).toEqual([]);
+  });
+
+  it("are never a key, whatever it starts with and wherever it stands", () => {
+    let seed = 7;
+    const pick = (n: number, set: string) =>
+      Array.from({ length: n }, () => {
+        seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+        return set[Math.floor((seed / 0x80000000) * set.length)];
+      }).join("");
+    const lower = "abcdefghijklmnopqrstuvwxyz";
+    const digits = "0123456789";
+    const upper = lower.toUpperCase();
+    const hex = `${digits}abcdef`;
+    const word = upper + lower + digits;
+    const base64 = `${word}+/`;
+    const keys: Record<string, () => string> = {
+      "aws key id": () => `AK${"IA"}${pick(16, `${upper}234567`)}`,
+      "aws secret": () => pick(40, base64),
+      "aws secret after a slash": () => `/${pick(39, base64)}`,
+      "short base64 after a slash": () => `/${pick(22, base64)}=`,
+      "after ~/": () => `~/${pick(32, word)}`,
+      "after ./": () => `./${pick(32, word)}`,
+      "after ../": () => `../${pick(32, base64)}`,
+      github: () => `gh${"p_"}${pick(36, word)}`,
+      stripe: () => `sk${"_live_"}${pick(24, word)}`,
+      npm: () => `np${"m_"}${pick(36, word)}`,
+      "hugging face": () => `h${"f_"}${pick(34, upper + lower)}`,
+      gitlab: () => `gl${"pat-"}${pick(20, `${word}_-`)}`,
+      sendgrid: () => `S${"G."}${pick(22, word)}.${pick(43, word)}`,
+      slack: () => `xo${"xb-"}${pick(12, digits)}-${pick(24, word)}`,
+      pulumi: () => `pu${"l-"}${pick(40, hex)}`,
+      mailgun: () => `ke${"y-"}${pick(32, hex)}`,
+      databricks: () => `da${"pi"}${pick(32, hex)}`,
+      digitalocean: () => `do${"p_v1_"}${pick(64, hex)}`,
+      postman: () => `PM${"AK-"}${pick(24, hex)}-${pick(34, hex)}`,
+      brevo: () => `xk${"eysib-"}${pick(64, hex)}-${pick(16, lower + digits)}`,
+      linear: () => `li${"n_api_"}${pick(40, word)}`,
+      twilio: () => `S${"K"}${pick(32, hex)}`,
+      telegram: () => `${pick(9, digits)}:${"AA"}${pick(33, word)}`,
+      uuid: () => [8, 4, 4, 4, 12].map((n) => pick(n, hex)).join("-"),
+      "slack webhook": () => `https://hooks.slack.com/${"services"}/T${pick(8, upper + digits)}/B${pick(8, upper + digits)}/${pick(24, word)}`,
+      "token in a path": () => `https://api.example.com/hook/${pick(24, lower + digits)}`,
+      "token in a query": () => `https://api.example.com/x?token=${pick(20, word)}`,
+      "password in an address": () => `https://app:${pick(6, lower)}@db.example.com/app`,
+    };
+    for (const [name, key] of Object.entries(keys)) {
+      const plain = Array.from({ length: 300 }, key).filter((k) => !everywhere(k));
+      expect(plain, name).toEqual([]);
+    }
+  });
+
+  // `A-A-…-9` took twice as long for each segment more: hours at 40.
+  it("are told in no time, whatever their shape", () => {
+    const shapes: Record<string, (n: number) => string> = {
+      "one capital, a dash": (n) => `${"A-".repeat(n)}9`,
+      "one letter, a dash": (n) => `${"a-".repeat(n)}%`,
+      "alternating case": (n) => `${"Aa".repeat(n)}_%`,
+      capitals: (n) => `${"A".repeat(2 * n)}-%`,
+      "small letters": (n) => `${"a".repeat(2 * n)}9%`,
+      digits: (n) => `${"1".repeat(2 * n)}x`,
+      separators: (n) => "-_./:".repeat(n / 2),
+      version: (n) => `${"1.".repeat(n)}x`,
+      "version suffix": (n) => `1.0-${"a.".repeat(n)}%`,
+      region: (n) => `us${"-a".repeat(n)}%`,
+      date: (n) => `2026-01-01T${"1:".repeat(n)}x`,
+      path: (n) => `${"/a".repeat(n)}%`,
+      host: (n) => `http://${"a.".repeat(n)}%`,
+      scheme: (n) => `${"a+".repeat(n)}%`,
+      "dashed name": (n) => `${"4o-mini.".repeat(n / 4)}%`,
+      accents: (n) => `/${"\u00e9".repeat(n)}\u0301%`,
+    };
+    for (const n of [30, 250, 5000])
+      for (const [name, shape] of Object.entries(shapes)) {
+        const value = shape(n);
+        vault.recordSecret(value, "sensitive-file", "test");
+        expect(
+          cpuMs(() => everywhere(value)),
+          `${name}, ${value.length} characters`,
+        ).toBeLessThan(500);
+      }
+    expect(cpuMs(() => knownSensitiveValues(vault))).toBeLessThan(500);
+  });
 });

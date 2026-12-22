@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BACKGROUND_SCRUB_BUDGET_MS, QUEUE_CAP, scrubHistoryAsync, scrubTargets } from "../../src/history/agents.js";
 import { readScrubState, type ScrubOptions, type ScrubPhase, scrubFile, scrubFilesSteps } from "../../src/history/scrub.js";
-import { redactText, restorePlaceholders } from "../../src/redact.js";
+import { maskSensitiveText, redactText, restorePlaceholders } from "../../src/redact.js";
 import { childInvocation } from "../../src/self.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
@@ -241,6 +241,86 @@ describe("in-place masking", () => {
     writeFileSync(file, `{"a":"${OTHER}","b":"${OTHER}`);
     expect(scrubFile(file, vault, opts).secrets).toBe(1);
     expect(read()).toBe(`{"a":"${"*".repeat(OTHER.length)}","b":"${OTHER}`);
+  });
+});
+
+describe("ordinary values of a sensitive file", () => {
+  // Sensitive mode records every value of the file, not only its secrets.
+  const PROJECT = "/work/acme/storefront";
+  const PASSWORD = "Tr0ub4dor" + "-x9Q";
+  const ENV = [
+    "NODE_ENV=production",
+    "DB_USER=username",
+    "ROLE=assistant",
+    `APP_ROOT=${PROJECT}`,
+    "LLM_MODEL=claude-opus-4-5-20251101",
+    "RESULT_KIND=tool_result",
+    "SESSION_COOKIE_NAME=sessionId",
+    "RELEASED=2026-01-01",
+    "DB_PASS=Wintergreen",
+    `DB_PASSWORD=${PASSWORD}`,
+  ];
+  const record = (content: unknown, extra: Record<string, unknown> = {}) =>
+    `${JSON.stringify({
+      type: "assistant",
+      cwd: PROJECT,
+      sessionId: "s1",
+      timestamp: "2026-01-01T10:00:00.000Z",
+      message: { role: "assistant", model: "claude-opus-4-5-20251101", content },
+      ...extra,
+    })}\n`;
+  beforeEach(() => {
+    maskSensitiveText(`${ENV.join("\n")}\n`, vault, "test", {}, performance.now() + 5000);
+    // The premise: they are all in the vault.
+    const known = vault.secrets().map((e) => e.secret);
+    for (const v of ["production", "username", "assistant", PROJECT, "sessionId", "Wintergreen", PASSWORD]) expect(known).toContain(v);
+  });
+
+  it("leaves a transcript's own structure and prose alone", () => {
+    const original =
+      record([{ type: "tool_result", content: "The production build is ready, ask for a username." }]) +
+      record([{ type: "text", text: `see ${PROJECT}/src/index.ts` }], { parent: "sessionId" });
+    writeFileSync(file, original);
+    expect(scrubFile(file, vault, opts).secrets).toBe(0);
+    expect(read()).toBe(original);
+  });
+
+  it("still leaves nothing of a raw copy of the file, quoted or not", () => {
+    writeFileSync(file, record([{ type: "tool_result", content: ENV.join("\n") }]) + record([{ type: "text", text: 'const pass = "Wintergreen";' }]));
+    scrubFile(file, vault, opts);
+    const [copy, code] = read()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    for (const l of copy.message.content[0].content.split("\n")) expect(l).toMatch(/^[A-Z_]+=\*+$/);
+    expect(code.message.content[0].text).toBe('const pass = "***********";');
+    expect(copy).toMatchObject({ type: "assistant", cwd: PROJECT, message: { role: "assistant" } });
+  });
+
+  it("masks its secrets wherever they are", () => {
+    writeFileSync(file, record([{ type: "text", text: `login refused for ${PASSWORD}` }]) + record(PASSWORD));
+    expect(scrubFile(file, vault, opts).secrets).toBe(2);
+    expect(read()).not.toContain(PASSWORD);
+  });
+
+  it("masks a word written back to a file everywhere, on the pass after it was restored", () => {
+    writeFileSync(file, record([{ type: "text", text: "access denied for Wintergreen" }]));
+    expect(scrubFile(file, vault, opts).secrets).toBe(0);
+    const entry = vault.entries().find((e) => e.secret === "Wintergreen")!;
+    vault.markRestored([entry.placeholder]);
+    expect(scrubFile(file, vault, { ...opts, dryRun: true }).secrets).toBe(1);
+    expect(scrubFile(file, vault, opts).secrets).toBe(1);
+    expect(read()).not.toContain("Wintergreen");
+  });
+
+  it("masks one where a rule finds it, in that record only", () => {
+    const url = "postgres://app:" + "assistant@db.internal/app";
+    writeFileSync(file, record([{ type: "text", text: url }]) + record([{ type: "text", text: "the assistant" }]));
+    const dry = scrubFile(file, vault, { ...opts, dryRun: true }).secrets;
+    expect(scrubFile(file, vault, opts).secrets).toBe(dry);
+    const [first, second] = read().split("\n");
+    expect(first).not.toContain(":assistant@");
+    expect(second).toBe(record([{ type: "text", text: "the assistant" }]).trimEnd());
   });
 });
 

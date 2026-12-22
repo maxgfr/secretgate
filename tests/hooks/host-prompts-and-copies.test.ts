@@ -537,6 +537,19 @@ describe("a sensitive file copied to another name", () => {
     expect(file.content).not.toContain("Blu3Moon9xyz");
   });
 
+  it("a dated model name of a read .env is not masked in later outputs either, a dashed password is", async () => {
+    await pre("Read", { file_path: join(proj, ".env") }, "d0");
+    const env = "MODEL=claude-opus-4-5-20251101\nFALLBACK=gpt-4o-2024-08-06\nDB_PASSWORD=x7q-9k2m-p4\n";
+    await post(
+      "Read",
+      { file_path: join(proj, ".env") },
+      { type: "text", file: { filePath: join(proj, ".env"), content: env, numLines: 3, startLine: 1, totalLines: 3 } },
+      "d0",
+    );
+    expect(await post("Bash", { command: "cat notes" }, { stdout: "claude-opus-4-5-20251101 then gpt-4o-2024-08-06\n", stderr: "" }, "d1")).toBe("");
+    expect(await post("Bash", { command: "cat notes" }, { stdout: "uses x7q-9k2m-p4 now\n", stderr: "" }, "d2")).not.toContain("x7q-9k2m-p4");
+  });
+
   it("an @mention of a recorded copy is masked as the sensitive file it came from", async () => {
     await pre("Bash", { command: "cp .env backup.txt" }, "m1");
     wrote("backup.txt");

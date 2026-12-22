@@ -104,7 +104,8 @@ config directory (`plugins/`; OpenCode 1 is not supported). These survive `brew 
   plugin start a detached background pass that masks secrets in those files
   in place (each secret byte becomes `*`; values are matched on the decoded
   JSON text, whatever escapes the host wrote, and masked only inside JSON
-  string literals, nothing else touched; nothing there restores to a value),
+  string literals, nothing else touched; an ordinary word of a sensitive file
+  only where it is assigned, `KEY=word`; nothing there restores to a value),
   and the wrapper's exit does a last one; `init` masks what was there before.
   When the OpenCode plugin cannot start that pass, it runs it in OpenCode's
   process in short slices, so the UI never waits for it.
