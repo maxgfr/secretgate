@@ -405,17 +405,36 @@ const BUILTIN_RULES: CompiledRule[] = [
   },
 ];
 
+// gitleaks reads files, where a token stands between quotes, spaces or line
+// ends. A tool's output puts it anywhere: after an escape as JSON writes it
+// (`\n<token>`: the `n` is a word character, so `\b` fails) or a colour code,
+// and before a `,`, a `)`, a `<`, a `&`, a `\"`. A pattern that starts on `\b`
+// and a vendor's own prefix says enough by itself: it may also start right
+// after such a sequence, and end wherever the token does. Not the rules whose
+// token has no such prefix (`s.` and 24 letters is any method call, 40 hex
+// digits any commit), nor those that read a whole `curl` command.
+const TOKEN_END = "(?:[\\x60'\"\\s;]|\\\\[nr]|$)";
+const AFTER_ESCAPE = "(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|(?:\\x1b|\\\\(?:u001b|x1b|033|e))\\[[\\d;]{0,20}[A-Za-z])";
+const WEAK_PREFIX = new Set(["vault-service-token", "sourcegraph-access-token", "facebook-access-token", "maxmind-license-key"]);
+const TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\))/;
+function anywhere(id: string, source: string): string {
+  const boundary = WEAK_PREFIX.has(id) ? undefined : TOKEN_START.exec(source)?.[0];
+  if (boundary === undefined) return source;
+  const open = `(?:${boundary}|${AFTER_ESCAPE})${source.slice(boundary.length)}`;
+  return open.endsWith(TOKEN_END) ? `${open.slice(0, -1)}|(?![\\w+=-]))` : open;
+}
+
 const COMPILED: CompiledRule[] = [
   ...RULES.map((r) => ({
     id: r.id,
-    re: new RegExp(r.regex.source, r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+    re: new RegExp(anywhere(r.id, r.regex.source), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
     entropy: r.entropy,
     secretGroup: r.secretGroup,
     keywords: r.keywords,
     allowlists: (r.allowlists ?? []).map(compileAllowlist),
     scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : undefined,
   })),
-  ...BUILTIN_RULES,
+  ...BUILTIN_RULES.map((r) => ({ ...r, re: new RegExp(anywhere(r.id, r.re.source), r.re.flags) })),
 ];
 
 /** Every keyword a rule asks for (lowercase), once each. */

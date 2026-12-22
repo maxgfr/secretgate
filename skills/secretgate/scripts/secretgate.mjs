@@ -8790,6 +8790,12 @@ function notASecretInContext(secret, name) {
   if (last !== void 0 && alnum(last).length >= 6 && alnum(last) === alnum(value)) return true;
   return publishableByName(value, name) || namedPublic(name);
 }
+function anywhere(id, source) {
+  const boundary = WEAK_PREFIX.has(id) ? void 0 : TOKEN_START.exec(source)?.[0];
+  if (boundary === void 0) return source;
+  const open2 = `(?:${boundary}|${AFTER_ESCAPE})${source.slice(boundary.length)}`;
+  return open2.endsWith(TOKEN_END) ? `${open2.slice(0, -1)}|(?![\\w+=-]))` : open2;
+}
 function isRuleSourceText(secret) {
   RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\0");
   return !secret.includes("\0") && RULE_SOURCE_BLOB.includes(secret);
@@ -9151,7 +9157,7 @@ function scan(text, cfg = {}) {
   }
   return mapped.length === 0 ? plain2 : dedupe([...plain2, ...mapped], text);
 }
-var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
+var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, TOKEN_END, AFTER_ESCAPE, WEAK_PREFIX, TOKEN_START, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
 var init_scanner2 = __esm({
   "src/engine/scanner.ts"() {
     "use strict";
@@ -9306,17 +9312,21 @@ var init_scanner2 = __esm({
         allowlists: []
       }
     ];
+    TOKEN_END = `(?:[\\x60'"\\s;]|\\\\[nr]|$)`;
+    AFTER_ESCAPE = "(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|(?:\\x1b|\\\\(?:u001b|x1b|033|e))\\[[\\d;]{0,20}[A-Za-z])";
+    WEAK_PREFIX = /* @__PURE__ */ new Set(["vault-service-token", "sourcegraph-access-token", "facebook-access-token", "maxmind-license-key"]);
+    TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\))/;
     COMPILED = [
       ...RULES.map((r) => ({
         id: r.id,
-        re: new RegExp(r.regex.source, r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+        re: new RegExp(anywhere(r.id, r.regex.source), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
         entropy: r.entropy,
         secretGroup: r.secretGroup,
         keywords: r.keywords,
         allowlists: (r.allowlists ?? []).map(compileAllowlist),
         scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : void 0
       })),
-      ...BUILTIN_RULES
+      ...BUILTIN_RULES.map((r) => ({ ...r, re: new RegExp(anywhere(r.id, r.re.source), r.re.flags) }))
     ];
     PATH_RULES_COMPILED = PATH_RULES.map((r) => ({ id: r.id, re: new RegExp(r.path.source, r.path.flags.replaceAll(/[gy]/g, "")) }));
     GLOBAL_PATHS = GLOBAL_ALLOWLIST.paths.map((p) => new RegExp(p));

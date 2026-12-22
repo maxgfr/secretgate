@@ -59,6 +59,57 @@ describe("scan — detection", () => {
   });
 });
 
+describe("scan — a vendor's token, whatever stands around it", () => {
+  // Made up, each built from parts; the shape is the vendor's.
+  const TOKENS: Record<string, string> = {
+    "aws-access-token": FAKE.awsKeyId,
+    "anthropic-api-key": FAKE.anthropicKey,
+    "openai-api-key": `${"sk-"}proj-${FAKE.genericSecret.repeat(3).slice(0, 74)}${"T3Blbk"}FJ${FAKE.genericSecret.repeat(3).slice(5, 79)}`,
+    "stripe-access-token": `${"sk_"}live_kQ9zX2mP7vB4wL8nR3tY6hG5`,
+    "gcp-api-key": `${"AI"}zaSyD3kF9mQ2xV7bN4cL8zW1yH6jR5tG0sPuE`,
+    "npm-access-token": `${"np"}m_R7tK2mQ9xV4bN8cL1zW6yH3jD5fG0sPaEuYi`,
+    "groq-api-key": FAKE.groqKey,
+  };
+  const ESC = "\u001b";
+  const AROUND: Record<string, (t: string) => string> = {
+    "a CSV field": (t) => `prod,${t},eu`,
+    "a call's argument": (t) => `connect(${t})`,
+    "an HTML element": (t) => `<code>${t}</code>`,
+    "a URL's parameter": (t) => `https://api.example.com/v1?key=${t}&alt=json`,
+    "a URL's path": (t) => `https://api.example.com/${t}/send`,
+    "the end of a sentence": (t) => `It is ${t}. Keep it.`,
+    "a Markdown table": (t) => `|prod|${t}|`,
+    "a line of a JSON string": (t) => JSON.stringify({ text: `one\n${t}\ntwo` }),
+    "a tab in a JSON string": (t) => JSON.stringify({ text: `prod\t${t}\teu` }),
+    "JSON inside a JSON string": (t) => JSON.stringify({ text: JSON.stringify({ key: t }) }),
+    "a \\u escape": (t) => `{"text":"key\\u003d${t}\\u0026"}`,
+    "a colour code": (t) => `key ${ESC}[31m${t}${ESC}[0m`,
+    "grep --color": (t) => `ci.txt:1:${ESC}[01;31m${ESC}[K${t}${ESC}[m${ESC}[K`,
+    "a colour code in a JSON string": (t) => JSON.stringify({ text: `key ${ESC}[31m${t}${ESC}[0m` }),
+  };
+  for (const [where, put] of Object.entries(AROUND)) {
+    it(`is found in ${where}, with its exact span`, () => {
+      for (const [ruleId, token] of Object.entries(TOKENS)) {
+        const text = put(token);
+        expect(
+          scan(text).map((f) => [f.ruleId, text.slice(f.start, f.end)]),
+          ruleId,
+        ).toEqual([[ruleId, token]]);
+      }
+    });
+  }
+
+  it("is not found inside a longer word, nor where the prefix is no vendor's", () => {
+    for (const token of Object.values(TOKENS)) expect(scan(`x${token}`), token.slice(0, 6)).toEqual([]);
+    for (const text of [
+      "this.s.handleauthenticationerror(e)",
+      "sourcegraph at 3f786850e387550fdab836ed7e6dc881de23001b,9a0364b9e99bb480dd25e1f0284c8555",
+      `sha512-${FAKE.genericSecret}${"AI"}zaSyD3kF9mQ2xV7bN4cL8zW1yH6jR5tG0sPuE==`,
+    ])
+      expect(scan(text), text).toEqual([]);
+  });
+});
+
 describe("scan — suppression", () => {
   it("suppresses findings on gitleaks:allow lines", () => {
     expect(scan(`key = ${FAKE.awsKeyId} # gitleaks:allow`)).toEqual([]);

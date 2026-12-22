@@ -8241,17 +8241,27 @@ var BUILTIN_RULES = [
     allowlists: []
   }
 ];
+var TOKEN_END = `(?:[\\x60'"\\s;]|\\\\[nr]|$)`;
+var AFTER_ESCAPE = "(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|(?:\\x1b|\\\\(?:u001b|x1b|033|e))\\[[\\d;]{0,20}[A-Za-z])";
+var WEAK_PREFIX = /* @__PURE__ */ new Set(["vault-service-token", "sourcegraph-access-token", "facebook-access-token", "maxmind-license-key"]);
+var TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\))/;
+function anywhere(id, source) {
+  const boundary = WEAK_PREFIX.has(id) ? void 0 : TOKEN_START.exec(source)?.[0];
+  if (boundary === void 0) return source;
+  const open2 = `(?:${boundary}|${AFTER_ESCAPE})${source.slice(boundary.length)}`;
+  return open2.endsWith(TOKEN_END) ? `${open2.slice(0, -1)}|(?![\\w+=-]))` : open2;
+}
 var COMPILED = [
   ...RULES.map((r) => ({
     id: r.id,
-    re: new RegExp(r.regex.source, r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+    re: new RegExp(anywhere(r.id, r.regex.source), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
     entropy: r.entropy,
     secretGroup: r.secretGroup,
     keywords: r.keywords,
     allowlists: (r.allowlists ?? []).map(compileAllowlist),
     scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : void 0
   })),
-  ...BUILTIN_RULES
+  ...BUILTIN_RULES.map((r) => ({ ...r, re: new RegExp(anywhere(r.id, r.re.source), r.re.flags) }))
 ];
 var RULE_SOURCE_BLOB;
 function isRuleSourceText(secret) {
