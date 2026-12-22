@@ -244,6 +244,40 @@ comes, becomes `[secretgate:masked]`. When the masker cannot start (no temporary
 directory, a missing program), the command still runs, unmasked, and a line on
 its stderr says so.
 
+A value of a sensitive file is remembered as such, whichever rule recognises it
+there: printed alone later (`it is <the password>`), typed in a prompt or in a
+file a prompt mentions, it is masked too, where no rule could tell it. Not
+everything in such a file is a secret: what has no letter, or neither a digit
+nor a symbol, a version, a region, a path, a dated model name or words joined
+by dashes stays readable outside it. A value that turns out to be ordinary is
+freed with `secretgate allow` when a rule had recognised it. A vault written by
+an earlier version does not know where the values a rule recognised came from:
+each is protected from the next read of its file on, and until then masked, as
+before, only where a rule finds it.
+
+**When Node has moved, or the hook cannot start.** The hooks call one program by
+its full path. If it is gone (a Node removed by a version manager, a deleted
+`~/.secretgate`), nothing is masked any more and the agent goes on, since
+secretgate never stops it:
+
+- Claude Code sends the prompt and runs the tool. For a tool call, its terminal
+  shows a `PreToolUse:Bash hook failed` notice with the shell's error under it
+  (`/bin/sh: /old/path/bin/node: No such file or directory`). Only skills' own
+  commands are blocked, if you turned `blockSkillCommands` on.
+- Codex goes on too and marks the hook as failed in the conversation (`hook
+  exited with code 127`).
+- OpenCode is not concerned: its plugin runs inside OpenCode, without Node.
+
+`secretgate status` names it, under the agent's line, and `secretgate init`
+repairs it. Run it after a change of Node version:
+
+```
+claude-code global   !! hooks start /old/path/bin/node, which is NOT FOUND — run `secretgate init` to wire this node by its absolute path
+claude-code global   !! hooks run /home/me/.secretgate/bin/secretgate.mjs, which is MISSING — run `secretgate init` to re-pin it
+```
+
+The Homebrew program needs no Node.
+
 **Not covered — know your residual risk:**
 
 | Gap | Why | Mitigation |
