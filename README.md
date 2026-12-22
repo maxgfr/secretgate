@@ -356,9 +356,10 @@ next pass masks. What sensitive mode recorded of a file and is ordinary text (a
 word, a path, a date, a model name: `NODE_ENV=production`) is not looked for
 everywhere, since a transcript is made of the same words
 (`"type":"assistant"`, `"cwd"`): it is masked where a longer text assigns it
-(`KEY=value`, `key: "value"`, so a raw copy of the file keeps none) and in the
-record where a rule finds it. A password that is a plain word, printed alone
-outside such a copy, therefore stays in the local transcript. A hex value that is part of a complete `SECRETGATE_…`
+(`KEY=value`, `key: "value"`, a `.netrc`'s `password value`, so a raw copy of
+the file keeps none) and in the record where a rule finds it. A password that is
+a plain word, or words joined by dashes, printed alone outside such a copy,
+therefore stays in the local transcript. A hex value that is part of a complete `SECRETGATE_…`
 placeholder (12 or 16 hex digits) is left alone; anything else is a copy.
 A recorded value shorter than 8 bytes is not searched for across the file (out
 of context, it would match too much): when detection finds one in a record

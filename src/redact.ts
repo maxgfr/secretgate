@@ -872,14 +872,16 @@ function wordy(piece: string): boolean {
   return words.length * 5 <= letters.length + 8 && words.every((w) => w.length <= 15 && !/[bcdfghjklmnpqrstvwxz]{5}/.test(w));
 }
 // Lowercase words joined by dashes or dots, half of them plain words (`gpt-4o-mini`, `claude-3-5-sonnet`; not a UUID).
-// A year, a date or a one- or two-digit number says nothing either way (`claude-opus-4-5-20251101`, `gpt-4o-2024-08-06`).
-const dashedName = (v: string): boolean => {
-  if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)+$/.test(v)) return false;
-  const all = v.split(/[-.]/);
-  const parts = all.filter((p) => !/^(?:\d{1,2}|20\d\d(?:[01]\d[0-3]\d)?)$/.test(p));
-  if (parts.length === 0 || !parts.every(wordy)) return false;
-  return parts.filter((p) => /^[a-z]+$/.test(p)).length * 2 >= parts.length;
-};
+// The release date a model's name ends on is no part of that count
+// (`claude-opus-4-5-20251101`, `gpt-4o-2024-08-06`). Any other number is: a
+// word and numbers (`blue-12-34-56`) is a password more likely than a name.
+const RELEASED = /-20\d\d(-?)(?:0[1-9]|1[0-2])\1(?:0[1-9]|[12]\d|3[01])$/;
+const dashedName = (v: string): boolean =>
+  [v, v.replace(RELEASED, "")].some((name) => {
+    if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)+$/.test(name)) return false;
+    const parts = name.split(/[-.]/);
+    return parts.every(wordy) && parts.filter((p) => /^[a-z]+$/.test(p)).length * 2 >= parts.length;
+  });
 const ordinary = (v: string): boolean =>
   v.length < 6 ||
   v.length > 512 ||

@@ -550,6 +550,20 @@ describe("a sensitive file copied to another name", () => {
     expect(await post("Bash", { command: "cat notes" }, { stdout: "uses x7q-9k2m-p4 now\n", stderr: "" }, "d2")).not.toContain("x7q-9k2m-p4");
   });
 
+  it("a word followed by numbers of a read .env is a password, not a name, in later outputs", async () => {
+    await pre("Read", { file_path: join(proj, ".env") }, "n0");
+    const passwords = ["blue-12-34-56", "tiger-07-12-2024", "anna-2024-05-12", "nas-10-20-30-40"];
+    const env = passwords.map((p, i) => `DB_PASSWORD_${i}=${p}\n`).join("");
+    await post(
+      "Read",
+      { file_path: join(proj, ".env") },
+      { type: "text", file: { filePath: join(proj, ".env"), content: env, numLines: 4, startLine: 1, totalLines: 4 } },
+      "n0",
+    );
+    for (const p of passwords)
+      expect(await post("Bash", { command: "cat notes" }, { stdout: `it is ${p} now\n`, stderr: "" }, "n1"), p).toContain("SECRETGATE_");
+  });
+
   it("an @mention of a recorded copy is masked as the sensitive file it came from", async () => {
     await pre("Bash", { command: "cp .env backup.txt" }, "m1");
     wrote("backup.txt");

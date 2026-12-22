@@ -1451,13 +1451,16 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
   return size;
 }
 
-// Is [start, end) the value of an assignment (`KEY=value`, `key: "value"`)
-// inside a longer text? A JSON record's own punctuation is outside its
-// literals, so `"type":"assistant"` is not one.
+// Is [start, end) the value of an assignment (`KEY=value`, `key: "value"`,
+// a .netrc's `password value`) inside a longer text? A JSON record's own
+// punctuation is outside its literals, so `"type":"assistant"` is not one.
 function assigned(buf: Buffer, line: LineShape, start: number, end: number): boolean {
   const [from, to] = literalAt(line, start, end) ?? [line.start, line.end];
   const lead = buf.toString("latin1", Math.max(from, start - ASSIGN_REACH), start);
-  return /[=:](?: |\\t)*(?:\\*["'`])?$/.test(lead) && (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)));
+  return (
+    /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) &&
+    (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)))
+  );
 }
 const ASSIGN_REACH = 16;
 

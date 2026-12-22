@@ -297,6 +297,17 @@ describe("ordinary values of a sensitive file", () => {
     expect(copy).toMatchObject({ type: "assistant", cwd: PROJECT, message: { role: "assistant" } });
   });
 
+  it("nor of a raw .netrc, whose values follow a word", () => {
+    const netrc = "machine api.example.com login deployer password Wintergreen\nmachine b.example.com\n\tlogin\tdeployer\n\tpassword Wintergreen\n";
+    maskSensitiveText(netrc, vault, "test", {}, performance.now() + 5000);
+    writeFileSync(file, record([{ type: "tool_result", content: netrc }]) + record([{ type: "text", text: "the deployer signs in" }]));
+    scrubFile(file, vault, opts);
+    const [copy, prose] = read().split("\n");
+    expect(copy).not.toMatch(/deployer|Wintergreen/);
+    expect(copy).toContain("login ******** password ***********");
+    expect(prose).toContain("the deployer signs in");
+  });
+
   it("masks its secrets wherever they are", () => {
     writeFileSync(file, record([{ type: "text", text: `login refused for ${PASSWORD}` }]) + record(PASSWORD));
     expect(scrubFile(file, vault, opts).secrets).toBe(2);
