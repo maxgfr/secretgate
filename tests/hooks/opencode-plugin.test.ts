@@ -842,6 +842,35 @@ describe("never throws (OpenCode)", () => {
     leaks(error.metadata, "error metadata");
   });
 
+  // OpenCode's `patch` quotes the lines a file does not hold: with the value
+  // the call got back in place of the model's placeholder.
+  it("a failed call's error gives back the placeholders the call came with, even for a value no rule knows", async () => {
+    const vault = new Vault();
+    const word = vault.recordSecret("tiger-maple", "sensitive-file", "test");
+    const key = vault.recordSecret(FAKE.privateKey, "private-key", "test");
+    const lines = FAKE.privateKey.split("\n");
+    for (const off of [false, true]) {
+      if (off) process.env.SECRETGATE_DISABLE = "1";
+      const input = { patchText: `*** Begin Patch\n*** Update File: a.txt\n@@\n-NAME=x${word}y\n-${key}\n+b\n*** End Patch` };
+      const call = { tool: "patch", sessionID: "oc-never", id: `call_p${off}` };
+      await oc["execute.before"]!({ ...call, input });
+      expect(input.patchText).toContain("-NAME=xtiger-mapley\n");
+      const error = new Error(`patch verification failed: Failed to find expected lines in a.txt:\nNAME=xtiger-mapley\n${FAKE.privateKey}`);
+      await oc["execute.after"]!({ ...call, status: "error", input, error });
+      expect(error.message).toBe(`patch verification failed: Failed to find expected lines in a.txt:\nNAME=x${word}y\n${key}`);
+      // One line of a longer value.
+      await oc["execute.before"]!({ ...call, input: { patchText: `*** Begin Patch\n${key}` } });
+      const one = new Error(`Invalid hunk at line 2: '${lines[1]}' is not a valid hunk header`);
+      await oc["execute.after"]!({ ...call, status: "error", input, error: one });
+      expect(one.message).not.toContain(lines[1]);
+      // Another call's error is none of its business.
+      const other = new Error("no tiger-maple here");
+      await oc["execute.after"]!({ ...call, id: "call_other", status: "error", input: {}, error: other });
+      expect(other.message).toBe("no tiger-maple here");
+    }
+    delete process.env.SECRETGATE_DISABLE;
+  });
+
   it("history: malformed or unscannable messages resolve, what cannot be scanned withheld", async () => {
     const frozen = Object.freeze({ type: "text", text: "frozen" });
     const events: unknown[] = [

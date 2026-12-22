@@ -16,6 +16,7 @@ import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
 import { canonical, hostLoadedFile, sensitivePathMatch } from "../paths.js";
 import { analyzeShell } from "../shell-paths.js";
 import {
+  type KnownValue,
   knownSensitiveValues,
   loadedValues,
   maskKnownValues,
@@ -731,6 +732,20 @@ const SecretgatePlugin = {
       if (decisions.size > 256) decisions.delete(decisions.keys().next().value!);
     };
 
+    // The values each call got back in place of its placeholders, for a call
+    // that fails: its error may quote them (a patch's lines the file does not
+    // hold), and most are found by no rule.
+    const restoredValues = new Map<string, KnownValue[]>();
+    const rememberRestored = (event: any, lookup: (placeholder: string) => string | undefined, used: ReadonlySet<string>): void => {
+      if (used.size === 0) return;
+      const values = [...used].flatMap((placeholder) => {
+        const secret = lookup(placeholder);
+        return secret === undefined ? [] : [{ secret, placeholder }];
+      });
+      restoredValues.set(callKey(event), values);
+      if (restoredValues.size > 256) restoredValues.delete(restoredValues.keys().next().value!);
+    };
+
     // Never throws: a throw here would refuse the call. The call always runs;
     // what the policy decided is applied to its result.
     await ctx.tool.hook("execute.before", async (event) => {
@@ -760,7 +775,9 @@ const SecretgatePlugin = {
           const vault = new Vault();
           const used = new Set<string>();
           const place = isPatchTool(tool) ? patchLines : undefined;
+          const lookup = vault.lookup();
           mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault, used, place).text);
+          rememberRestored(event, lookup, used);
           // The values are on disk now: later results are looked through for them.
           vault.markRestored(used);
         } catch {
@@ -776,9 +793,11 @@ const SecretgatePlugin = {
       const key = callKey(event);
       const decision = decisions.get(key);
       decisions.delete(key);
+      const restored = restoredValues.get(key) ?? [];
+      restoredValues.delete(key);
       const tool = String(event.tool ?? "").toLowerCase();
       if (event.status === "error") {
-        redactError(event, tool);
+        redactError(event, tool, restored);
         return;
       }
       if (event.status !== "completed") return;
@@ -840,13 +859,19 @@ const SecretgatePlugin = {
     };
 
     // A failed call's error reaches the model too: it is redacted in place.
-    const redactError = (event: any, tool: string): void => {
+    // The values restored into that very call go first, wherever they stand
+    // and even while secretgate is off: the model wrote placeholders, it gets
+    // placeholders back.
+    const redactError = (event: any, tool: string, restored: readonly KnownValue[]): void => {
       try {
         const error = event.error;
         if (!error || typeof error !== "object") return;
         const { off, cfg } = stateFor(event.sessionID);
-        if (off) return;
-        const redact = eventRedactor(maskingVault(), `opencode:${tool}`, cfg.allowlist);
+        const rules = off ? undefined : eventRedactor(maskingVault(), `opencode:${tool}`, cfg.allowlist);
+        const redact = (s: string): string => {
+          const text = maskRestored(s, restored);
+          return rules ? rules(text) : text;
+        };
         if (typeof error.message === "string") {
           const message = redact(error.message);
           if (message !== error.message) error.message = message;
@@ -859,6 +884,20 @@ const SecretgatePlugin = {
     };
   },
 };
+
+// `text` with each of these values back to its placeholder, a word's part or
+// not; a value over several lines, each of its lines too: an error quotes the
+// one it stopped at.
+function maskRestored(text: string, values: readonly KnownValue[]): string {
+  const pieces = values.flatMap(({ secret, placeholder }) => [
+    { secret, placeholder },
+    ...(secret.includes("\n") ? secret.split(/\r?\n/).flatMap((line) => (line.trim().length >= 8 ? [{ secret: line.trim(), placeholder }] : [])) : []),
+  ]);
+  pieces.sort((a, b) => b.secret.length - a.secret.length);
+  let out = text;
+  for (const { secret, placeholder } of pieces) if (secret.length >= 3) out = out.replaceAll(secret, () => placeholder);
+  return out;
+}
 
 // A tool result's note, after what the model reads.
 function addNote(result: Record<string, any>, note: string): void {
