@@ -18,10 +18,18 @@ export function patchLines(text: string, at: number, value: string): string {
   return marker === "+" || marker === "-" || marker === " " ? value.replaceAll("\n", `\n${marker}`) : value;
 }
 
-// Letters and digits only: looser than any fuzzy match the host makes (spaces,
-// dashes and quotes of another kind), so a patch it would apply is never
-// taken for one it refuses.
-const loose = (line: string): string => line.replace(/[^\p{L}\p{N}]+/gu, "");
+// A line as the host compares it at its loosest (codex-rs/apply-patch,
+// seek_sequence.rs): without the spaces around it, whatever kind of space,
+// dash or quote it holds. Not stricter, or a patch the host applies would keep
+// its placeholders; not looser either: `KEY=value` for `KEY = value` is a line
+// the host does not find, and quotes.
+const loose = (line: string): string =>
+  line
+    .replace(/[\p{Zs}\u0085]/gu, " ")
+    .replace(/[\p{Pd}\u2212]/gu, "-")
+    .replace(/[\u2018-\u201b]/g, "'")
+    .replace(/[\u201c-\u201f]/g, '"')
+    .trim();
 
 // Where `wanted` ends in `file`, first found at or after line `from`; undefined when it is not there.
 function endOf(file: readonly string[], wanted: readonly string[], from: number): number | undefined {
@@ -42,17 +50,27 @@ export function patchRefused(original: string, restored: string, cwd: string): b
 }
 
 const HEADER = /^\*\*\* (Add|Delete|Update) File: (.+?)\s*$/;
+const MOVE = /^\*\*\* Move to: /;
+// A file's header, spaces before it or not; in an update, such a line is one of the file's.
+const headerOf = (line: string, updating: boolean): RegExpExecArray | null => HEADER.exec(updating ? line : line.trim());
 const END_OF_FILE = /^\*\*\* End of File\s*$/;
 
 // Is a placeholder on a line the host would quote as no part of a patch? What
 // a line may start with depends on what came before it.
 function misplaced(lines: readonly string[]): boolean {
   let takes = "";
+  let named = false; // just after an `Update File` header
   for (const line of lines) {
+    const kind = headerOf(line, takes !== "" && takes !== "+")?.[1];
+    // A value in a file's name goes where the name does.
+    if (kind || (named && MOVE.test(line))) {
+      if (kind) takes = kind === "Add" ? "+" : kind === "Update" ? "+- @" : "";
+      named = kind === "Update";
+      continue;
+    }
+    named = false;
     if (line.includes(PLACEHOLDER_PREFIX) && !(takes.includes(line[0]!) && (line[0] !== "@" || line.startsWith("@@ ")))) return true;
-    const kind = HEADER.exec(line)?.[1];
-    if (kind) takes = kind === "Add" ? "+" : kind === "Update" ? "+- @" : "";
-    else if (takes === "+" || takes === "") continue;
+    if (takes === "+" || takes === "") continue;
     else if (END_OF_FILE.test(line)) takes = "@";
     else if (line.startsWith("@@")) takes = "+- ";
     else if (takes === "+- ") takes = "+- @";
@@ -62,6 +80,7 @@ function misplaced(lines: readonly string[]): boolean {
 
 function applies(lines: readonly string[], cwd: string): boolean {
   let file: string[] | undefined;
+  let updating = false;
   let at = 0;
   let hunk: string[] = [];
   const close = (atEnd = false): boolean => {
@@ -75,10 +94,11 @@ function applies(lines: readonly string[], cwd: string): boolean {
     return true;
   };
   for (const line of lines) {
-    const header = HEADER.exec(line);
+    const header = headerOf(line, updating);
     if (header) {
       if (!close()) return false;
-      file = header[1] === "Update" ? linesOf(isAbsolute(header[2]!) ? header[2]! : join(cwd, header[2]!)) : undefined;
+      updating = header[1] === "Update";
+      file = updating ? linesOf(isAbsolute(header[2]!) ? header[2]! : join(cwd, header[2]!)) : undefined;
       at = 0;
     } else if (END_OF_FILE.test(line)) {
       if (!close(true)) return false;
@@ -95,7 +115,7 @@ function applies(lines: readonly string[], cwd: string): boolean {
 }
 
 function body(patch: string): string[] {
-  const lines = patch.split("\n");
+  const lines = patch.split(/\r?\n/);
   const begin = lines.findIndex((l) => l.trim() === "*** Begin Patch");
   const end = lines.findIndex((l) => l.trim() === "*** End Patch");
   return lines.slice(begin + 1, end === -1 ? undefined : end);
@@ -104,8 +124,11 @@ function body(patch: string): string[] {
 // Undefined: not readable here, so nothing is known of it.
 function linesOf(path: string): string[] | undefined {
   try {
+    const text = readFileSync(path, "utf8");
+    // A lone carriage return ends a line for some versions of the host only.
+    if (/\r(?!\n)/.test(text)) return undefined;
     // What follows the last line's end is no line.
-    return readFileSync(path, "utf8")
+    return text
       .replace(/\r?\n$/, "")
       .split("\n")
       .map(loose);

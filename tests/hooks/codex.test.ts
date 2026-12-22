@@ -164,6 +164,14 @@ describe("Codex PreToolUse", () => {
       expect(await refused("*** Update File: ci.txt", "@@", "-URL=https://example.com", `@@${placeholder}`)).toBe(true);
     });
 
+    // Codex forgives spaces around a line and typographic quotes and dashes, nothing inside it:
+    // `TOKEN=` for `TOKEN = ` is refused, and quoted.
+    it("when a line differs by a space or a sign inside it", async () => {
+      for (const line of [`TOKEN="${placeholder}"`, `TOKEN: "${placeholder}"`, `TOKEN = '${placeholder}'`, `TOKEN = "${placeholder}";`])
+        expect(await refused("*** Update File: ci.txt", "@@", `-${line}`, "+TOKEN = x"), line).toBe(true);
+      expect(await refused("*** Update File: ci.txt", `@@ TOKEN=${placeholder}`, "-URL=https://example.com", "+URL=x")).toBe(true);
+    });
+
     it("and not one it applies, however loosely the lines match", async () => {
       expect(await refused("*** Update File: ci.txt", "@@", `-TOKEN = "${placeholder}"`, "+TOKEN=x")).toBe(false);
       expect(
@@ -173,6 +181,16 @@ describe("Codex PreToolUse", () => {
       expect(await refused(`*** Update File: ${join(home, "ci.txt")}`, "*** Move to: d.txt", "@@", "-URL=https://example.com", `+URL=${placeholder}`)).toBe(
         false,
       );
+      // A value in a file's name does not cost the lines theirs.
+      expect(await refused(`*** Add File: ${placeholder}.txt`, `+${placeholder}`)).toBe(false);
+      expect(await refused("*** Update File: ci.txt", `*** Move to: ${placeholder}.txt`, "@@", "-URL=https://example.com", `+URL=${placeholder}`)).toBe(false);
+      // CRLF, in the patch and in the file; a header Codex trims.
+      writeFileSync(join(home, "crlf.txt"), "one\r\n\r\ntwo\r\n");
+      expect(await refused("*** Update File: crlf.txt\r", "@@\r", " one\r", "\r", "-two\r", `+${placeholder}\r`)).toBe(false);
+      expect(await refused("*** Add File: b.txt", "+b", " *** Update File: crlf.txt", "@@", " one", "", "-two", `+${placeholder}`)).toBe(false);
+      // Codex reads a lone carriage return as a line's end, an older one does not: nothing is known.
+      writeFileSync(join(home, "mac.txt"), "one\rtwo\r");
+      expect(await refused("*** Update File: mac.txt", "@@", "-two", `+${placeholder}`)).toBe(false);
       // A file it cannot read: nothing is known, the value is restored as before.
       expect(await refused("*** Update File: elsewhere.txt", "@@", `-${placeholder}`)).toBe(false);
     });
