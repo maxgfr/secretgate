@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadConfig, projectConfigFiles, readJsonFile, setTrust } from "./config.js";
+import { loadConfig, projectConfigFiles, readJsonFile, type SecretgateConfig, setTrust } from "./config.js";
 import { describeScope, pathOutOfScope } from "./scope.js";
 import {
   DEFAULT_DISABLE_MINUTES,
@@ -64,7 +64,10 @@ import {
   claudeCodeMatcherCurrent,
   claudeCodeTakesBatchHook,
   claudeCodeVersionOf,
+  claudeCodeSkillHookWired,
+  claudeCodeTakesSkillHook,
   installClaudeCode,
+  SKILL_HOOK_MIN_VERSION,
   retiredRulesToRemove,
   uninstallClaudeCode,
 } from "./install/claude-code.js";
@@ -75,6 +78,7 @@ import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpenco
 import { confirmOnTerminal, purge } from "./install/purge.js";
 import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
 import { runWrapped } from "./run/run.js";
+import { leakingSkills } from "./skill-commands.js";
 import { redactText } from "./redact.js";
 import { readHiddenLine } from "./secret-prompt.js";
 import {
@@ -1046,6 +1050,22 @@ function batchHookAbsence(version: string | undefined): string {
     : `Claude Code's version could not be found (no \`claude\` on PATH outside this project whose npm package or \`claude --version\` names it), and before ${BATCH_HOOK_MIN_VERSION} it ignores a whole settings file that names a hook event it does not know: re-run \`secretgate init\` where \`claude\` runs, or set SECRETGATE_CLAUDE_CODE_VERSION`;
 }
 
+const NO_SKILL_HOOK = `blockSkillCommands is on, but this Claude Code does not ask a hook before a skill's own commands (from ${SKILL_HOOK_MIN_VERSION} on): none is blocked`;
+
+// The repository's skills whose own commands read what secretgate guards
+// (skill-commands.ts), as `init` and `status` say it. `blocked`: the hook is there.
+function reportSkills(cfg: SecretgateConfig, blocked: boolean, io: Io): void {
+  const skills = leakingSkills(process.cwd(), cfg);
+  if (skills.length === 0) return;
+  for (const { file, commands } of skills)
+    io.stdout(`skills    !! ${file} runs ${commands} command(s) as it loads that read a sensitive file or one outside the scope\n`);
+  io.stdout(
+    blocked
+      ? "skills    blocked: blockSkillCommands is on, and each skill loads without them.\n"
+      : `skills    what they print reaches the model through no hook that can mask it. Take the command out of the skill, turn off every such command (\`disableSkillShellExecution\` in Claude Code's settings), or block these: \`"blockSkillCommands": true\` in ${join(defaultVaultHome(), "config.json")}, then \`secretgate init\`.\n`,
+  );
+}
+
 // Install each requested agent INDEPENDENTLY: one agent failing (e.g. its
 // plugin bundle is missing, or its config is corrupt) must not abort the others
 // or the self-test. Errors are collected and reported, never thrown out.
@@ -1071,10 +1091,12 @@ function installForAgents(flags: AgentFlags, io: Io): InstallOutcome {
       }
       mkdirSync(dirname(settingsPath), { recursive: true });
       const claudeVersion = claudeCodeVersion();
-      const r = installClaudeCode({ settingsPath, command: installedCliCommand(), claudeVersion });
+      const skillCommands = loadConfig().blockSkillCommands;
+      const r = installClaudeCode({ settingsPath, command: installedCliCommand(), claudeVersion, skillCommands });
       io.stdout(`claude-code: ${r.changed ? "wired" : "already up to date"} (${r.path})\n`);
       if (!claudeCodeTakesBatchHook(claudeVersion))
         io.stdout(`claude-code: failed-call check NOT installed — the output of a failed tool call is not checked. ${batchHookAbsence(claudeVersion)}.\n`);
+      if (skillCommands && !claudeCodeTakesSkillHook(claudeVersion)) io.stdout(`claude-code: ${NO_SKILL_HOOK}\n`);
       if (r.backupPath) io.stdout(`claude-code: previous settings backed up to ${r.backupPath}\n`);
       io.stdout("claude-code: restart your Claude Code session so the hooks load.\n");
       io.stdout("claude-code: note — @file mentions bypass tool hooks; the prompt hook masks the sensitive files they name.\n");
@@ -1637,6 +1659,10 @@ async function cmdInit(args: string[], io: Io): Promise<number> {
     ok = false;
   }
   for (const e of outcome.errors) io.stdout(`  ✗ ${e}\n`);
+  if (outcome.installed.claudeCode) {
+    const cfg = loadConfig(process.cwd());
+    reportSkills(cfg, cfg.blockSkillCommands && claudeCodeSkillHookWired(readJsonSafe(claudeSettingsPath(flags.project))), io);
+  }
 
   // What the hosts saved before secretgate was there to stop it. A pause, or
   // SECRETGATE_NO_HISTORY_SCRUB, leaves it alone: SECRETGATE_DISABLE, a
@@ -2055,6 +2081,13 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
       `scope     active from ${s.file}: allow ${s.allow ? s.allow.join(", ") : "(all)"}${s.deny?.length ? `; deny ${s.deny.join(", ")}` : ""}; bash ${s.bash}${here.disabled && !here.includesScope ? " (still enforced while disabled)" : here.includesScope ? " — LIFTED by the current pause" : ""}\n`,
     );
   for (const f of cfg.untrusted) io.stdout(`project   allowlist in ${f} is NOT trusted — the hooks ignore it until you run \`secretgate trust\`\n`);
+
+  const skillHook = ccScopes.some(([, path]) => claudeCodeSkillHookWired(readJsonSafe(path)));
+  if (cfg.blockSkillCommands && !skillHook)
+    io.stdout(
+      `skills    !! ${claudeCodeTakesSkillHook(ccVersion) ? "blockSkillCommands is on, but its hook is not installed: run `secretgate init`" : NO_SKILL_HOOK}\n`,
+    );
+  reportSkills(cfg, cfg.blockSkillCommands && skillHook, io);
 
   // codex
   const codexWired = codexCommands.length;

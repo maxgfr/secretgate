@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
 import { canonical, expandHome } from "../paths.js";
@@ -44,15 +44,32 @@ function decisionPath(input: Record<string, any>): string | undefined {
 
 const taskPath = (session: string, id: string): string => join(decisionsDir(), `${createHash("sha256").update(`${session}\0task:${id}`).digest("hex")}.json`);
 
+// What a session was already told (firstInSession), kept as long as a session may last.
+const TOLD = "told-";
+const TOLD_MAX_AGE_MS = 30 * MAX_AGE_MS;
+
 function prune(dir: string): void {
   const now = Date.now();
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     try {
-      if (now - statSync(path).mtimeMs > MAX_AGE_MS) rmSync(path, { force: true });
+      if (now - statSync(path).mtimeMs > (name.startsWith(TOLD) ? TOLD_MAX_AGE_MS : MAX_AGE_MS)) rmSync(path, { force: true });
     } catch {
       // Taken by its PostToolUse meanwhile.
     }
+  }
+}
+
+/** Is this the first time `what` is said in the call's session? False when that cannot be kept: nothing is said twice. */
+export function firstInSession(input: Record<string, any>, what: string): boolean {
+  if (typeof input.session_id !== "string" || !input.session_id || !mayWriteHome()) return false;
+  const dir = decisionsDir();
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, `${TOLD}${createHash("sha256").update(`${input.session_id}\0${what}`).digest("hex")}`), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch {
+    return false;
   }
 }
 

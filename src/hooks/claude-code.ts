@@ -44,14 +44,18 @@ import {
 } from "./scan-budget.js";
 import { isWrapped, maskerCommand, maskerInvocation, WRAPPER_COMMANDS, wrapBashCommand, wrapShellInput } from "./bash-mask.js";
 import { wrapperMayBeRefused } from "./permission-rules.js";
-import { isSensitiveCopy, saveTaskDecision, saveToolDecision, takeToolDecision, taskDecision, trackSensitiveCopies } from "./tool-decisions.js";
-import { extractToolCall } from "./tool-call.js";
+import { firstInSession, isSensitiveCopy, saveTaskDecision, saveToolDecision, takeToolDecision, taskDecision, trackSensitiveCopies } from "./tool-decisions.js";
+import { keepsRunning } from "./long-running.js";
+import { type NormalizedToolCall, extractToolCall } from "./tool-call.js";
 import { analyzeShell } from "../shell-paths.js";
+import { printsGuarded } from "../skill-commands.js";
 import { mapStrings } from "./walk.js";
 
 export interface HookResult {
   stdout: string;
   exit: number;
+  /** Something the user should know in a host that shows no other message of secretgate's (Codex). */
+  notice?: string;
 }
 
 // secretgate never stops the agent. It masks (vault placeholders) or
@@ -462,6 +466,7 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
       return writesFiles(input) ? failedWrite(input, DEFER) : DEFER;
     }
   }
+  if (event === "pre-skill-shell-command") return input ? preSkillCommand(input, load(str(input.cwd)), true) : PASS;
   if (event === "user-prompt-submit") {
     const prompt = typeof input?.prompt === "string" ? input.prompt : undefined;
     const session = str(input?.session_id);
@@ -633,6 +638,8 @@ async function handleEnabled(
       return postToolUse(input, cfg, await verifierFor(event, cfg), takeToolDecision(input) ?? taskDecision(input));
     case "post-tool-batch":
       return postToolBatch(input, cfg, await verifierFor(event, cfg), queueScrub);
+    case "pre-skill-shell-command":
+      return preSkillCommand(input, cfg, false);
     default:
       // An event secretgate does not handle: an exit code 2 would block it.
       return PASS;
@@ -1040,7 +1047,42 @@ function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled:
   if (loadedNote) result = addSystemMessage(result, loadedNote);
   const placeholderNote = deadPlaceholders(input, cfg);
   if (placeholderNote) result = addSystemMessage(result, placeholderNote);
-  return decision ? addSystemMessage(result, decisionMessage(decision)) : result;
+  if (decision) result = addSystemMessage(result, decisionMessage(decision));
+  const notice = opts.codex && !disabled && updated === undefined ? partialOutputNotice(input, call, cfg, cwd) : undefined;
+  return notice ? { ...result, notice } : result;
+}
+
+// Codex hands the model what a command has printed so far when the call
+// outlasts its yield time, and no hook runs for that. A command made to go on
+// that is not masked in its own shell: the user is told, once per session.
+function partialOutputNotice(input: Record<string, any>, call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string): string | undefined {
+  if (call.kind !== "shell" || call.command === undefined || !keepsRunning(call.command, call.workdir ?? cwd)) return undefined;
+  if (!firstInSession(input, "partial-output")) return undefined;
+  const never = input.permission_mode === "bypassPermissions";
+  return `secretgate: this command keeps running, and Codex sends the model what it prints before it ends without any hook: a secret in that output is NOT masked. ${
+    never && cfg.maskCodexOutput
+      ? "maskCodexOutput does not cover it: a rule could match what the wrapper runs, or the command cannot be analysed."
+      : `Have it piped through \`secretgate mask-stream\` (\`<command> 2>&1 | secretgate mask-stream\`)${never ? ", or set `maskCodexOutput` in secretgate's config.json (see the README for what it costs)" : ""}.`
+  } Said once per session.`;
+}
+
+// A command a skill runs as it loads. What it prints goes to the model
+// through no hook, and it can only be blocked: the skill then loads without
+// it. Off unless the user asked for it (`blockSkillCommands`).
+function preSkillCommand(input: Record<string, any>, cfg: SecretgateConfig, disabled: boolean): HookResult {
+  const command = str(input.tool_input?.command);
+  if (!cfg.blockSkillCommands || command === undefined || !printsGuarded(command, cfg, str(input.cwd) ?? process.cwd(), disabled)) return PASS;
+  return {
+    stdout: JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "PreSkillShellCommand",
+        permissionDecision: "deny",
+        permissionDecisionReason:
+          "secretgate: this command reads a sensitive file or one outside the project scope, and nothing can mask what a skill's own command prints. Run it as a tool call if its output is needed: that is masked.",
+      },
+    }),
+    exit: 0,
+  };
 }
 
 // A shell command holding placeholders, which restore leaves as they are
@@ -1188,7 +1230,9 @@ function oversizedPreToolUse(input: Record<string, any>, cfg: SecretgateConfig):
 // passed on the command line stays out of sight, so only what must be masked
 // or withheld whether the call succeeds or fails is wrapped: a call with a
 // decision (a sensitive read, one out of the scope), and a Monitor's command,
-// whose events never reach a hook. Any other call's output is masked by
+// whose events never reach a hook — and, when the user turned
+// `maskCodexOutput` on, every call in Codex, which hands the model the output
+// of one still running through no hook. Any other call's output is masked by
 // PostToolUse, and a failed one is reported by PostToolBatch, its transcript
 // masked. Undefined: left as it is.
 function maskBashCall(
@@ -1204,7 +1248,7 @@ function maskBashCall(
   const monitor = isMonitor(input);
   if (normalizeToolName(String(input.tool_name ?? "")) !== "Bash" && !monitor) return undefined;
   const decided = decision !== undefined && decision.action !== "warn";
-  if (!decided && !monitor) return undefined;
+  if (!decided && !monitor && !(opts.codex && cfg.maskCodexOutput)) return undefined;
   try {
     // A file only loaded into the environment: its values and the rules (too many to name: every value).
     const values =

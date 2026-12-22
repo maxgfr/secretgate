@@ -285,11 +285,19 @@ to Fable 5.1. Distinguish these checks in reports.
   installed.
 - Codex shows the model what a shell command printed so far when the command
   outlasts its yield time (10 s by default), with no hook: a long-running
-  command that prints a secret under Codex is not covered.
+  command that prints a secret under Codex is not covered. The user is warned
+  once per session when a server, a watcher or a followed log starts. Under
+  approval policy `never`, `"maskCodexOutput": true` in
+  `~/.secretgate/config.json` masks every shell command in its own shell; in
+  Codex's sandbox a new value then becomes `[secretgate:masked]`, which cannot
+  be restored.
 - A Claude Code skill or slash command can run a shell command as it loads (an
   exclamation mark before a backquoted command): its output goes in the prompt
-  with no hook that could mask it. Warn before using one from a repository that
-  reads credentials.
+  with no hook that could mask it. `init` and `status` list the repository's
+  skills that read a sensitive or out-of-scope file this way: warn before one
+  is used. `"blockSkillCommands": true` in `~/.secretgate/config.json`, then
+  `init`, has those commands blocked (Claude Code 2.1.332 or later). Both
+  options are the user's to turn on.
 - Failed MCP calls can bypass Codex's post hook. Raw tool output can remain in
   agents' local logs/telemetry even when model-bound output is masked.
 - What cannot be scanned in time is withheld: the tool's result keeps its

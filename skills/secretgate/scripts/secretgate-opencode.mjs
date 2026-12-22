@@ -3554,6 +3554,8 @@ function loadConfig(cwd) {
   return {
     restoreBash: base.restoreBash === true,
     maskBashOutput: base.maskBashOutput !== false,
+    maskCodexOutput: base.maskCodexOutput === true,
+    blockSkillCommands: base.blockSkillCommands === true,
     hybrid: base.hybrid === "off" ? "off" : "auto",
     // Only the user's own config.json: a repository cannot switch it on or off.
     verifier: readVerifierConfig(base.verifier),
@@ -11554,7 +11556,7 @@ function promptScopeViolations(scopes, prompt, cwd) {
 
 // src/hooks/tool-decisions.ts
 import { createHash as createHash5, randomUUID } from "crypto";
-import { existsSync as existsSync6, mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync9, renameSync as renameSync5, rmSync as rmSync3, statSync as statSync8, unlinkSync as unlinkSync3 } from "fs";
+import { existsSync as existsSync6, mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync9, renameSync as renameSync5, rmSync as rmSync3, statSync as statSync8, unlinkSync as unlinkSync3, writeFileSync } from "fs";
 import { basename as basename7, isAbsolute as isAbsolute8, join as join12, resolve as resolve8 } from "path";
 
 // src/hooks/walk.ts
@@ -11603,6 +11605,7 @@ function mapStrings(value, fn, skip, fnKey = fn) {
 
 // src/hooks/tool-decisions.ts
 var MAX_AGE_MS = 24 * 60 * 6e4;
+var TOLD_MAX_AGE_MS = 30 * MAX_AGE_MS;
 var mayWriteHome = () => !homeBeingRemoved();
 var COPY_MAX_AGE_MS = 30 * 24 * 60 * 6e4;
 var COPY_SCAN_LIMIT = 2e3;

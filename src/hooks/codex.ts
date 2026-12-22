@@ -8,9 +8,7 @@ import { type HookResult, handleClaudeCode } from "./claude-code.js";
 // goes on with the redacted output. We therefore reuse the Claude scanner,
 // then adapt its redacted updatedToolOutput into that block-and-replace shape.
 export async function handleCodex(event: string, rawStdin: string): Promise<HookResult> {
-  // `notices: false`: the "secretgate is DISABLED" banner is a bare
-  // `systemMessage`, a Claude Code output field. Codex has no equivalent, so it
-  // stays silent there rather than handing Codex JSON it has no field for.
+  // `notices: false`: no "secretgate is DISABLED" banner on every prompt.
   // Codex also rejects the Claude-only suppressOriginalPrompt field.
   // Stop answers with empty stdout: Codex validates hook output strictly.
   const r = await handleClaudeCode(event, rawStdin, {
@@ -22,7 +20,8 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
   });
   if (!r.stdout.trim()) return r;
   const output = JSON.parse(r.stdout) as Record<string, any>;
-  // Codex has no systemMessage: the warnings Claude Code shows the user stay
+  // Codex versions before it took systemMessage reject an answer that holds
+  // one, and the masking with it: the warnings Claude Code shows the user stay
   // silent here (what secretgate masks or withholds still is).
   delete output.systemMessage;
   if (event === "pre-tool-use") {
@@ -33,8 +32,9 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
       return { ...r, stdout: JSON.stringify(output) };
     }
     // The "{}" abstain is a Claude-Code-only workaround (claude-code#77782);
-    // Codex keeps its silent empty-stdout abstain.
-    return { stdout: "", exit: r.exit };
+    // Codex keeps its silent empty-stdout abstain. A notice goes alone, never
+    // with a rewritten input: a Codex too old to take it only drops the notice.
+    return { stdout: r.notice ? JSON.stringify({ systemMessage: r.notice }) : "", exit: r.exit };
   }
   if (event === "post-tool-use") {
     const replacement = output.hookSpecificOutput?.updatedToolOutput;

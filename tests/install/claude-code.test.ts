@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   claudeCodeBatchHookWired,
   claudeCodeMatcherCurrent,
+  claudeCodeSkillHookWired,
   claudeCodeTakesBatchHook,
   installClaudeCode,
   RETIRED_DENY_RULES,
@@ -49,6 +50,22 @@ describe("installClaudeCode", () => {
     const older = read();
     delete older.hooks.PostToolBatch;
     expect(claudeCodeBatchHookWired(older)).toBe(false);
+    uninstallClaudeCode({ settingsPath });
+    expect(read().hooks).toBeUndefined();
+  });
+
+  it("wires PreSkillShellCommand only when asked for and known to this Claude Code, and takes it out again", () => {
+    const events = (claudeVersion: string, skillCommands: boolean) => {
+      installClaudeCode({ settingsPath, command, claudeVersion, skillCommands });
+      return read().hooks;
+    };
+    expect(events("2.1.332 (Claude Code)", true).PreSkillShellCommand).toEqual([
+      { hooks: [{ type: "command", command: `${command} hook claude-code pre-skill-shell-command`, timeout: 30 }], matcher: "Bash" },
+    ]);
+    expect(claudeCodeSkillHookWired(read())).toBe(true);
+    expect(events("2.1.332 (Claude Code)", false).PreSkillShellCommand).toBeUndefined();
+    expect(events("2.1.331 (Claude Code)", true).PreSkillShellCommand).toBeUndefined();
+    events("2.1.332 (Claude Code)", true);
     uninstallClaudeCode({ settingsPath });
     expect(read().hooks).toBeUndefined();
   });

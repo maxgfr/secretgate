@@ -305,3 +305,78 @@ describe("Codex UserPromptSubmit", () => {
     expect(existsSync(pendingPath())).toBe(false);
   });
 });
+
+// Codex answers a call that outlasts its yield time with what the command has
+// printed so far, and runs no hook for it.
+describe("the output of a Codex command still running", () => {
+  const start = (cmd: string, extra: Record<string, unknown> = {}) =>
+    handleCodex("pre-tool-use", ev("PreToolUse", { tool_name: "exec_command", tool_input: { cmd }, ...extra }));
+  const never = { permission_mode: "bypassPermissions" };
+
+  it("is announced as unmasked, once per session, and the call left as it is", async () => {
+    const out = JSON.parse((await start("npm run dev")).stdout);
+    expect(Object.keys(out)).toEqual(["systemMessage"]);
+    expect(out.systemMessage).toContain("NOT masked");
+    expect(out.systemMessage).not.toContain("maskCodexOutput");
+    expect(await start("npm run dev")).toEqual({ stdout: "", exit: 0 });
+    expect(await start("tail -f app.log", never)).toEqual({ stdout: "", exit: 0 });
+    const other = JSON.parse((await start("tail -f app.log", { ...never, session_id: "c2" })).stdout);
+    expect(other.systemMessage).toContain("maskCodexOutput");
+  });
+
+  it("is not announced for a call that ends, while secretgate is off, nor twice when that cannot be kept", async () => {
+    for (const cmd of [
+      "ls",
+      "npm test",
+      "npm install serve",
+      "docker compose up -d",
+      "docker compose -f dev.yml logs --tail 20 api",
+      "tail -n 20 app.log",
+      "git switch dev",
+      "vite build",
+      "sleep 2",
+    ])
+      expect(await start(cmd), cmd).toEqual({ stdout: "", exit: 0 });
+    process.env.SECRETGATE_DISABLE = "1";
+    expect(await start("npm run dev")).toEqual({ stdout: "", exit: 0 });
+    delete process.env.SECRETGATE_DISABLE;
+    expect(await start("npm run dev", { session_id: undefined })).toEqual({ stdout: "", exit: 0 });
+  });
+
+  it.each([
+    "pnpm dev",
+    "yarn start:web",
+    "cd app && PORT=3000 npm run dev",
+    "docker compose -f dev.yml up",
+    "docker logs -f api",
+    "kubectl logs --follow pod/api",
+    "python -m http.server 8000",
+    "python3 manage.py runserver",
+    "npx next dev",
+    "nohup env DEBUG=1 yarn start &",
+    "vitest --watch",
+    "sleep 60; cat out.log",
+    "bash -c 'tail -F app.log'",
+  ])("is announced for `%s`", async (cmd) => {
+    expect((await start(cmd)).stdout).toContain("systemMessage");
+  });
+
+  it("is masked in the command's own shell with maskCodexOutput, under approval policy `never` only", async () => {
+    writeFileSync(join(home, "config.json"), JSON.stringify({ maskCodexOutput: true }));
+    for (const cmd of ["npm run dev", "cat ci.txt"]) {
+      const out = JSON.parse((await start(cmd, never)).stdout);
+      expect(out.hookSpecificOutput.permissionDecision).toBe("allow");
+      expect(out.hookSpecificOutput.updatedInput.cmd).toContain("mask-stream --wrap");
+      expect(out.systemMessage).toBeUndefined();
+    }
+    expect(await start("cat ci.txt")).toEqual({ stdout: "", exit: 0 });
+    expect(JSON.parse((await start("npm run dev")).stdout).systemMessage).not.toContain("maskCodexOutput");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ maskCodexOutput: true, maskBashOutput: false }));
+    expect(await start("cat ci.txt", never)).toEqual({ stdout: "", exit: 0 });
+  });
+
+  it("is not something a project can turn on", async () => {
+    writeFileSync(join(home, ".secretgate.json"), JSON.stringify({ maskCodexOutput: true }));
+    expect(await start("cat ci.txt", never)).toEqual({ stdout: "", exit: 0 });
+  });
+});

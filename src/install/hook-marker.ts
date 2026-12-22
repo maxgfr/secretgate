@@ -27,7 +27,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-const EVENTS = new Set(["user-prompt-submit", "pre-tool-use", "post-tool-use", "post-tool-batch", "stop"]);
+const EVENTS = new Set(["user-prompt-submit", "pre-tool-use", "post-tool-use", "post-tool-batch", "pre-skill-shell-command", "stop"]);
 const PROGRAM = /^secretgate(?:\.(?:mjs|cjs|js|exe))?$/i;
 const RUNTIME = /^(?:node|nodejs|bun|tsx)(?:\.exe)?$/i;
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;

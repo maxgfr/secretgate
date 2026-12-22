@@ -137,23 +137,35 @@ export function claudeCodeVersionOf(output: string | undefined): [number, number
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined;
 }
 
-/** Does this Claude Code take a settings file that names PostToolBatch?
- *  Unknown or unreadable: no. */
-export function claudeCodeTakesBatchHook(version: string | undefined): boolean {
+/** Is this Claude Code at `min` or later? Unknown or unreadable: no. */
+function atLeast(version: string | undefined, min: string): boolean {
   const have = claudeCodeVersionOf(version);
   if (!have) return false;
-  const need = BATCH_HOOK_MIN_VERSION.split(".").map(Number);
+  const need = min.split(".").map(Number);
   for (let i = 0; i < 3; i++) if (have[i] !== need[i]) return have[i]! > need[i]!;
   return true;
 }
 
+/** Does this Claude Code take a settings file that names PostToolBatch? */
+export const claudeCodeTakesBatchHook = (version: string | undefined): boolean => atLeast(version, BATCH_HOOK_MIN_VERSION);
+
+// PreSkillShellCommand runs before a command a skill runs as it loads, since
+// this version (Claude Code's hooks reference); one before it warns about an
+// event it does not know at every start.
+export const SKILL_HOOK_MIN_VERSION = "2.1.332";
+
+/** Does this Claude Code ask a hook about the commands a skill runs as it loads? */
+export const claudeCodeTakesSkillHook = (version: string | undefined): boolean => atLeast(version, SKILL_HOOK_MIN_VERSION);
+
 // Stop scrubs the local prompt history at the end of each turn, for what the
 // host writes there after the prompt hook has run.
-const EVENTS: Array<{ event: string; arg: string; matcher?: string; recent?: boolean }> = [
+const EVENTS: Array<{ event: string; arg: string; matcher?: string; since?: string; optional?: boolean }> = [
   { event: "UserPromptSubmit", arg: "user-prompt-submit" },
   { event: "PreToolUse", arg: "pre-tool-use", matcher: PRE_TOOL_MATCHER },
   { event: "PostToolUse", arg: "post-tool-use", matcher: "*" },
-  { event: "PostToolBatch", arg: "post-tool-batch", recent: true },
+  { event: "PostToolBatch", arg: "post-tool-batch", since: BATCH_HOOK_MIN_VERSION },
+  // Only with `blockSkillCommands`. PowerShell commands are not analysed.
+  { event: "PreSkillShellCommand", arg: "pre-skill-shell-command", matcher: "Bash", since: SKILL_HOOK_MIN_VERSION, optional: true },
   { event: "Stop", arg: "stop" },
 ];
 
@@ -164,11 +176,16 @@ export function claudeCodeMatcherCurrent(settings: Record<string, any> | undefin
   return groups.some((g: HookGroup) => g.matcher === PRE_TOOL_MATCHER && (g.hooks ?? []).some((h) => isSecretgateHook(h.command, "claude-code")));
 }
 
-/** Is a settings file wired with the hook that checks failed tool calls? */
-export function claudeCodeBatchHookWired(settings: Record<string, any> | undefined): boolean {
-  const groups = settings?.hooks?.PostToolBatch;
+const eventWired = (settings: Record<string, any> | undefined, event: string): boolean => {
+  const groups = settings?.hooks?.[event];
   return Array.isArray(groups) && groups.some((g: HookGroup) => (g.hooks ?? []).some((h) => isSecretgateHook(h.command, "claude-code")));
-}
+};
+
+/** Is a settings file wired with the hook that checks failed tool calls? */
+export const claudeCodeBatchHookWired = (settings: Record<string, any> | undefined): boolean => eventWired(settings, "PostToolBatch");
+
+/** Is a settings file wired with the hook that can block a skill's own commands? */
+export const claudeCodeSkillHookWired = (settings: Record<string, any> | undefined): boolean => eventWired(settings, "PreSkillShellCommand");
 
 interface HookGroup {
   matcher?: string;
@@ -193,6 +210,8 @@ export interface InstallOptions {
   /** The Claude Code that will read the file, as `claude --version` prints
    *  it. PostToolBatch is written only for one that tolerates it. */
   claudeVersion?: string;
+  /** Wire the hook that can block the commands a skill runs as it loads (`blockSkillCommands`). */
+  skillCommands?: boolean;
   /** The tree the settings belong to: a symlinked settings file is written
    *  through only when it resolves inside it. Default: the directory that
    *  holds `.claude/` — the project for project settings, the home directory
@@ -210,17 +229,16 @@ function settingsTree(settingsPath: string, root: string | undefined): { ownersh
   return { ownershipPath, within };
 }
 
-export function installClaudeCode({ settingsPath, command, root, claudeVersion }: InstallOptions): EditReport {
-  const recentEvents = claudeCodeTakesBatchHook(claudeVersion);
+export function installClaudeCode({ settingsPath, command, root, claudeVersion, skillCommands = false }: InstallOptions): EditReport {
   const { ownershipPath, within } = settingsTree(settingsPath, root);
   const previous = existsSync(ownershipPath) ? JSON.parse(readFileSync(ownershipPath, "utf8")) : {};
   const report = editJsonFile(
     settingsPath,
     (s) => {
       s.hooks ??= {};
-      for (const { event, arg, matcher, recent } of EVENTS) {
-        if (recent && !recentEvents) {
-          // Not for this Claude Code: ours is taken out if an earlier install put it there.
+      for (const { event, arg, matcher, since, optional } of EVENTS) {
+        if ((since && !atLeast(claudeVersion, since)) || (optional && !skillCommands)) {
+          // Not for this Claude Code, or not asked for: ours is taken out if an earlier install put it there.
           placeOurs(s.hooks, event, undefined);
           continue;
         }
