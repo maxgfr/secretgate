@@ -651,7 +651,7 @@ export function queuedTarget(path: string, env: NodeJS.ProcessEnv = process.env)
   if (transcript) return transcript;
   if (HISTORY_BASENAMES.has(name)) {
     if (!historyAt(path, name)) return undefined;
-    return { agent: name.startsWith("prompt-") ? "opencode" : /claude/i.test(path) ? "claude-code" : "codex", path };
+    return { agent: name.startsWith("prompt-") ? "opencode" : claudeHistory(path, env) ? "claude-code" : "codex", path };
   }
   if (name.endsWith(".log")) {
     const file = resolved(path);
@@ -659,6 +659,16 @@ export function queuedTarget(path: string, env: NodeJS.ProcessEnv = process.env)
     return file && root && dirname(file) === root ? { agent: "opencode", path, kind: "log" } : undefined;
   }
   return undefined;
+}
+
+// Both agents name their history the same. Whose it is: the directory it is
+// in, by the environment, then by its own name (`.claude`, `.claude-work`).
+// Never by the rest of the path, where `claude` may stand for anything.
+function claudeHistory(path: string, env: NodeJS.ProcessEnv): boolean {
+  const dir = resolve(dirname(path));
+  if (dir === resolve(claudeConfigDir(env))) return true;
+  if (historyFiles("codex", env).some((file) => resolve(file) === resolve(path))) return false;
+  return /claude/i.test(basename(dir));
 }
 
 const countEntries = (dir: string): number => readdirSync(dir).filter((n) => ENTRY.test(n)).length;

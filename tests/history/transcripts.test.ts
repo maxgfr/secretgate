@@ -266,6 +266,25 @@ describe("Claude Code transcripts", () => {
     for (const bad of [renamed, hop, dirNamed, dangling, join(dir, "missing", "history.jsonl")]) expect(queuedTarget(bad), bad).toBeUndefined();
   });
 
+  it("queuedTarget: a history's agent is told by the directory it is in, not by what stands before it", () => {
+    const at = (...parts: string[]): string => {
+      const path = join(dir, ...parts, "history.jsonl");
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "{}\n");
+      return path;
+    };
+    const agentOf = (path: string, env: NodeJS.ProcessEnv = {}) => queuedTarget(path, { HOME: join(dir, "nobody"), ...env })?.agent;
+    expect(agentOf(at("claude-projects", "home", ".codex"))).toBe("codex");
+    expect(agentOf(at("claude-projects", "home", ".claude"))).toBe("claude-code");
+    expect(agentOf(at("home", ".claude-work"))).toBe("claude-code");
+    // As configured, whatever the directory's name.
+    const own = at("agents", "one");
+    expect(agentOf(own)).toBe("codex");
+    expect(agentOf(own, { CLAUDE_CONFIG_DIR: dirname(own) })).toBe("claude-code");
+    const codex = at("agents", "claude-and-codex");
+    expect(agentOf(codex, { CODEX_HOME: dirname(codex) })).toBe("codex");
+  });
+
   it("queuedTarget: histories by name anywhere; transcripts only under projects/; logs only directly in OpenCode's log directory", () => {
     const logDir = join(dir, "xdg-data", "opencode", "log");
     mkdirSync(join(logDir, "nested"), { recursive: true });
