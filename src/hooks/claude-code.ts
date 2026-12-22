@@ -780,7 +780,7 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
   // restored them into, notes that repeat them), then the rules' pass, after
   // the sensitive ones, with its own share of the cap. Past the cap or the
   // deadline, it goes as it is.
-  const known = knownSensitiveValues(vault);
+  const known = knownSensitiveValues(vault, cfg.allowlist);
   let scanned = 0;
   for (const m of promptMentions(prompt, cwd)) {
     if (outside.some((o) => o.raw === m.raw) || out.masked.includes(m.raw) || out.withheld.includes(m.raw)) continue;
@@ -833,7 +833,7 @@ function promptDecision(input: Record<string, any>, cfg: SecretgateConfig, opts:
   if (allow && copy.withheld.length === 0) return PASS;
   // A value masked before, typed again (`login fails with Tr0ub4dorXq`): its placeholder, whatever the rules make of it.
   const knownHits: KnownValue[] = [];
-  const typed = allow ? copy.text : maskKnownValues(copy.text, knownSensitiveValues(vault), performance.now() + SCAN_DEADLINE_MS / 4, knownHits);
+  const typed = allow ? copy.text : maskKnownValues(copy.text, knownSensitiveValues(vault, cfg.allowlist), performance.now() + SCAN_DEADLINE_MS / 4, knownHits);
   const knownFindings = knownHits.map((k) => ({ ruleId: KNOWN_VALUE_RULE, match: k.secret, secret: k.secret, start: 0, end: 0, entropy: 0, line: 0 }));
   const withKnown = (m: MaskedPrompt): MaskedPrompt => ({ ...m, findings: [...knownFindings, ...m.findings] });
   const r: MaskedPrompt = allow ? { text: copy.text, findings: [], withheld: false } : withKnown(maskPrompt(typed, vault, cfg));
@@ -1341,7 +1341,7 @@ function postToolUse(input: Record<string, any>, cfg: SecretgateConfig, lib?: Ve
   // (a Read or a `git diff` of a file a Write restored them into, a copy's
   // dump): their placeholders first, whatever the rules make of them. Not in
   // the envelope's structure (a Read's `filePath`).
-  const known = mergeKnown(knownSensitiveValues(vault), decision?.values ? loadedValues(vault, decision.values) : []);
+  const known = mergeKnown(knownSensitiveValues(vault, cfg.allowlist), decision?.values ? loadedValues(vault, decision.values) : []);
   const knownUntil = performance.now() + scanDeadlineMs() / 4;
   const base =
     known.length > 0

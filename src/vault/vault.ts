@@ -22,7 +22,14 @@ export interface VaultEntry {
   restored?: boolean;
   /** it stood alone on a line of a sensitive file, without a key */
   alone?: boolean;
+  /** a sensitive file holds it, though a rule named it (`ruleId`) first */
+  sensitive?: boolean;
 }
+
+/** What sensitive mode records its values under. A value a rule named first keeps that rule, and is marked (VaultEntry.sensitive). */
+export const SENSITIVE_RULE = "sensitive-file";
+
+const ofSensitiveFile = (e: VaultEntry): boolean => e.sensitive === true || e.ruleId === SENSITIVE_RULE;
 
 export interface VaultListing {
   placeholder: string;
@@ -236,6 +243,10 @@ export class Vault {
             entry.alone = true;
             dirty = true;
           }
+          if (ruleId === SENSITIVE_RULE && !ofSensitiveFile(entry)) {
+            entry.sensitive = true;
+            dirty = true;
+          }
         } else {
           file.entries[placeholder] = { secret, ruleId, firstSeen: new Date().toISOString(), sources: [source], ...(alone ? { alone: true } : {}) };
           dirty = true;
@@ -268,21 +279,22 @@ export class Vault {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
   }
 
-  /** The values recorded under one rule and their placeholders, from ONE read and without the lock. */
-  secretsOf(ruleId: string): Array<{ placeholder: string; secret: string }> {
+  /** The placeholders of the values a sensitive file holds, from ONE read and without the lock. */
+  sensitivePlaceholders(): string[] {
     return Object.entries(this.read().file.entries)
-      .filter(([, e]) => e.ruleId === ruleId)
-      .map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+      .filter(([, e]) => ofSensitiveFile(e))
+      .map(([placeholder]) => placeholder);
   }
 
-  /** Every recorded value with its rule, whether it was ever restored and whether it stood alone, from ONE read and without the lock. */
-  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean; alone: boolean }> {
+  /** Every recorded value with its rule and what is known of it (see VaultEntry), from ONE read and without the lock. */
+  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean; alone: boolean; sensitive: boolean }> {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
       placeholder,
       secret: e.secret,
       ruleId: e.ruleId,
       restored: e.restored === true,
       alone: e.alone === true,
+      sensitive: ofSensitiveFile(e),
     }));
   }
 
@@ -306,6 +318,18 @@ export class Vault {
       }
       if (dirty) this.write(file);
     });
+  }
+
+  /** Note that a sensitive file holds these values (recorded under SENSITIVE_RULE), most of them known already: written, and locked, only when that says something new. Throws when it cannot. */
+  noteSensitive(items: SecretRecord[]): void {
+    if (items.length === 0) return;
+    const known = new Map(Object.values(this.read().file.entries).map((e) => [e.secret, e]));
+    const news = items.filter(({ secret, alone }) => {
+      const entry = known.get(secret);
+      return !entry || !ofSensitiveFile(entry) || (alone && entry.alone !== true);
+    });
+    // Not the override of a vault that masks with markers when it cannot write: nothing is masked here.
+    Vault.prototype.recordSecrets.call(this, news);
   }
 
   list(): VaultListing[] {

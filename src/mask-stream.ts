@@ -17,7 +17,7 @@ import {
   WINDOW_CHARS,
   WINDOW_OVERLAP,
 } from "./redact.js";
-import { Vault } from "./vault/vault.js";
+import { SENSITIVE_RULE, Vault } from "./vault/vault.js";
 
 // `secretgate mask-stream`: a command's output, masked as it is printed. The
 // Bash PreToolUse hook routes a call's stdout and stderr through it, in the
@@ -254,6 +254,7 @@ export class StreamMasker {
         cut = Math.max(cut, f.end - at);
         const [placeholder] = vault.recordSecrets([{ secret: f.secret, ruleId: f.ruleId, source }]);
         if (placeholder && f.secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(f.secret, placeholder);
+        if (this.opts.mode === "sensitive") vault.recordSecrets([{ secret: f.secret, ruleId: SENSITIVE_RULE, source }]);
         continue;
       }
       const last = spans.at(-1);
@@ -383,7 +384,14 @@ function maskerFor(mode: MaskMode, fd: number, source: string, values: readonly 
     // The user's allowlist only suppresses findings: without it, more is masked.
   }
   const vault = new MarkerFallbackVault();
-  return new StreamMasker({ vault, known: mergeKnown(knownSensitiveValues(vault), loadedValues(vault, values)), allowlist, source, mode, write: fdWriter(fd) });
+  return new StreamMasker({
+    vault,
+    known: mergeKnown(knownSensitiveValues(vault, allowlist), loadedValues(vault, values)),
+    allowlist,
+    source,
+    mode,
+    write: fdWriter(fd),
+  });
 }
 
 function parseArgs(args: string[]): { mode: MaskMode; wrap?: string; values: string[] } | undefined {

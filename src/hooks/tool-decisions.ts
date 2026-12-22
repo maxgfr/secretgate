@@ -319,10 +319,7 @@ export function sensitiveCopyBelow(dir: string, reaches: (copy: string) => boole
   return undefined;
 }
 
-// The rule sensitive mode records its values under (src/redact.ts).
-const SENSITIVE_FILE_RULE = "sensitive-file";
-
-// A write that restores values sensitive mode masked (a Read of `.env`, then
+// A write that restores a sensitive file's values, whatever rule named them (a Read of `.env`, then
 // a Write of its placeholders) puts that file's content under a new name when
 // it reproduces it: most of the lines of what it writes hold such a
 // placeholder (`KEY=SECRETGATE_…`). Those files (canonical) are copies; a
@@ -333,9 +330,8 @@ function sensitiveWriteTargets(toolInput: unknown, paths: readonly string[], cwd
   const none = { copies: [], values: [] };
   try {
     if (paths.length === 0 || !/SECRETGATE_[0-9a-f]{12}/.test(JSON.stringify(toolInput ?? null))) return none;
-    const sensitive = new Vault().secretsOf(SENSITIVE_FILE_RULE);
-    const ofFile = (text: string): string[] =>
-      (text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? []).filter((p) => sensitive.some((e) => p.startsWith(e.placeholder)));
+    const sensitive = new Vault().sensitivePlaceholders();
+    const ofFile = (text: string): string[] => (text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? []).filter((p) => sensitive.some((s) => p.startsWith(s)));
     const values = new Set<string>();
     let reproduces = false;
     mapStrings(toolInput, (text) => {

@@ -389,7 +389,7 @@ const SecretgatePlugin = {
               const { allowlist } = loadConfig(cwd);
               const vault = maskingVault();
               // Values masked before (a file a write restored them into, inlined by an @mention): their placeholders first.
-              const known = knownSensitiveValues(vault);
+              const known = knownSensitiveValues(vault, allowlist);
               const until = performance.now() + SCAN_DEADLINE_MS / 4;
               const rules = eventRedactor(vault, "opencode:history", allowlist);
               redact = remembered(allowlist, known.length > 0 ? (s: string) => rules(maskKnownValues(s, known, until)) : rules);
@@ -502,7 +502,7 @@ const SecretgatePlugin = {
         const vault = maskingVault();
         const rules = eventRedactor(vault, "opencode:prompt", cfg.allowlist, undefined, UNSCANNED_PROMPT_NOTICE);
         // A value masked before, typed again or in an attached file: its placeholder, whatever the rules make of it.
-        const known = knownSensitiveValues(vault);
+        const known = knownSensitiveValues(vault, cfg.allowlist);
         const until = performance.now() + SCAN_DEADLINE_MS / 4;
         const redact = (text: string): string => rules(maskKnownValues(text, known, until));
         mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? redact(part.text) : undefined));
@@ -832,7 +832,7 @@ const SecretgatePlugin = {
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
         // Values masked before and now on disk, back verbatim (a Read of a file a write restored them into, a copy's `git diff`): their placeholders first.
         // A command that only loaded a sensitive file into its environment: that file's values too.
-        const known = off ? [] : mergeKnown(knownSensitiveValues(vault), decision?.values ? loadedValues(vault, decision.values) : []);
+        const known = off ? [] : mergeKnown(knownSensitiveValues(vault, cfg.allowlist), decision?.values ? loadedValues(vault, decision.values) : []);
         if (known.length > 0) {
           const until = performance.now() + SCAN_DEADLINE_MS / 4;
           mutateStringsInPlace(

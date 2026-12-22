@@ -1,7 +1,8 @@
+import { isAllowedValue, type UserAllowlist } from "./engine/allowlist.js";
 import { shannonEntropy } from "./engine/entropy.js";
 import { type Finding, type ScanConfig, scan, ScanBudgetError } from "./engine/scanner.js";
 import { PLACEHOLDER_LENGTHS, PLACEHOLDER_PREFIX, PLACEHOLDER_RE } from "./vault/placeholder.js";
-import type { Vault } from "./vault/vault.js";
+import { SENSITIVE_RULE, type SecretRecord, type Vault } from "./vault/vault.js";
 
 export interface RedactResult {
   text: string;
@@ -426,7 +427,6 @@ export function redactTextWindowed(text: string, vault: Vault, source: string, c
 // (`path:`, `path:12:`, `12:`, `     1\t`, `     1→`, `00001| `): it is read
 // after that prefix. Restore still works: the placeholders are the vault's.
 
-const SENSITIVE_RULE = "sensitive-file";
 /** What replaces the rest of a sensitive output that could not be masked in time (or held too many values). */
 export const SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
 /** Values masked in one text at most: past it, the rest is withheld (a sensitive file holds far fewer). */
@@ -802,6 +802,41 @@ export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY
   return { spans: out, stop: text.length };
 }
 
+// The values already masked in a sensitive file's text, by a rule or as known
+// ones: the vault notes whose they are, or one a rule found by its key
+// (`API_KEY=…`) would only be masked again next to such a key. Both what stands
+// behind each placeholder and the file's whole values around it, which a rule
+// may have cut otherwise (with its quotes, a URL's password only).
+function noteOrigin(text: string, vault: Vault, source: string, deadline: number): void {
+  if (!text.includes(PLACEHOLDER_PREFIX)) return;
+  try {
+    const lookup = vault.lookup();
+    const secrets = new Set<string>();
+    let room = text.length + RAW_GROWTH_MAX;
+    const raw = text.replace(PLACEHOLDER_RE, (match) => {
+      for (const hexLen of PLACEHOLDER_LENGTHS) {
+        // Hex digits right after a short placeholder are the text's own.
+        const placeholder = match.slice(0, PLACEHOLDER_PREFIX.length + hexLen);
+        const secret = lookup(placeholder);
+        if (secret === undefined) continue;
+        if (!QUOTED.test(secret)) secrets.add(secret);
+        room -= secret.length;
+        return room > 0 ? secret + match.slice(placeholder.length) : match;
+      }
+      return match;
+    });
+    const items: SecretRecord[] = [...secrets].map((secret) => ({ secret, ruleId: SENSITIVE_RULE, source }));
+    for (const s of sensitiveSpans(raw, deadline).spans)
+      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...(s.alone ? { alone: true } : {}) });
+    vault.noteSensitive(items.filter(({ secret }) => !secret.includes(PLACEHOLDER_PREFIX)));
+  } catch {
+    // It is masked here all the same.
+  }
+}
+const QUOTED = /^(["'`])[\s\S]*\1$/;
+/** How much longer than the text its values may make it: a placeholder repeated over and over may stand for a long one. */
+const RAW_GROWTH_MAX = 4 * 1024 * 1024;
+
 /**
  * Sensitive-mode masking of text the rules have already redacted: every
  * value left in it goes to the vault. A value that already is a placeholder
@@ -812,6 +847,7 @@ export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY
 export function maskSensitiveValues(text: string, vault: Vault, source: string, deadline = Number.POSITIVE_INFINITY): string | undefined {
   if (isBinaryText(text)) return undefined;
   const { spans, stop } = sensitiveSpans(text, deadline);
+  noteOrigin(text.slice(0, stop), vault, source, deadline);
   const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
   if (spans.length === 0) return text.slice(0, stop) + tail;
   const placeholders = vault.recordSecrets(
@@ -848,7 +884,8 @@ export function maskSensitiveText(text: string, vault: Vault, source: string, cf
 // placeholder it already has, before the rules run. Two kinds:
 //   - a value whose placeholder was restored into a tool's input (a Write, an
 //     Edit), whatever masked it: the file now holds it (`Wintergreen`);
-//   - a value sensitive mode masked (a copy of the file, a `cp`), when it
+//   - a value of a sensitive file, whether sensitive mode or a rule masked it
+//     there (a copy of the file, a `cp`, a program that logs it), when it
 //     looks like a secret: a letter and a digit or a symbol (`hunter2prod`,
 //     `p@ss!word`), not a dashed name (`gpt-4o-mini`).
 // Never ordinary text, which would be masked everywhere: a short value, a
@@ -953,8 +990,12 @@ export function aloneScope(secret: string): "text" | "line" {
 }
 const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
 
-/** The values worth looking for in any output (see above); none when the vault cannot be read. */
-export function knownSensitiveValues(vault: Vault): KnownValue[] {
+/**
+ * The values worth looking for in any output (see above); none when the vault
+ * cannot be read. One a rule named is left out once the user allowed it
+ * (`secretgate allow`), as that rule leaves it.
+ */
+export function knownSensitiveValues(vault: Vault, allowlist?: UserAllowlist): KnownValue[] {
   let entries: ReturnType<Vault["entries"]>;
   try {
     entries = vault.entries();
@@ -962,7 +1003,11 @@ export function knownSensitiveValues(vault: Vault): KnownValue[] {
     return [];
   }
   return entries
-    .filter((e) => (e.restored ? restoredWorthy(e.secret) : e.ruleId === SENSITIVE_RULE && sensitiveWorthy(e.secret)))
+    .filter(
+      (e) =>
+        (e.restored && restoredWorthy(e.secret)) ||
+        (e.sensitive && sensitiveWorthy(e.secret) && (e.ruleId === SENSITIVE_RULE || !isAllowedValue(e.secret, allowlist))),
+    )
     .map(({ secret, placeholder }) => ({ secret, placeholder }))
     .sort((a, b) => b.secret.length - a.secret.length)
     .slice(0, KNOWN_VALUES_MAX);
