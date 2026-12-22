@@ -552,12 +552,21 @@ describe("a sensitive file copied to another name", () => {
 
   it("a word followed by numbers of a read .env is a password, not a name, in later outputs", async () => {
     await pre("Read", { file_path: join(proj, ".env") }, "n0");
-    const passwords = ["blue-12-34-56", "tiger-07-12-2024", "anna-2024-05-12", "nas-10-20-30-40"];
+    const passwords = [
+      "blue-12-34-56",
+      "tiger-07-12-2024",
+      "anna-2024-05-12",
+      "nas-10-20-30-40",
+      "tiger-maple-2020-11-01",
+      "horse-key-2025-06-06",
+      "maple-v2-20200125",
+      "river.admin-2023-01-01",
+    ];
     const env = passwords.map((p, i) => `DB_PASSWORD_${i}=${p}\n`).join("");
     await post(
       "Read",
       { file_path: join(proj, ".env") },
-      { type: "text", file: { filePath: join(proj, ".env"), content: env, numLines: 4, startLine: 1, totalLines: 4 } },
+      { type: "text", file: { filePath: join(proj, ".env"), content: env, numLines: 8, startLine: 1, totalLines: 8 } },
       "n0",
     );
     for (const p of passwords)

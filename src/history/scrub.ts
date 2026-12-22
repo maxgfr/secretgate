@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { ScanBudgetError } from "../engine/scanner.js";
 import { writeFileAtomic } from "../fs-atomic.js";
-import { RedactionUnsettledError, redactText, searchedEverywhere } from "../redact.js";
+import { aloneScope, RedactionUnsettledError, redactText, searchedEverywhere } from "../redact.js";
 import { PLACEHOLDER_LENGTHS, PLACEHOLDER_PREFIX, placeholderFor } from "../vault/placeholder.js";
 import { defaultVaultHome, type SecretRecord, type Vault } from "../vault/vault.js";
 
@@ -73,7 +73,9 @@ import { defaultVaultHome, type SecretRecord, type Vault } from "../vault/vault.
 // transcript is made of (`"type":"assistant"`, `"sessionId"`, `"cwd"`). Such a
 // value (see searchedEverywhere) is masked only where a longer text assigns it
 // (`NODE_ENV=production`, a raw copy of the file), and in the record where
-// detection finds it: never as a key nor as a whole string value.
+// detection finds it: never as a key nor as a whole string value. One that
+// stood alone on a line of the file (a file that is just a password) is
+// masked in a record's texts too (see aloneScope and standsAlone).
 //
 // The work is a sequence of small steps. The background process runs them
 // back to back; OpenCode's in-process fallback runs them in slices of a few
@@ -323,11 +325,11 @@ function* prefixHashes(buf: Buffer, a: number, b: number): Steps<[string, string
   return a <= b ? [first, second] : [second, first];
 }
 
-const vaultHashOf = (entries: ReadonlyArray<Pick<KnownValue, "placeholder" | "assignedOnly">>, count: number): string =>
+const vaultHashOf = (entries: ReadonlyArray<Pick<KnownValue, "placeholder" | "assignedOnly" | "alone">>, count: number): string =>
   hashOf(
     entries
       .slice(0, count)
-      .map((e) => (e.assignedOnly ? `${e.placeholder} assigned` : e.placeholder))
+      .map((e) => (e.assignedOnly ? `${e.placeholder} assigned${e.alone ? ` ${e.alone}` : ""}` : e.placeholder))
       .join("\n"),
   );
 
@@ -343,10 +345,16 @@ export interface KnownValue {
   secret: string;
   /** ordinary text of a sensitive file: masked only as an assignment's value (see assigned) */
   assignedOnly?: boolean;
+  /** with assignedOnly: it stood alone on a line of the file, and is masked in texts too (see standsAlone) */
+  alone?: "text" | "line";
 }
 
 const knownValues = (vault: Vault): KnownValue[] =>
-  vault.entries().map((e) => ({ placeholder: e.placeholder, secret: e.secret, ...(searchedEverywhere(e) ? {} : { assignedOnly: true }) }));
+  vault.entries().map((e) => ({
+    placeholder: e.placeholder,
+    secret: e.secret,
+    ...(searchedEverywhere(e) ? {} : { assignedOnly: true, ...(e.alone ? { alone: aloneScope(e.secret) } : {}) }),
+  }));
 
 // A dry run records nothing: what detection finds is kept in memory.
 class DryVault {
@@ -1418,8 +1426,8 @@ function* maskOpen(file: Opened, all: KnownValue[], opts: ScrubOptions): Steps<F
 function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly KnownValue[], opts: ScrubOptions, deadline: number | undefined): Steps<number> {
   const { buf } = file;
   const size = buf.length;
-  const needles = [...new Map(values.map((v) => [v.secret, !!v.assignedOnly]))]
-    .map(([s, assignedOnly]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly }))
+  const needles = [...new Map(values.map((v) => [v.secret, v]))]
+    .map(([s, { assignedOnly, alone }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone }))
     .filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
   // How far past its start a match can run, in raw bytes (every byte \u-escaped).
@@ -1433,13 +1441,16 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences: Occurrence[] = [];
-    for (const { bytes: needle, assignedOnly } of needles) {
+    for (const { bytes: needle, assignedOnly, alone } of needles) {
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);
         const e = decoded.mapEnd(at + needle.length);
         if (insidePlaceholder(buf, s, e) || !(yield* allows(lines, s, e))) continue;
-        if (assignedOnly && !assigned(buf, yield* lines.at(s), s, e)) continue;
+        if (assignedOnly) {
+          const line = yield* lines.at(s);
+          if (!assigned(buf, line, s, e) && !(alone && standsAlone(buf, line, s, e, alone))) continue;
+        }
         occurrences.push({ start: s, end: e });
       }
       yield;
@@ -1463,6 +1474,36 @@ function assigned(buf: Buffer, line: LineShape, start: number, end: number): boo
   );
 }
 const ASSIGN_REACH = 16;
+
+// Keys whose string is what a tool printed or a person wrote, never a word of
+// the record's own (`type`, `role`, `cwd`, `model`).
+const TEXT_KEYS = new Set("content text stdout stderr output aggregated_output formatted_output result prompt display input message lastPrompt".split(" "));
+// What a tool puts before a line of a file: `     1\t`, `1→`, `00001| `, `path:12:`.
+const LINE_PREFIX = /^(?:[^\s:"]{1,200}:)?[ ]*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|[ ]?|[ ]{1,2}))?[ ]*$/;
+const PREFIX_REACH = 256;
+
+// Does [start, end), ordinary text that was a sensitive file's whole line,
+// stand in a text of the record: as a word of it (`text`), or alone on a line
+// (`line`, after a line number or not)? A string it fills counts only under a
+// key that holds text (TEXT_KEYS).
+function standsAlone(buf: Buffer, line: LineShape, start: number, end: number, scope: "text" | "line"): boolean {
+  const literal = literalAt(line, start, end);
+  const [from, to] = literal ?? [line.start, line.end];
+  if (literal) {
+    if (isKey(buf, to, line.end)) return false;
+    if (start === from && end === to) {
+      const key = /"([A-Za-z_]+)"\s*:\s*"$/.exec(buf.toString("latin1", Math.max(line.start, from - 64), from))?.[1];
+      return key !== undefined && TEXT_KEYS.has(key);
+    }
+  }
+  const lead = Math.max(from, start - PREFIX_REACH);
+  const before = buf.toString("utf8", lead, start);
+  const after = buf.toString("utf8", end, Math.min(to, end + 8));
+  if (scope === "text") return /(?:^|[^A-Za-z0-9_]|\\[nrtbf])$/.test(before) && !/^[A-Za-z0-9_]/.test(after);
+  const nl = literal ? before.lastIndexOf("\\n") : -1;
+  if (nl === -1 && lead > from) return false;
+  return LINE_PREFIX.test(nl === -1 ? before : before.slice(nl + 2)) && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
+}
 
 // Is the complete string literal closing at `close` a key (a `:` follows)?
 function isKey(buf: Buffer, close: number, lineEnd: number): boolean {

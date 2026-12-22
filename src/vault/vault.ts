@@ -20,6 +20,8 @@ export interface VaultEntry {
   sources: string[];
   /** its placeholder was restored into a tool's input (a file the agent wrote) */
   restored?: boolean;
+  /** it stood alone on a line of a sensitive file, without a key */
+  alone?: boolean;
 }
 
 export interface VaultListing {
@@ -39,6 +41,8 @@ export interface SecretRecord {
   secret: string;
   ruleId: string;
   source: string;
+  /** see VaultEntry.alone */
+  alone?: boolean;
 }
 
 export function defaultVaultHome(): string {
@@ -214,7 +218,7 @@ export class Vault {
       const salt = this.salt();
       const { file, corrupt, legacy } = this.read();
       let dirty = Boolean(legacy);
-      const placeholders = items.map(({ secret, ruleId, source }) => {
+      const placeholders = items.map(({ secret, ruleId, source, alone }) => {
         // Collision handling: lengthen the placeholder until it's free or ours.
         let placeholder = "";
         for (const hexLen of [12, 16]) {
@@ -228,8 +232,12 @@ export class Vault {
             entry.sources.push(source);
             dirty = true;
           }
+          if (alone && entry.alone !== true) {
+            entry.alone = true;
+            dirty = true;
+          }
         } else {
-          file.entries[placeholder] = { secret, ruleId, firstSeen: new Date().toISOString(), sources: [source] };
+          file.entries[placeholder] = { secret, ruleId, firstSeen: new Date().toISOString(), sources: [source], ...(alone ? { alone: true } : {}) };
           dirty = true;
         }
         return placeholder;
@@ -267,13 +275,14 @@ export class Vault {
       .map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
   }
 
-  /** Every recorded value with its rule and whether it was ever restored, from ONE read and without the lock. */
-  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean }> {
+  /** Every recorded value with its rule, whether it was ever restored and whether it stood alone, from ONE read and without the lock. */
+  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean; alone: boolean }> {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
       placeholder,
       secret: e.secret,
       ruleId: e.ruleId,
       restored: e.restored === true,
+      alone: e.alone === true,
     }));
   }
 

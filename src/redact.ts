@@ -437,6 +437,8 @@ const DEADLINE_EVERY = 256;
 interface Span {
   start: number;
   end: number;
+  /** all there is on its line: no key, no comment (a file that is just a password) */
+  alone?: boolean;
 }
 
 // An assignment: its key (group 1) and its value (group 2).
@@ -686,7 +688,9 @@ function lineSpans(line: string, state: LineState): Span[] {
   const grep = GREP_PREFIX.exec(line);
   if (grep && grep[0].length < line.length) {
     const rest = understood(line.slice(grep[0].length), state);
-    return rest ? rest.map((s) => ({ start: s.start + grep[0].length, end: s.end + grep[0].length })) : body(grep[0].length);
+    return rest
+      ? rest.map((s) => ({ start: s.start + grep[0].length, end: s.end + grep[0].length }))
+      : body(grep[0].length).map((s) => ({ ...s, alone: true }));
   }
   const direct = understood(line, state);
   if (direct) return direct;
@@ -697,7 +701,7 @@ function lineSpans(line: string, state: LineState): Span[] {
     if (rest) return rest.map((s) => ({ start: s.start + m[0].length, end: s.end + m[0].length }));
   }
   // Not understood: masked whole, after what grep or cat -n put before it.
-  return body(VISIBLE_PREFIX.exec(line)![0].length);
+  return body(VISIBLE_PREFIX.exec(line)![0].length).map((s) => ({ ...s, alone: true }));
 }
 
 // PEM blocks, by index (a regex over a text full of BEGIN lines and no END would be quadratic).
@@ -792,7 +796,7 @@ export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY
       continue;
     }
     const line = lineAt(at, lineEnd);
-    for (const s of disjointSpans(line, lineSpans(line, state))) out.push({ start: at + s.start, end: at + s.end });
+    for (const s of disjointSpans(line, lineSpans(line, state))) out.push({ ...s, start: at + s.start, end: at + s.end });
     at = nl === -1 ? text.length : nl + 1;
   }
   return { spans: out, stop: text.length };
@@ -810,7 +814,9 @@ export function maskSensitiveValues(text: string, vault: Vault, source: string, 
   const { spans, stop } = sensitiveSpans(text, deadline);
   const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
   if (spans.length === 0) return text.slice(0, stop) + tail;
-  const placeholders = vault.recordSecrets(spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source })));
+  const placeholders = vault.recordSecrets(
+    spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...(s.alone ? { alone: true } : {}) })),
+  );
   const pieces: string[] = [];
   let at = 0;
   spans.forEach((s, i) => {
@@ -872,16 +878,24 @@ function wordy(piece: string): boolean {
   return words.length * 5 <= letters.length + 8 && words.every((w) => w.length <= 15 && !/[bcdfghjklmnpqrstvwxz]{5}/.test(w));
 }
 // Lowercase words joined by dashes or dots, half of them plain words (`gpt-4o-mini`, `claude-3-5-sonnet`; not a UUID).
-// The release date a model's name ends on is no part of that count
-// (`claude-opus-4-5-20251101`, `gpt-4o-2024-08-06`). Any other number is: a
-// word and numbers (`blue-12-34-56`) is a password more likely than a name.
+// One that ends on a date is a name for a dated model of a known family only
+// (MODEL: `claude-opus-4-5-20251101`, `gpt-4o-2024-08-06`), the date left out
+// of that count: other words and a date (`tiger-maple-2020-11-01`,
+// `rain-storm-20250606`), like words and numbers (`blue-12-34-56`), are a
+// password more likely than a name.
 const RELEASED = /-20\d\d(-?)(?:0[1-9]|1[0-2])\1(?:0[1-9]|[12]\d|3[01])$/;
-const dashedName = (v: string): boolean =>
-  [v, v.replace(RELEASED, "")].some((name) => {
-    if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)+$/.test(name)) return false;
-    const parts = name.split(/[-.]/);
-    return parts.every(wordy) && parts.filter((p) => /^[a-z]+$/.test(p)).length * 2 >= parts.length;
-  });
+// A family that dates its models, then its variants and versions, nothing else.
+const MODEL =
+  /^(?:claude|(?:chat)?gpt|o[1-9]|qwen\d?|deepseek|gemini|mistral|grok)(?:-(?:opus|sonnet|haiku|fable|instant|mini|nano|turbo|pro|plus|max|flash|lite|large|medium|small|preview|latest|chat|instruct|thinking|deep|research|search|api|codex|coder|audio|realtime|transcribe|diarize|tts|vision|image|vl|omni|[rv]?\d{1,3}(?:\.\d{1,2})?[a-z]?))*$/;
+const nameLike = (name: string): boolean => {
+  if (!/^[a-z0-9]+(?:[-.][a-z0-9]+)+$/.test(name)) return false;
+  const parts = name.split(/[-.]/);
+  return parts.every(wordy) && parts.filter((p) => /^[a-z]+$/.test(p)).length * 2 >= parts.length;
+};
+function dashedName(v: string): boolean {
+  const undated = v.length <= 64 ? v.replace(RELEASED, "") : v;
+  return nameLike(undated) && (undated === v || MODEL.test(undated));
+}
 const ordinary = (v: string): boolean =>
   v.length < 6 ||
   v.length > 512 ||
@@ -923,6 +937,19 @@ export function searchedEverywhere(e: { secret: string; ruleId: string; restored
   if (e.ruleId !== SENSITIVE_RULE || !plain(e.secret)) return true;
   // A capitalised word written back to a file was a password more likely than a word.
   return e.restored && /^[A-Z][a-z]+$/.test(e.secret);
+}
+
+/**
+ * Where the scrubber masks ordinary text (see searchedEverywhere) that stood
+ * alone on a line of a sensitive file, without a key: a file that is just a
+ * password is that line. "text": as a word of any text
+ * (`correct-horse-battery`, `dragonfly`). "line": only alone on a line again,
+ * for what a transcript is made of too: a path, an address, a date, a
+ * version, the name of an environment or a role.
+ */
+export function aloneScope(secret: string): "text" | "line" {
+  const words = /^[A-Za-z]+(?:[-_.][A-Za-z]+)*$/.test(secret);
+  return words && !LOADED_PLAIN.has(secret.toLowerCase()) && !/^(?:assistant|username|password)$/i.test(secret) ? "text" : "line";
 }
 const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
 

@@ -483,6 +483,22 @@ describe("ordinary values of a sensitive file", () => {
     expect(plain.filter(everywhere)).toEqual([]);
   });
 
+  // Only a known model family's name may end on a release date.
+  it("are not words and a date, unless they name a model", () => {
+    const passwords = [
+      ..."tiger-maple-2020-11-01 horse-key-2025-06-06 rain-5-anna-2023-05-12 maple-v2-20200125 river.admin-2023-01-01 anna-2024-05-12".split(" "),
+      ..."claude-maple-2024-05-12 gpt-anna-20240512 mini-claude-2024-05-12 claudette-2024-05-12 maple-gpt-4-2024-05-12".split(" "),
+    ];
+    const models = [
+      ..."claude-opus-4-5-20251101 claude-3-5-sonnet-20241022 gpt-4o-2024-08-06 gpt-4o-mini-2024-07-18 gpt-4.1-nano-2025-04-14".split(" "),
+      ..."gpt-4o-mini-search-preview-2025-03-11 o3-mini-2025-01-31 o3-deep-research-2025-06-26 qwen-plus-2025-01-25".split(" "),
+    ];
+    expect(passwords.filter((p) => !everywhere(p))).toEqual([]);
+    expect(models.filter(everywhere)).toEqual([]);
+    vault.recordSecrets([...passwords, ...models].map((secret) => ({ secret, ruleId: "sensitive-file", source: "test" })));
+    expect(new Set(knownSensitiveValues(vault).map((k) => k.secret))).toEqual(new Set(passwords));
+  });
+
   it("are never a key, whatever it starts with and wherever it stands", () => {
     let seed = 7;
     const pick = (n: number, set: string) =>

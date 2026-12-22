@@ -308,6 +308,43 @@ describe("ordinary values of a sensitive file", () => {
     expect(prose).toContain("the deployer signs in");
   });
 
+  // A file that is just a password: no key, so nothing assigns it in a raw copy either.
+  it("nor of a file that is a bare word, wherever a text shows it", () => {
+    maskSensitiveText("     1\u2192correct-horse-battery\n", vault, "test", {}, performance.now() + 5000);
+    maskSensitiveText("production\n/work/acme/storefront\n", vault, "test", {}, performance.now() + 5000);
+    const lines = [
+      record([{ type: "tool_result", content: "     1\u2192correct-horse-battery" }], { toolUseResult: { file: { content: "correct-horse-battery\n" } } }),
+      record("so it is correct-horse-battery, then\ncorrect-horse-battery", { slug: "correct-horse-battery" }),
+      record("the production build, in production/\nproduction\n     2\t/work/acme/storefront\n/work/acme/storefront/src"),
+      "plain text: correct-horse-battery\n",
+    ];
+    writeFileSync(file, lines.join(""));
+    scrubFile(file, vault, opts);
+    const got = read().split("\n");
+    const stars = "*".repeat("correct-horse-battery".length);
+    expect(JSON.parse(got[0]!)).toMatchObject({
+      type: "assistant",
+      cwd: PROJECT,
+      message: { role: "assistant", content: [{ content: `     1\u2192${stars}` }] },
+      toolUseResult: { file: { content: `${stars}\n` } },
+    });
+    expect(JSON.parse(got[1]!)).toMatchObject({ slug: "correct-horse-battery", message: { content: `so it is ${stars}, then\n${stars}` } });
+    // What a transcript is made of too goes on its own line only.
+    expect(JSON.parse(got[2]!)).toMatchObject({
+      cwd: PROJECT,
+      message: { content: "the production build, in production/\n**********\n     2\t*********************\n/work/acme/storefront/src" },
+    });
+    expect(got[3]).toBe(`plain text: ${stars}`);
+  });
+
+  it("masks a word recorded with its key once it is read alone, over the whole file again", () => {
+    writeFileSync(file, record("Wintergreen"));
+    expect(scrubFile(file, vault, opts).secrets).toBe(0);
+    maskSensitiveText("Wintergreen\n", vault, "test", {}, performance.now() + 5000);
+    expect(scrubFile(file, vault, opts).secrets).toBe(1);
+    expect(read()).not.toContain("Wintergreen");
+  });
+
   it("masks its secrets wherever they are", () => {
     writeFileSync(file, record([{ type: "text", text: `login refused for ${PASSWORD}` }]) + record(PASSWORD));
     expect(scrubFile(file, vault, opts).secrets).toBe(2);
