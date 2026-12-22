@@ -26207,7 +26207,7 @@ Commands:
 
 Options:
   --version   Print the version
-  --help      Print this help
+  --help      Print this help; after a command too, which is then not run
 
 Disabling: \`secretgate disable\` pauses the current agent run for ${DEFAULT_DISABLE_MINUTES} minutes and
 expires on its own. \`secretgate disable --session\` pauses it for the session's
@@ -26582,6 +26582,11 @@ async function cmdVault(args, io) {
     return 0;
   }
   if (args[0] === "clear") {
+    if (args.length > 1) {
+      io.stderr(`vault clear: unknown argument ${args[1]}
+`);
+      return 2;
+    }
     vault.clear();
     io.stdout("secretgate: vault cleared\n");
     return 0;
@@ -27955,6 +27960,12 @@ var commands = {
   hook: cmdHook,
   "__verify-opencode": cmdVerifyOpencode
 };
+function asksForHelp(command, args) {
+  if (command === "hook" || command === "shell-alias" || command.startsWith("__")) return false;
+  const end = args.indexOf("--");
+  const own = command === "run" ? args.slice(0, 1) : end < 0 ? args : args.slice(0, end);
+  return own.includes("--help") || own.includes("-h");
+}
 async function run(argv, io) {
   const [first, ...rest] = argv;
   if (first === "--version" || first === "-v") {
@@ -27976,6 +27987,10 @@ async function run(argv, io) {
 
 ${USAGE2}`);
     return 2;
+  }
+  if (asksForHelp(first, rest)) {
+    io.stdout(USAGE2);
+    return 0;
   }
   return command(rest, io);
 }

@@ -278,6 +278,53 @@ describe("secretgate allow + vault", () => {
   });
 });
 
+describe("asking for help", () => {
+  // `vault clear --help` emptied the vault, and `allow --help` allowed the text "--help".
+  it.each([
+    "vault clear --help",
+    "vault clear -h",
+    "vault --help",
+    "allow --help",
+    "allow --rule github-pat --help",
+    "disable --forever --help",
+    "uninstall --purge --yes --help",
+    "init --all --help",
+    "scrub-history --all --help",
+    "verifier on --help",
+    "run --help",
+  ])("prints the help and runs nothing: %s", async (line) => {
+    await run(["pipe"], capture(`t=${FAKE.githubPat}`).io);
+    const files = () => readdirSync(home, { recursive: true }).map(String).sort();
+    const before = files();
+    const vault = new Vault().list();
+    expect(vault).toHaveLength(1);
+    const r = capture();
+    expect(await run(line.split(" "), r.io)).toBe(0);
+    expect(r.text()).toMatch(/^secretgate /);
+    expect(r.errText()).toBe("");
+    expect(files()).toEqual(before);
+    expect(new Vault().list()).toEqual(vault);
+  });
+
+  it("leaves the arguments of a wrapped command, and what follows --, alone", async () => {
+    const wrapped = capture();
+    expect(await run(["run", "node", "-e", "process.exit(process.argv.includes('--help') ? 7 : 8)", "x", "--help"], wrapped.io)).toBe(7);
+    const file = join(work, "a.txt");
+    writeFileSync(file, "nothing here\n");
+    const scan = capture();
+    await run(["scan", file, "--", "--help"], scan.io);
+    expect(scan.text()).not.toMatch(/Usage/i);
+  });
+
+  it("vault clear refuses an argument it does not know, and keeps the vault", async () => {
+    await run(["pipe"], capture(`t=${FAKE.githubPat}`).io);
+    const r = capture();
+    expect(await run(["vault", "clear", "--dry-run"], r.io)).toBe(2);
+    expect(r.errText()).toContain("--dry-run");
+    expect(new Vault().list()).toHaveLength(1);
+  });
+});
+
 describe("secretgate disable + enable", () => {
   const origCwd = process.cwd();
 

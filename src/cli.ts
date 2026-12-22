@@ -130,7 +130,7 @@ Commands:
 
 Options:
   --version   Print the version
-  --help      Print this help
+  --help      Print this help; after a command too, which is then not run
 
 Disabling: \`secretgate disable\` pauses the current agent run for ${DEFAULT_DISABLE_MINUTES} minutes and
 expires on its own. \`secretgate disable --session\` pauses it for the session's
@@ -550,6 +550,11 @@ async function cmdVault(args: string[], io: Io): Promise<number> {
     return 0;
   }
   if (args[0] === "clear") {
+    // It cannot be undone: an argument it does not know is not ignored.
+    if (args.length > 1) {
+      io.stderr(`vault clear: unknown argument ${args[1]}\n`);
+      return 2;
+    }
     vault.clear();
     io.stdout("secretgate: vault cleared\n");
     return 0;
@@ -2170,6 +2175,16 @@ const commands: Record<string, Command> = {
   "__verify-opencode": cmdVerifyOpencode,
 };
 
+/** `--help` anywhere among a command's own arguments: the command must not run. */
+function asksForHelp(command: string, args: string[]): boolean {
+  // Called by the hooks and the shell wrappers, with arguments that are not the user's.
+  if (command === "hook" || command === "shell-alias" || command.startsWith("__")) return false;
+  const end = args.indexOf("--");
+  // After its own options, `run` passes everything on to the agent.
+  const own = command === "run" ? args.slice(0, 1) : end < 0 ? args : args.slice(0, end);
+  return own.includes("--help") || own.includes("-h");
+}
+
 export async function run(argv: string[], io: Io): Promise<number> {
   const [first, ...rest] = argv;
   if (first === "--version" || first === "-v") {
@@ -2188,6 +2203,10 @@ export async function run(argv: string[], io: Io): Promise<number> {
   if (!command) {
     io.stderr(`Unknown command: ${first}\n\n${USAGE}`);
     return 2;
+  }
+  if (asksForHelp(first, rest)) {
+    io.stdout(USAGE);
+    return 0;
   }
   return command(rest, io);
 }
