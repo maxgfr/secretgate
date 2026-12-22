@@ -4145,7 +4145,9 @@ function loadUserAllowlist(home = defaultVaultHome()) {
 }
 function loadConfig(cwd) {
   const home = defaultVaultHome();
-  const baseRead = readJsonFile(join4(home, "config.json"));
+  const configFile = join4(home, "config.json");
+  const baseRead = readJsonFile(configFile);
+  const userError = baseRead.ok || baseRead.missing ? void 0 : { file: configFile, message: baseRead.message };
   const base2 = baseRead.ok && baseRead.value && typeof baseRead.value === "object" ? baseRead.value : {};
   const merged = loadUserAllowlist(home);
   const forScan = { sha256: [...merged.sha256], rules: [...merged.rules], paths: [...merged.paths] };
@@ -4188,7 +4190,8 @@ function loadConfig(cwd) {
     scanAllowlist: forScan,
     untrusted,
     scopes,
-    ...error ? { error } : {}
+    ...error ? { error } : {},
+    ...userError ? { userError } : {}
   };
 }
 function trustPath() {
@@ -21695,6 +21698,8 @@ function failClosed(event, input, blockFallback = false, opts = {}) {
       return blockFallback ? PASS : DEFER;
     case "post-tool-use":
       return withholdOutput(FAIL_REASON, input);
+    case "pre-skill-shell-command":
+      return blockedSkillCommand("secretgate could not check this command, and nothing can mask what a skill's own command prints.");
     case "post-tool-batch":
       return { stdout: JSON.stringify({ systemMessage: `${FAIL_REASON} \u2014 the results of this batch were not checked` }), exit: 0 };
     default:
@@ -22192,13 +22197,19 @@ function partialOutputNotice(input, call2, cfg, cwd) {
 }
 function preSkillCommand(input, cfg, disabled) {
   const command = str2(input.tool_input?.command);
-  if (!cfg.blockSkillCommands || command === void 0 || !printsGuarded(command, cfg, str2(input.cwd) ?? process.cwd(), disabled)) return PASS;
+  if (!cfg.blockSkillCommands && !cfg.userError) return PASS;
+  if (command === void 0 || !printsGuarded(command, cfg, str2(input.cwd) ?? process.cwd(), disabled)) return PASS;
+  return blockedSkillCommand(
+    "secretgate: this command reads a sensitive file or one outside the project scope, and nothing can mask what a skill's own command prints."
+  );
+}
+function blockedSkillCommand(why) {
   return {
     stdout: JSON.stringify({
       hookSpecificOutput: {
         hookEventName: "PreSkillShellCommand",
         permissionDecision: "deny",
-        permissionDecisionReason: "secretgate: this command reads a sensitive file or one outside the project scope, and nothing can mask what a skill's own command prints. Run it as a tool call if its output is needed: that is masked."
+        permissionDecisionReason: `${why} Run it as a tool call if its output is needed: that is masked.`
       }
     }),
     exit: 0
@@ -27132,6 +27143,10 @@ function batchHookAbsence(version2) {
   const known = claudeCodeVersionOf(version2);
   return known ? `Claude Code ${known.join(".")} ignores a whole settings file that names a hook event it does not know (fixed in ${BATCH_HOOK_MIN_VERSION}): upgrade Claude Code, then re-run \`secretgate init\`` : `Claude Code's version could not be found (no \`claude\` on PATH outside this project whose npm package or \`claude --version\` names it), and before ${BATCH_HOOK_MIN_VERSION} it ignores a whole settings file that names a hook event it does not know: re-run \`secretgate init\` where \`claude\` runs, or set SECRETGATE_CLAUDE_CODE_VERSION`;
 }
+function reportUserConfig(cfg, io) {
+  if (cfg.userError) io.stdout(`config    !! ${cfg.userError.file} is ${cfg.userError.message}: none of its options applies until it is fixed
+`);
+}
 var NO_SKILL_HOOK = `blockSkillCommands is on, but this Claude Code does not ask a hook before a skill's own commands (from ${SKILL_HOOK_MIN_VERSION} on): none is blocked`;
 function reportSkills(cfg, blocked, io) {
   const skills = leakingSkills(process.cwd(), cfg);
@@ -27145,6 +27160,7 @@ function reportSkills(cfg, blocked, io) {
   );
 }
 function installForAgents(flags, io) {
+  reportUserConfig(loadConfig(), io);
   const outcome = { installed: { claudeCode: false, codex: false, opencode: false }, errors: [] };
   const attempt = (name, fn) => {
     try {
@@ -27166,7 +27182,8 @@ function installForAgents(flags, io) {
       }
       mkdirSync17(dirname19(settingsPath), { recursive: true });
       const claudeVersion = claudeCodeVersion();
-      const skillCommands = loadConfig().blockSkillCommands;
+      const { blockSkillCommands, userError } = loadConfig();
+      const skillCommands = blockSkillCommands || userError !== void 0 && claudeCodeSkillHookWired(readJsonSafe(settingsPath));
       const r = installClaudeCode({ settingsPath, command: installedCliCommand(), claudeVersion, skillCommands });
       io.stdout(`claude-code: ${r.changed ? "wired" : "already up to date"} (${r.path})
 `);
@@ -28042,6 +28059,7 @@ async function cmdStatus(args, io) {
     "claude-code note: the output of a Bash call that reads a sensitive file or a path out of the scope, and of a Monitor command, is masked in its own shell (`secretgate mask-stream`) in bypassPermissions mode only (Codex: approval policy `never`), and only when no deny/ask rule secretgate can see could match what the wrapper runs, so rewriting it changes no permission outcome; elsewhere every call runs as it is, the output of a successful one masked (every value, for a sensitive file) or withheld (out of the scope), and a FAILED call that prints a secret or reads a sensitive file is reported, the turn goes on, and the transcript is masked afterwards.\n"
   );
   const cfg = loadConfig(process.cwd());
+  reportUserConfig(cfg, io);
   if (cfg.error) io.stdout(`project   !! ${cfg.error.file} is invalid (${cfg.error.message}) \u2014 tool output is masked as sensitive until it is fixed
 `);
   for (const s of cfg.scopes)

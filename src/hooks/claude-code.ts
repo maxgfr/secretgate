@@ -372,6 +372,8 @@ export function failClosed(event: string, input?: Record<string, any>, blockFall
       return blockFallback ? PASS : DEFER;
     case "post-tool-use":
       return withholdOutput(FAIL_REASON, input);
+    case "pre-skill-shell-command":
+      return blockedSkillCommand("secretgate could not check this command, and nothing can mask what a skill's own command prints.");
     case "post-tool-batch":
       return { stdout: JSON.stringify({ systemMessage: `${FAIL_REASON} — the results of this batch were not checked` }), exit: 0 };
     default:
@@ -1068,17 +1070,24 @@ function partialOutputNotice(input: Record<string, any>, call: NormalizedToolCal
 
 // A command a skill runs as it loads. What it prints goes to the model
 // through no hook, and it can only be blocked: the skill then loads without
-// it. Off unless the user asked for it (`blockSkillCommands`).
+// it. Off unless the user asked for it (`blockSkillCommands`): the hook is
+// wired only then, so a configuration that no longer reads leaves it on.
 function preSkillCommand(input: Record<string, any>, cfg: SecretgateConfig, disabled: boolean): HookResult {
   const command = str(input.tool_input?.command);
-  if (!cfg.blockSkillCommands || command === undefined || !printsGuarded(command, cfg, str(input.cwd) ?? process.cwd(), disabled)) return PASS;
+  if (!cfg.blockSkillCommands && !cfg.userError) return PASS;
+  if (command === undefined || !printsGuarded(command, cfg, str(input.cwd) ?? process.cwd(), disabled)) return PASS;
+  return blockedSkillCommand(
+    "secretgate: this command reads a sensitive file or one outside the project scope, and nothing can mask what a skill's own command prints.",
+  );
+}
+
+function blockedSkillCommand(why: string): HookResult {
   return {
     stdout: JSON.stringify({
       hookSpecificOutput: {
         hookEventName: "PreSkillShellCommand",
         permissionDecision: "deny",
-        permissionDecisionReason:
-          "secretgate: this command reads a sensitive file or one outside the project scope, and nothing can mask what a skill's own command prints. Run it as a tool call if its output is needed: that is masked.",
+        permissionDecisionReason: `${why} Run it as a tool call if its output is needed: that is masked.`,
       },
     }),
     exit: 0,

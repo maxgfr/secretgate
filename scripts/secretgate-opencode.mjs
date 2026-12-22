@@ -3520,7 +3520,9 @@ function loadUserAllowlist(home = defaultVaultHome()) {
 }
 function loadConfig(cwd) {
   const home = defaultVaultHome();
-  const baseRead = readJsonFile(join4(home, "config.json"));
+  const configFile = join4(home, "config.json");
+  const baseRead = readJsonFile(configFile);
+  const userError = baseRead.ok || baseRead.missing ? void 0 : { file: configFile, message: baseRead.message };
   const base = baseRead.ok && baseRead.value && typeof baseRead.value === "object" ? baseRead.value : {};
   const merged = loadUserAllowlist(home);
   const forScan = { sha256: [...merged.sha256], rules: [...merged.rules], paths: [...merged.paths] };
@@ -3563,7 +3565,8 @@ function loadConfig(cwd) {
     scanAllowlist: forScan,
     untrusted,
     scopes,
-    ...error ? { error } : {}
+    ...error ? { error } : {},
+    ...userError ? { userError } : {}
   };
 }
 function trustPath() {

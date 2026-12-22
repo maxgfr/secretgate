@@ -1050,6 +1050,11 @@ function batchHookAbsence(version: string | undefined): string {
     : `Claude Code's version could not be found (no \`claude\` on PATH outside this project whose npm package or \`claude --version\` names it), and before ${BATCH_HOOK_MIN_VERSION} it ignores a whole settings file that names a hook event it does not know: re-run \`secretgate init\` where \`claude\` runs, or set SECRETGATE_CLAUDE_CODE_VERSION`;
 }
 
+// One comma too few, and every option the user set is silently not there.
+function reportUserConfig(cfg: SecretgateConfig, io: Io): void {
+  if (cfg.userError) io.stdout(`config    !! ${cfg.userError.file} is ${cfg.userError.message}: none of its options applies until it is fixed\n`);
+}
+
 const NO_SKILL_HOOK = `blockSkillCommands is on, but this Claude Code does not ask a hook before a skill's own commands (from ${SKILL_HOOK_MIN_VERSION} on): none is blocked`;
 
 // The repository's skills whose own commands read what secretgate guards
@@ -1070,6 +1075,7 @@ function reportSkills(cfg: SecretgateConfig, blocked: boolean, io: Io): void {
 // plugin bundle is missing, or its config is corrupt) must not abort the others
 // or the self-test. Errors are collected and reported, never thrown out.
 function installForAgents(flags: AgentFlags, io: Io): InstallOutcome {
+  reportUserConfig(loadConfig(), io);
   const outcome: InstallOutcome = { installed: { claudeCode: false, codex: false, opencode: false }, errors: [] };
   const attempt = (name: string, fn: () => void): boolean => {
     try {
@@ -1091,7 +1097,9 @@ function installForAgents(flags: AgentFlags, io: Io): InstallOutcome {
       }
       mkdirSync(dirname(settingsPath), { recursive: true });
       const claudeVersion = claudeCodeVersion();
-      const skillCommands = loadConfig().blockSkillCommands;
+      const { blockSkillCommands, userError } = loadConfig();
+      // An option that cannot be read is not one switched off: the hook stays where it is.
+      const skillCommands = blockSkillCommands || (userError !== undefined && claudeCodeSkillHookWired(readJsonSafe(settingsPath)));
       const r = installClaudeCode({ settingsPath, command: installedCliCommand(), claudeVersion, skillCommands });
       io.stdout(`claude-code: ${r.changed ? "wired" : "already up to date"} (${r.path})\n`);
       if (!claudeCodeTakesBatchHook(claudeVersion))
@@ -2075,6 +2083,7 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
 
   // project policy (one read, also used for the engines line below)
   const cfg = loadConfig(process.cwd());
+  reportUserConfig(cfg, io);
   if (cfg.error) io.stdout(`project   !! ${cfg.error.file} is invalid (${cfg.error.message}) — tool output is masked as sensitive until it is fixed\n`);
   for (const s of cfg.scopes)
     io.stdout(

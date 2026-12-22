@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -119,6 +119,14 @@ describe("a command a skill runs as it loads", () => {
     expect(await ask(`cat ${join(root, "other")}/notes.txt`)).toMatchObject({ permissionDecision: "deny" });
   });
 
+  it("is blocked too when secretgate cannot read its configuration or the event: the hook is there because the user asked", async () => {
+    writeFileSync(join(process.env.SECRETGATE_HOME!, "config.json"), '{ "restoreBash": false "blockSkillCommands": true }');
+    expect(await ask("cat .env")).toMatchObject({ permissionDecision: "deny" });
+    expect(await ask("git status")).toBeUndefined();
+    const r = await handleClaudeCode("pre-skill-shell-command", "{ cut");
+    expect(JSON.parse(r.stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreSkillShellCommand", permissionDecision: "deny" });
+  });
+
   it("is what `status` and `init` tell of a repository's skills, and whether they are blocked", async () => {
     process.env.HOME = home;
     delete process.env.CLAUDE_CONFIG_DIR;
@@ -140,6 +148,14 @@ describe("a command a skill runs as it loads", () => {
     const status = await say("status");
     expect(status).toContain("skills    blocked");
     expect(status).not.toContain("its hook is not installed");
+    // An option that cannot be read: said, and the hook is not taken out.
+    writeFileSync(join(process.env.SECRETGATE_HOME!, "config.json"), '{ "restoreBash": false "blockSkillCommands": true }');
+    expect(await say("install", "--claude-code")).toContain("config.json is not valid JSON");
+    const settings = JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8"));
+    expect(settings.hooks.PreSkillShellCommand).toHaveLength(1);
+    expect(await say("status")).toContain("config.json is not valid JSON");
+    turnOn();
+    expect(await say("status")).not.toContain("not valid JSON");
     process.env.SECRETGATE_CLAUDE_CODE_VERSION = "2.1.300 (Claude Code)";
     expect(await say("install", "--claude-code")).toContain("does not ask a hook before a skill's own commands");
   });

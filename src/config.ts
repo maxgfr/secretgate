@@ -57,6 +57,8 @@ export interface SecretgateConfig {
   scopes: ScopeConfig[];
   /** A project `.secretgate.json` that could not be used — tool calls fail closed. */
   error?: { file: string; message: string };
+  /** The user's own config.json when it is not valid JSON: every option in it is off, or at its default. */
+  userError?: { file: string; message: string };
   /** The experimental verifier (global config only: off by default, see docs/verifier.md). */
   verifier: VerifierConfig;
 }
@@ -169,7 +171,9 @@ export function loadUserAllowlist(home = defaultVaultHome()): Required<UserAllow
 
 export function loadConfig(cwd?: string): SecretgateConfig {
   const home = defaultVaultHome();
-  const baseRead = readJsonFile(join(home, "config.json"));
+  const configFile = join(home, "config.json");
+  const baseRead = readJsonFile(configFile);
+  const userError = baseRead.ok || baseRead.missing ? undefined : { file: configFile, message: baseRead.message };
   const base = (baseRead.ok && baseRead.value && typeof baseRead.value === "object" ? baseRead.value : {}) as Record<string, unknown>;
 
   const merged = loadUserAllowlist(home);
@@ -222,6 +226,7 @@ export function loadConfig(cwd?: string): SecretgateConfig {
     untrusted,
     scopes,
     ...(error ? { error } : {}),
+    ...(userError ? { userError } : {}),
   };
 }
 
