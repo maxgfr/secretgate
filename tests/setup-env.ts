@@ -14,6 +14,9 @@ const home = mkdtempSync(join(cache, "secretgate-test-home-"));
 process.env.HOME = home;
 process.env.CLAUDE_CONFIG_DIR = join(home, ".claude");
 process.env.CODEX_HOME = join(home, ".codex");
+// CI runners export it; unset, OpenCode's configuration is under HOME, which some tests replace.
+delete process.env.XDG_CONFIG_HOME;
+delete process.env.OPENCODE_CONFIG_DIR;
 process.env.XDG_STATE_HOME = join(home, ".local", "state");
 process.env.XDG_DATA_HOME = join(home, ".local", "share");
 // No hook starts a detached scrubber that could outlive its test's directory;
