@@ -160,7 +160,22 @@ function matchTokens(tokens: GlobToken[], path: string): boolean {
 
 // Tokenized globs, keyed by flags + pattern: a hook checks the same few globs
 // against every path of every tool call.
-const GLOB_CACHE = new Map<string, GlobToken[][]>();
+const GLOB_CACHE = new Map<string, Array<{ tokens: GlobToken[]; texts: string[] }>>();
+
+// The runs of plain characters in a glob. A path that lacks one cannot match:
+// said without filling the table, for the many paths that are nothing like it.
+function plainTexts(tokens: readonly GlobToken[]): string[] {
+  const out: string[] = [];
+  let run = "";
+  for (const token of tokens) {
+    if (token.t === "lit") run += token.c;
+    else if (run !== "") {
+      out.push(run);
+      run = "";
+    }
+  }
+  return run === "" ? out : [...out, run];
+}
 
 // Minimal glob matcher for path allowlists: `**` crosses directories, `*`
 // stays within one segment, `?` matches one character, `{a,b}` is an
@@ -176,12 +191,15 @@ export function pathMatchesGlob(path: string, glob: string, caseInsensitive = fa
     const expanded = expandBraces(caseInsensitive ? glob.toLowerCase() : glob)
       .slice(0, 64)
       .flatMap((g) => (g.endsWith("/**") ? [g, g.slice(0, -3)] : [g]));
-    alternatives = expanded.map(tokenizeGlob);
+    alternatives = expanded.map((g) => {
+      const tokens = tokenizeGlob(g);
+      return { tokens, texts: plainTexts(tokens) };
+    });
     if (GLOB_CACHE.size > 512) GLOB_CACHE.clear();
     GLOB_CACHE.set(key, alternatives);
   }
   const subject = caseInsensitive ? path.toLowerCase() : path;
-  return alternatives.some((tokens) => matchTokens(tokens, subject));
+  return alternatives.some(({ tokens, texts }) => texts.every((text) => subject.includes(text)) && matchTokens(tokens, subject));
 }
 
 export function isAllowedPath(path: string | undefined, allowlist: UserAllowlist | undefined): boolean {

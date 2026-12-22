@@ -32,6 +32,23 @@ describe("pathMatchesGlob — **/ matches whole segments, not filename prefixes"
   });
 });
 
+describe("pathMatchesGlob — a path without the glob's plain text is told at once", () => {
+  it("and answers the same as going through it", () => {
+    for (const [path, glob, matches] of [
+      ["a/b", "a/**/b", true],
+      ["a/x/y/b", "a/**/b", true],
+      ["ab", "a*b", true],
+      ["acb", "a?b", true],
+      ["ab", "a?b", false],
+      ["b.env/x", "**/.env", false],
+      ["x.pem.txt", "**/*.pem", false],
+      ["src", "src/**", true],
+      ["", "**", true],
+    ] as const)
+      expect(pathMatchesGlob(path, glob), `${path} ~ ${glob}`).toBe(matches);
+  });
+});
+
 describe("sensitivePathMatch — real .env only", () => {
   it("flags real sensitive files", () => {
     expect(sensitivePathMatch("/proj/.env")).toBeDefined();
