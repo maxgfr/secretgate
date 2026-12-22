@@ -187,15 +187,25 @@ describe("scan — AI-provider keys and webhooks (secretgate builtin)", () => {
     expect(FAKE.replicateToken.length).toBe(3 + 37);
     expect(FAKE.xaiKey.length).toBe(4 + 80);
     expect(FAKE.discordWebhook.split("/").at(-1)!.length).toBe(68);
+    expect(FAKE.anthropicOauth.length).toBe(13 + 95);
+    expect(FAKE.openrouterKey.length).toBe(9 + 64);
   });
 
   for (const [rule, bare, text, secret] of [
     ["groq-api-key", FAKE.groqKey, `GROQ_API_KEY=${FAKE.groqKey}`, FAKE.groqKey],
     ["replicate-api-token", FAKE.replicateToken, `export REPLICATE_API_TOKEN="${FAKE.replicateToken}"`, FAKE.replicateToken],
     ["xai-api-key", FAKE.xaiKey, `client = Client(api_key="${FAKE.xaiKey}")`, FAKE.xaiKey],
+    ["anthropic-oauth-token", FAKE.anthropicOauth, `{"claudeAiOauth":{"accessToken":"${FAKE.anthropicOauth}","expiresAt":1}}`, FAKE.anthropicOauth],
+    [
+      "anthropic-oauth-token",
+      FAKE.anthropicOauth.replace("oat", "ort"),
+      `refresh: ${FAKE.anthropicOauth.replace("oat", "ort")},`,
+      FAKE.anthropicOauth.replace("oat", "ort"),
+    ],
+    ["openrouter-api-key", FAKE.openrouterKey, `client = OpenAI(api_key="${FAKE.openrouterKey}", base_url=url)`, FAKE.openrouterKey],
     ["discord-webhook-url", FAKE.discordWebhook, `curl -X POST ${FAKE.discordWebhook} -d '{}'`, FAKE.discordWebhook.split("/").at(-1)!],
   ] as const) {
-    it(`finds a ${rule} on its own and in context`, () => {
+    it(`finds a ${rule} on its own and in context (${bare.slice(0, 10)})`, () => {
       for (const t of [bare, text]) {
         const f = scan(t).find((x) => x.ruleId === rule);
         expect(f, t).toBeDefined();
@@ -210,11 +220,17 @@ describe("scan — AI-provider keys and webhooks (secretgate builtin)", () => {
       "gsk_short",
       `r8_${"0".repeat(37)}`,
       `xai-${"a".repeat(80)}`,
+      `sk-ant-oat01-${"a".repeat(95)}`,
+      "sk-ant-oat01-short",
+      `sk-or-v1-${"0".repeat(64)}`,
+      "sk-or-v1-4f9a1c7e03b85d26",
       "https://discord.com/api/webhooks/1203948576102938475/abc",
       "see https://discord.com/developers/docs/resources/webhook",
     ]) {
       expect(
-        scan(text).filter((f) => ["groq-api-key", "replicate-api-token", "xai-api-key", "discord-webhook-url"].includes(f.ruleId)),
+        scan(text).filter((f) =>
+          ["groq-api-key", "replicate-api-token", "xai-api-key", "anthropic-oauth-token", "openrouter-api-key", "discord-webhook-url"].includes(f.ruleId),
+        ),
         text,
       ).toEqual([]);
     }

@@ -81,8 +81,9 @@ anything per-use.
   Luhn/IIN-gated credit cards, **URL-embedded credentials** (`postgres://user:pass@…`,
   basic-auth URLs), **quoted passwords with punctuation** that gitleaks' generic
   rule misses, the AWS secret access key written next to its key id (a
-  credentials CSV row, `<key id>:<secret key>`), and Groq, Replicate and xAI
-  keys and Discord webhook URLs, which gitleaks has no rule for. Secrets behind
+  credentials CSV row, `<key id>:<secret key>`), and Groq, Replicate, xAI and
+  OpenRouter keys, the tokens Claude Code signs in with and Discord webhook
+  URLs, which gitleaks has no rule for. Secrets behind
   a single layer of base64, base64url, hex or percent-encoding are found too,
   and the encoded string is redacted whole (and restored as written); nested
   encodings, base64 wrapped across lines and secrets split between encoded and

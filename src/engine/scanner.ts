@@ -371,7 +371,7 @@ const BUILTIN_RULES: CompiledRule[] = [
     post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret) && !alreadyRedacted(secret),
   },
   // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
-  // for (fed one by one to both engines, gitleaks 8.30 missed all four). The
+  // for (fed one by one to both engines, gitleaks 8.30 missed them all). The
   // vendor prefix carries the confidence, so no keyword context is required;
   // the length ranges absorb a format revision, the entropy gate a dummy.
   {
@@ -392,6 +392,22 @@ const BUILTIN_RULES: CompiledRule[] = [
     id: "xai-api-key",
     re: /(?<![A-Za-z0-9_-])(xai-[A-Za-z0-9]{70,100})(?![A-Za-z0-9])/dg,
     keywords: ["xai-"],
+    entropy: 3,
+    allowlists: [],
+  },
+  // What Claude Code signs in with, on a subscription: an access and a refresh
+  // token. The gitleaks rules know the API keys only (`sk-ant-api03-…`).
+  {
+    id: "anthropic-oauth-token",
+    re: /(?<![A-Za-z0-9_-])(sk-ant-o[ar]t\d{2}-[A-Za-z0-9_-]{60,140})(?![A-Za-z0-9_-])/dg,
+    keywords: ["sk-ant-oat", "sk-ant-ort"],
+    entropy: 3,
+    allowlists: [],
+  },
+  {
+    id: "openrouter-api-key",
+    re: /(?<![A-Za-z0-9_-])(sk-or-v1-[0-9a-f]{64})(?![A-Za-z0-9])/dg,
+    keywords: ["sk-or-v1-"],
     entropy: 3,
     allowlists: [],
   },

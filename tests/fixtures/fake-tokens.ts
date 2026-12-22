@@ -25,6 +25,10 @@ export const FAKE = {
   replicateToken: "r8" + "_" + "kQ9zX2mP7vB4wL8nR3tY6hG5jD1fC0aSeUiOq",
   // xai-api-key: xai- + 80 alphanumerics
   xaiKey: "xai" + "-" + "kQ9zX2mP7vB4wL8nR3tY6hG5jD1fC0aSeUiOaB3d".repeat(2),
+  // anthropic-oauth-token: sk-ant-oat01- (access) or sk-ant-ort01- (refresh) + 95 characters
+  anthropicOauth: "sk-ant-" + "oat01-" + "kQ9zX2mP7vB4wL8nR3tY6hG5jD1fC0aS_eU-iO".repeat(2) + "kQ9zX2mP7vB4wL8nRAA",
+  // openrouter-api-key: sk-or-v1- + 64 hex digits
+  openrouterKey: "sk-or-" + "v1-" + "4f9a1c7e03b85d26".repeat(2) + "e8d27b60fa3c9154".repeat(2),
   // discord-webhook-url: the 68-character token after the numeric webhook id
   discordWebhook: "https://discord.com/api/web" + "hooks/" + "1203948576102938475" + "/" + "kQ9zX2mP7vB4wL8nR3tY6hG5jD1fC0aS_eU-iO" + "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0",
 };
