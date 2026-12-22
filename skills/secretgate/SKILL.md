@@ -141,9 +141,10 @@ Say so when it matters to the user's question; the README has the full list.
   model, and the user is warned.
 - Claude Code: a skill or slash command can run shell commands as it loads, and
   no hook can mask what they print. `init` and `status` list the repository's
-  that read a sensitive or out-of-scope file: warn before one is used.
-  `"blockSkillCommands": true` in `~/.secretgate/config.json`, then `init`,
-  blocks them (Claude Code 2.1.332 or later).
+  that read a sensitive or out-of-scope file or print a credential of the
+  environment: warn before one is used. `"blockSkillCommands": true` in
+  `~/.secretgate/config.json`, then `init`, blocks them (Claude Code 2.1.332 or
+  later).
 - Codex: what a command has printed when its yield time is up (10 s by default)
   reaches the model unmasked, so a dev server that prints a token leaks it. Pipe
   it through `mask-stream` (`npm run dev 2>&1 | secretgate mask-stream`), or

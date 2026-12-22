@@ -159,13 +159,27 @@ export const claudeCodeTakesSkillHook = (version: string | undefined): boolean =
 
 // Stop scrubs the local prompt history at the end of each turn, for what the
 // host writes there after the prompt hook has run.
-const EVENTS: Array<{ event: string; arg: string; matcher?: string; since?: string; optional?: boolean }> = [
+//
+// `mustRun`: the action is blocked when the hook cannot start, fails or times
+// out (Claude Code's `onFailure: "block"`; by default it goes on). Only the
+// skill-command hook has it: nothing comes after it to mask what the command
+// prints, and Claude Code knows the field since 2.1.295, before that hook. On
+// any other event it would turn a Node that moved into an agent that takes no
+// prompt and runs no tool, and secretgate never stops the agent.
+const EVENTS: Array<{ event: string; arg: string; matcher?: string; since?: string; optional?: boolean; mustRun?: boolean }> = [
   { event: "UserPromptSubmit", arg: "user-prompt-submit" },
   { event: "PreToolUse", arg: "pre-tool-use", matcher: PRE_TOOL_MATCHER },
   { event: "PostToolUse", arg: "post-tool-use", matcher: "*" },
   { event: "PostToolBatch", arg: "post-tool-batch", since: BATCH_HOOK_MIN_VERSION },
-  // Only with `blockSkillCommands`. PowerShell commands are not analysed.
-  { event: "PreSkillShellCommand", arg: "pre-skill-shell-command", matcher: "Bash", since: SKILL_HOOK_MIN_VERSION, optional: true },
+  // Only with `blockSkillCommands`. The two tools that run such commands.
+  {
+    event: "PreSkillShellCommand",
+    arg: "pre-skill-shell-command",
+    matcher: "Bash|PowerShell",
+    since: SKILL_HOOK_MIN_VERSION,
+    optional: true,
+    mustRun: true,
+  },
   { event: "Stop", arg: "stop" },
 ];
 
@@ -187,9 +201,18 @@ export const claudeCodeBatchHookWired = (settings: Record<string, any> | undefin
 /** Is a settings file wired with the hook that can block a skill's own commands? */
 export const claudeCodeSkillHookWired = (settings: Record<string, any> | undefined): boolean => eventWired(settings, "PreSkillShellCommand");
 
+/** Is that hook wired as this version writes it: for both shells, and blocking when it fails? */
+export function claudeCodeSkillHookCurrent(settings: Record<string, any> | undefined): boolean {
+  const groups = settings?.hooks?.PreSkillShellCommand;
+  if (!Array.isArray(groups)) return false;
+  return groups.some(
+    (g: HookGroup) => g.matcher === "Bash|PowerShell" && (g.hooks ?? []).some((h) => isSecretgateHook(h.command, "claude-code") && h.onFailure === "block"),
+  );
+}
+
 interface HookGroup {
   matcher?: string;
-  hooks: Array<{ type: string; command: string; timeout?: number }>;
+  hooks: Array<{ type: string; command: string; timeout?: number; onFailure?: "block" }>;
 }
 
 const ours = (handler: unknown): boolean => isSecretgateHook((handler as { command?: unknown } | null)?.command, "claude-code");
@@ -236,14 +259,16 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion, 
     settingsPath,
     (s) => {
       s.hooks ??= {};
-      for (const { event, arg, matcher, since, optional } of EVENTS) {
+      for (const { event, arg, matcher, since, optional, mustRun } of EVENTS) {
         if ((since && !atLeast(claudeVersion, since)) || (optional && !skillCommands)) {
           // Not for this Claude Code, or not asked for: ours is taken out if an earlier install put it there.
           placeOurs(s.hooks, event, undefined);
           continue;
         }
         // 30s cap (seconds): a hung hook must not stall every tool call for the 600s default.
-        const group: HookGroup = { hooks: [{ type: "command", command: `${command} hook claude-code ${arg}`, timeout: 30 }] };
+        const group: HookGroup = {
+          hooks: [{ type: "command", command: `${command} hook claude-code ${arg}`, timeout: 30, ...(mustRun ? { onFailure: "block" as const } : {}) }],
+        };
         if (matcher) group.matcher = matcher;
         placeOurs(s.hooks, event, group);
       }

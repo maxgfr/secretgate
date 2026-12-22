@@ -48,7 +48,7 @@ import { firstInSession, isSensitiveCopy, saveTaskDecision, saveToolDecision, ta
 import { keepsRunning } from "./long-running.js";
 import { type NormalizedToolCall, extractToolCall } from "./tool-call.js";
 import { analyzeShell } from "../shell-paths.js";
-import { printsGuarded } from "../skill-commands.js";
+import { COMMAND_MAX, printsGuarded } from "../skill-shell.js";
 import { mapStrings } from "./walk.js";
 
 export interface HookResult {
@@ -1075,9 +1075,13 @@ function partialOutputNotice(input: Record<string, any>, call: NormalizedToolCal
 function preSkillCommand(input: Record<string, any>, cfg: SecretgateConfig, disabled: boolean): HookResult {
   const command = str(input.tool_input?.command);
   if (!cfg.blockSkillCommands && !cfg.userError) return PASS;
-  if (command === undefined || !printsGuarded(command, cfg, str(input.cwd) ?? process.cwd(), disabled)) return PASS;
+  if (command === undefined) return PASS;
+  if (command.length > COMMAND_MAX)
+    return blockedSkillCommand("secretgate: this command is too long to be checked, and nothing can mask what a skill's own command prints.");
+  const shell = /^(?:powershell|pwsh)$/i.test(String(input.tool_name ?? "")) ? "powershell" : "bash";
+  if (!printsGuarded(command, cfg, str(input.cwd) ?? process.cwd(), disabled, shell)) return PASS;
   return blockedSkillCommand(
-    "secretgate: this command reads a sensitive file or one outside the project scope, and nothing can mask what a skill's own command prints.",
+    "secretgate: this command reads a sensitive file or one outside the project scope, or prints a credential of the environment, and nothing can mask what a skill's own command prints.",
   );
 }
 

@@ -64,6 +64,7 @@ import {
   claudeCodeMatcherCurrent,
   claudeCodeTakesBatchHook,
   claudeCodeVersionOf,
+  claudeCodeSkillHookCurrent,
   claudeCodeSkillHookWired,
   claudeCodeTakesSkillHook,
   installClaudeCode,
@@ -2095,6 +2096,10 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
   if (cfg.blockSkillCommands && !skillHook)
     io.stdout(
       `skills    !! ${claudeCodeTakesSkillHook(ccVersion) ? "blockSkillCommands is on, but its hook is not installed: run `secretgate init`" : NO_SKILL_HOOK}\n`,
+    );
+  else if (cfg.blockSkillCommands && !ccScopes.some(([, path]) => claudeCodeSkillHookCurrent(readJsonSafe(path))))
+    io.stdout(
+      "skills    !! the hook of an earlier version is installed: a command runs when that hook fails, and PowerShell is not covered. Run `secretgate init`\n",
     );
   reportSkills(cfg, cfg.blockSkillCommands && skillHook, io);
 

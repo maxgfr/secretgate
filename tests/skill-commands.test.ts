@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { loadConfig } from "../src/config.js";
 import { handleClaudeCode } from "../src/hooks/claude-code.js";
@@ -80,14 +80,14 @@ describe("leakingSkills", () => {
 });
 
 describe("a command a skill runs as it loads", () => {
-  const ask = async (command: string) => {
+  const ask = async (command: string, tool = "Bash") => {
     const r = await handleClaudeCode(
       "pre-skill-shell-command",
       JSON.stringify({
         hook_event_name: "PreSkillShellCommand",
         session_id: "s",
         cwd: project,
-        tool_name: "Bash",
+        tool_name: tool,
         tool_input: { command },
         command_name: "leaky",
       }),
@@ -127,6 +127,141 @@ describe("a command a skill runs as it loads", () => {
     expect(JSON.parse(r.stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreSkillShellCommand", permissionDecision: "deny" });
   });
 
+  // A tool call that hides what it reads is masked by its output; here nothing comes after.
+  describe("and what it reads or prints is told by more than a file's name", () => {
+    const denied = { permissionDecision: "deny" };
+    const dotenv = ".env";
+    beforeEach(() => {
+      turnOn();
+      write(dotenv, "DB_PASSWORD=x\n");
+      write("notes.txt", "x\n");
+      for (const name of ["API_KEY", "GITHUB_TOKEN", "NODE_ENV"]) vi.stubEnv(name, "x");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it.each([
+      "f=.env; cat $f",
+      "f='.env' && cat \"$f\"",
+      'F=.env\ncat "${F}"',
+      'cat "$(echo .env)"',
+      "cat `echo .env`",
+      "cat $(printf '%s' .env)",
+      "for f in notes.txt .env; do cat $f; done",
+      "a=.env; b=$a; cat $b",
+      "d=.e; cat ${d}nv",
+      "cat ${ENV_FILE:-.env}",
+      'files=(notes.txt .env); cat "${files[@]}"',
+      "read f <<< .env; cat $f",
+    ])("a name a variable or an echo holds: %s", async (command) => {
+      expect(await ask(command)).toMatchObject(denied);
+    });
+
+    it.each([
+      `python3 -c "print(open('.env').read())"`,
+      `python3 -c "print(open(\\".env\\").read())"`,
+      `node -e "console.log(require('fs').readFileSync('.env','utf8'))"`,
+      `ruby -e 'puts File.read(".env")'`,
+      `python3 - <<'EOF'\nprint(open(".env").read())\nEOF`,
+      "node -p process.env",
+      "node -p 'process.env.API_KEY'",
+      `python3 -c "import os; print(dict(os.environ))"`,
+    ])("a script in the command: %s", async (command) => {
+      expect(await ask(command)).toMatchObject(denied);
+    });
+
+    it.each([
+      "printenv",
+      "env",
+      "env | sort",
+      "export -p",
+      "declare -x",
+      "printenv API_KEY",
+      "env | grep -i token",
+      "env | grep GITHUB",
+      "env | grep -v PATH",
+      "env | grep =",
+      "echo $GITHUB_TOKEN",
+      'echo "a; ${API_KEY}"',
+      `printf '%s' "$DB_PASSWORD"`,
+      "echo $DATABASE_URL",
+      "echo $API_KEY | base64",
+      "x=$API_KEY; echo $x",
+      "bash -c 'echo $API_KEY'",
+    ])("the environment: %s", async (command) => {
+      expect(await ask(command)).toMatchObject(denied);
+    });
+
+    it.each([
+      "git status",
+      "ls -la .env",
+      "test -f .env && echo yes",
+      "f=notes.txt; cat $f",
+      "cat ${X:-notes.txt}",
+      "for f in a b; do echo $f; done",
+      `node -p "require('./package.json').version"`,
+      `python3 -c "import os; print(os.path.exists('.env'))"`,
+      `python3 -c "import os; print('CI' in os.environ)"`,
+      `node -e "console.log(process.env.NODE_ENV)"`,
+      "env | cut -d= -f1",
+      "env | grep -c TOKEN",
+      "env | grep NODE_ENV",
+      "env FOO=1 node -v",
+      "export FOO=bar; ls",
+      "set -e; git status",
+      "echo $HOME $PATH $PWD $SSH_AUTH_SOCK",
+      `echo "\${GITHUB_TOKEN:+set}"`,
+      '[ -n "$API_KEY" ] && echo set',
+      'echo "$GITHUB_TOKEN" | docker login --password-stdin',
+      "KEY=abc; echo $KEY",
+      "echo 'set $API_KEY first'",
+    ])("an ordinary command runs: %s", async (command) => {
+      expect(await ask(command)).toBeUndefined();
+    });
+
+    it("in PowerShell too", async () => {
+      for (const command of [
+        "Get-Content .env",
+        "gc .\\.env",
+        "$f='.env'; gc $f",
+        "Get-ChildItem Env:",
+        "Write-Output $env:GITHUB_TOKEN",
+        '[IO.File]::ReadAllText("$PWD\\.env")',
+        "Get-ChildItem .env | Get-Content",
+      ])
+        expect(await ask(command, "PowerShell"), command).toMatchObject(denied);
+      for (const command of ["git status", "Test-Path .env", "Get-ChildItem .env", "Get-Content notes.txt", "$env:PATH", 'Write-Host "copy .env first"'])
+        expect(await ask(command, "PowerShell"), command).toBeUndefined();
+      write(".secretgate.json", JSON.stringify({ scope: { allow: ["src/**"], temp: false } }));
+      expect(await ask("Get-Content notes.txt", "PowerShell")).toMatchObject(denied);
+    });
+
+    it("not while secretgate is paused", async () => {
+      process.env.SECRETGATE_DISABLE = "1";
+      for (const [command, tool] of [
+        ["f=.env; cat $f", "Bash"],
+        ["printenv", "Bash"],
+        ["Get-Content .env", "PowerShell"],
+      ])
+        expect(await ask(command!, tool), command).toBeUndefined();
+    });
+
+    it("a command too long to be one is blocked at once, a long one is checked in time", async () => {
+      const long = async (command: string): Promise<[unknown, number]> => {
+        const from = performance.now();
+        const answer = await ask(command);
+        return [answer, performance.now() - from];
+      };
+      const [tooLong, soon] = await long(`${"echo a; ".repeat(40_000)}git status`);
+      expect(tooLong).toMatchObject(denied);
+      expect(soon).toBeLessThan(1000);
+      const [checked, time] = await long(`${"cat notes.txt; ".repeat(10_000)}cat .env`);
+      expect(checked).toMatchObject(denied);
+      expect(time).toBeLessThan(15_000);
+    });
+  });
+
   it("is what `status` and `init` tell of a repository's skills, and whether they are blocked", async () => {
     process.env.HOME = home;
     delete process.env.CLAUDE_CONFIG_DIR;
@@ -148,6 +283,13 @@ describe("a command a skill runs as it loads", () => {
     const status = await say("status");
     expect(status).toContain("skills    blocked");
     expect(status).not.toContain("its hook is not installed");
+    expect(status).not.toContain("the hook of an earlier version");
+    // One an earlier version wrote: it lets the command run when it fails.
+    const file = join(home, ".claude", "settings.json");
+    const older = JSON.parse(readFileSync(file, "utf8"));
+    delete older.hooks.PreSkillShellCommand[0].hooks[0].onFailure;
+    writeFileSync(file, JSON.stringify(older));
+    expect(await say("status")).toContain("the hook of an earlier version is installed");
     // An option that cannot be read: said, and the hook is not taken out.
     writeFileSync(join(process.env.SECRETGATE_HOME!, "config.json"), '{ "restoreBash": false "blockSkillCommands": true }');
     expect(await say("install", "--claude-code")).toContain("config.json is not valid JSON");

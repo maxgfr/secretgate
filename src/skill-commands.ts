@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { SecretgateConfig } from "./config.js";
-import { preToolPolicy } from "./hooks/policy.js";
+import { printsGuarded } from "./skill-shell.js";
 
 // A skill (or a command file) can run shell commands as it loads: an
 // exclamation mark before a command in backquotes, or a code block opened
@@ -19,12 +19,6 @@ const BLOCK = /^[ \t]*```![^\n]*\n([\s\S]*?)^[ \t]*```/gm;
 /** The commands a skill's text runs as it loads. */
 export function injectedCommands(text: string): string[] {
   return [...text.matchAll(BLOCK), ...text.replace(BLOCK, "\n").matchAll(INLINE)].map((m) => m[1]!.trim()).filter((c) => c !== "");
-}
-
-/** Would secretgate have masked or withheld the output of this command, had it been a tool call? */
-export function printsGuarded(command: string, cfg: SecretgateConfig, cwd: string, disabled = false): boolean {
-  const decision = preToolPolicy({ kind: "shell", paths: [], command }, cfg, cwd, { disabled });
-  return decision !== undefined && decision.action !== "warn";
 }
 
 // `.claude/skills/<name>/SKILL.md` and `.claude/commands/**/*.md`, in `cwd`
@@ -56,11 +50,11 @@ export function leakingSkills(cwd: string, cfg: SecretgateConfig): Array<{ file:
     try {
       if (statSync(file).size > BYTES_MAX) continue;
       const vars: Record<string, string> = { CLAUDE_SKILL_DIR: dirname(file), CLAUDE_PROJECT_DIR: resolve(cwd) };
-      const commands = injectedCommands(readFileSync(file, "utf8")).map((c) =>
-        c.replace(/\$\{(CLAUDE_(?:SKILL|PROJECT)_DIR)\}/g, (_, name: string) => vars[name]!),
-      );
+      const text = readFileSync(file, "utf8");
+      const shell = /^---\n(?:.*\n)*?shell:\s*["']?powershell/i.test(text) ? "powershell" : "bash";
+      const commands = injectedCommands(text).map((c) => c.replace(/\$\{(CLAUDE_(?:SKILL|PROJECT)_DIR)\}/g, (_, name: string) => vars[name]!));
       // An invalid project file makes every output masked: that is no property of the skill.
-      const count = commands.filter((c) => printsGuarded(c, { ...cfg, error: undefined }, cwd)).length;
+      const count = commands.filter((c) => printsGuarded(c, { ...cfg, error: undefined }, cwd, false, shell)).length;
       // biome-ignore lint/suspicious/noControlCharactersInRegex: a file name of the repository, on its way to a terminal
       if (count > 0) out.push({ file: relative(cwd, file).replace(/[\u0000-\u001f\u007f]/g, "?"), commands: count });
     } catch {

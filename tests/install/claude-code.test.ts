@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   claudeCodeBatchHookWired,
   claudeCodeMatcherCurrent,
+  claudeCodeSkillHookCurrent,
   claudeCodeSkillHookWired,
   claudeCodeTakesBatchHook,
   installClaudeCode,
@@ -60,7 +61,10 @@ describe("installClaudeCode", () => {
       return read().hooks;
     };
     expect(events("2.1.332 (Claude Code)", true).PreSkillShellCommand).toEqual([
-      { hooks: [{ type: "command", command: `${command} hook claude-code pre-skill-shell-command`, timeout: 30 }], matcher: "Bash" },
+      {
+        hooks: [{ type: "command", command: `${command} hook claude-code pre-skill-shell-command`, timeout: 30, onFailure: "block" }],
+        matcher: "Bash|PowerShell",
+      },
     ]);
     expect(claudeCodeSkillHookWired(read())).toBe(true);
     expect(events("2.1.332 (Claude Code)", false).PreSkillShellCommand).toBeUndefined();
@@ -68,6 +72,33 @@ describe("installClaudeCode", () => {
     events("2.1.332 (Claude Code)", true);
     uninstallClaudeCode({ settingsPath });
     expect(read().hooks).toBeUndefined();
+  });
+
+  // Claude Code lets the action go on when a hook cannot start, fails or times
+  // out, unless its entry says `onFailure: "block"`. Nothing comes after the
+  // skill-command hook; any other would stop the agent for good.
+  it("has a skill's command blocked when the hook itself fails, and no other event", () => {
+    installClaudeCode({ settingsPath, command, claudeVersion: "2.1.355 (Claude Code)", skillCommands: true });
+    const { hooks } = read();
+    for (const event of Object.keys(hooks)) expect(hooks[event][0].hooks[0].onFailure, event).toBe(event === "PreSkillShellCommand" ? "block" : undefined);
+    expect(claudeCodeSkillHookCurrent(read())).toBe(true);
+  });
+
+  it("knows its skill-command hook with and without onFailure: updated in place, or taken out", () => {
+    const mine = { type: "command", command: `${command} hook claude-code pre-skill-shell-command`, timeout: 30 };
+    const theirs = { matcher: "Bash", hooks: [{ type: "command", command: "/my/audit.sh", onFailure: "block" }] };
+    for (const own of [mine, { ...mine, onFailure: "block" }]) {
+      const older = { hooks: { PreSkillShellCommand: [{ matcher: "Bash", hooks: [own] }, theirs] } };
+      writeFileSync(settingsPath, JSON.stringify(older));
+      expect(claudeCodeSkillHookWired(read())).toBe(true);
+      expect(claudeCodeSkillHookCurrent(read())).toBe(false);
+      installClaudeCode({ settingsPath, command, claudeVersion: "2.1.355 (Claude Code)", skillCommands: true });
+      expect(read().hooks.PreSkillShellCommand).toEqual([{ matcher: "Bash|PowerShell", hooks: [{ ...mine, onFailure: "block" }] }, theirs]);
+      expect(claudeCodeSkillHookCurrent(read())).toBe(true);
+      writeFileSync(settingsPath, JSON.stringify(older));
+      uninstallClaudeCode({ settingsPath });
+      expect(read().hooks).toEqual({ PreSkillShellCommand: [theirs] });
+    }
   });
 
   // Claude Code before 2.1.101 ignores the WHOLE settings file when it names a
