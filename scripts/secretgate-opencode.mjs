@@ -2824,6 +2824,8 @@ var PLACEHOLDER_RE = /SECRETGATE_[0-9a-f]{12,16}/g;
 // src/vault/vault.ts
 if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", { value: webcrypto });
 var VAULT_AAD = new TextEncoder().encode("secretgate/v2/vault");
+var SENSITIVE_RULE = "sensitive-file";
+var ofSensitiveFile = (e) => e.sensitive === true || e.ruleId === SENSITIVE_RULE;
 function defaultVaultHome() {
   const home = process.env.SECRETGATE_HOME;
   return home?.trim() ? home : join2(homedir2(), ".secretgate");
@@ -2863,7 +2865,7 @@ function homeBeingRemoved(home = defaultVaultHome()) {
   const tombstone = lstatSync(`${home.replace(/[\\/]+$/, "")}.uninstalling`, { throwIfNoEntry: false });
   return tombstone !== void 0 && Date.now() - tombstone.mtimeMs < TOMBSTONE_MAX_MS;
 }
-var Vault = class {
+var Vault = class _Vault {
   home;
   vaultPath;
   saltValue;
@@ -2985,6 +2987,10 @@ var Vault = class {
             entry.alone = true;
             dirty = true;
           }
+          if (ruleId === SENSITIVE_RULE && !ofSensitiveFile(entry)) {
+            entry.sensitive = true;
+            dirty = true;
+          }
         } else {
           file.entries[placeholder] = { secret, ruleId, firstSeen: (/* @__PURE__ */ new Date()).toISOString(), sources: [source], ...alone ? { alone: true } : {} };
           dirty = true;
@@ -3013,18 +3019,19 @@ var Vault = class {
   secrets() {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
   }
-  /** The values recorded under one rule and their placeholders, from ONE read and without the lock. */
-  secretsOf(ruleId) {
-    return Object.entries(this.read().file.entries).filter(([, e]) => e.ruleId === ruleId).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+  /** The placeholders of the values a sensitive file holds, from ONE read and without the lock. */
+  sensitivePlaceholders() {
+    return Object.entries(this.read().file.entries).filter(([, e]) => ofSensitiveFile(e)).map(([placeholder]) => placeholder);
   }
-  /** Every recorded value with its rule, whether it was ever restored and whether it stood alone, from ONE read and without the lock. */
+  /** Every recorded value with its rule and what is known of it (see VaultEntry), from ONE read and without the lock. */
   entries() {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
       placeholder,
       secret: e.secret,
       ruleId: e.ruleId,
       restored: e.restored === true,
-      alone: e.alone === true
+      alone: e.alone === true,
+      sensitive: ofSensitiveFile(e)
     }));
   }
   /** Mark these placeholders' values as restored into a tool's input; written only when one was not yet marked. */
@@ -3047,6 +3054,16 @@ var Vault = class {
       }
       if (dirty) this.write(file);
     });
+  }
+  /** Note that a sensitive file holds these values (recorded under SENSITIVE_RULE), most of them known already: written, and locked, only when that says something new. Throws when it cannot. */
+  noteSensitive(items) {
+    if (items.length === 0) return;
+    const known = new Map(Object.values(this.read().file.entries).map((e) => [e.secret, e]));
+    const news = items.filter(({ secret, alone }) => {
+      const entry = known.get(secret);
+      return !entry || !ofSensitiveFile(entry) || alone && entry.alone !== true;
+    });
+    _Vault.prototype.recordSecrets.call(this, news);
   }
   list() {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
@@ -8964,7 +8981,6 @@ function redactTextWindowed(text, vault, source, cfg, deadline) {
   }
   return { text: current, findings, replaced, withheld };
 }
-var SENSITIVE_RULE = "sensitive-file";
 var SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
 var MAX_SENSITIVE_VALUES = 2e4;
 var DEADLINE_EVERY = 256;
@@ -9244,9 +9260,36 @@ function sensitiveSpans(text, deadline = Number.POSITIVE_INFINITY) {
   }
   return { spans: out, stop: text.length };
 }
+function noteOrigin(text, vault, source, deadline) {
+  if (!text.includes(PLACEHOLDER_PREFIX)) return;
+  try {
+    const lookup = vault.lookup();
+    const secrets = /* @__PURE__ */ new Set();
+    let room = text.length + RAW_GROWTH_MAX;
+    const raw = text.replace(PLACEHOLDER_RE, (match) => {
+      for (const hexLen of PLACEHOLDER_LENGTHS) {
+        const placeholder = match.slice(0, PLACEHOLDER_PREFIX.length + hexLen);
+        const secret = lookup(placeholder);
+        if (secret === void 0) continue;
+        if (!QUOTED.test(secret)) secrets.add(secret);
+        room -= secret.length;
+        return room > 0 ? secret + match.slice(placeholder.length) : match;
+      }
+      return match;
+    });
+    const items = [...secrets].map((secret) => ({ secret, ruleId: SENSITIVE_RULE, source }));
+    for (const s of sensitiveSpans(raw, deadline).spans)
+      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...s.alone ? { alone: true } : {} });
+    vault.noteSensitive(items.filter(({ secret }) => !secret.includes(PLACEHOLDER_PREFIX)));
+  } catch {
+  }
+}
+var QUOTED = /^(["'`])[\s\S]*\1$/;
+var RAW_GROWTH_MAX = 4 * 1024 * 1024;
 function maskSensitiveValues(text, vault, source, deadline = Number.POSITIVE_INFINITY) {
   if (isBinaryText(text)) return void 0;
   const { spans, stop } = sensitiveSpans(text, deadline);
+  noteOrigin(text.slice(0, stop), vault, source, deadline);
   const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
   if (spans.length === 0) return text.slice(0, stop) + tail;
   const placeholders = vault.recordSecrets(
@@ -9316,14 +9359,16 @@ function aloneScope(secret) {
   return words && !LOADED_PLAIN.has(secret.toLowerCase()) && !/^(?:assistant|username|password)$/i.test(secret) ? "text" : "line";
 }
 var isWordChar = (c) => c !== void 0 && /[A-Za-z0-9_]/.test(c);
-function knownSensitiveValues(vault) {
+function knownSensitiveValues(vault, allowlist) {
   let entries;
   try {
     entries = vault.entries();
   } catch {
     return [];
   }
-  return entries.filter((e) => e.restored ? restoredWorthy(e.secret) : e.ruleId === SENSITIVE_RULE && sensitiveWorthy(e.secret)).map(({ secret, placeholder }) => ({ secret, placeholder })).sort((a, b) => b.secret.length - a.secret.length).slice(0, KNOWN_VALUES_MAX);
+  return entries.filter(
+    (e) => e.restored && restoredWorthy(e.secret) || e.sensitive && sensitiveWorthy(e.secret) && (e.ruleId === SENSITIVE_RULE || !isAllowedValue(e.secret, allowlist))
+  ).map(({ secret, placeholder }) => ({ secret, placeholder })).sort((a, b) => b.secret.length - a.secret.length).slice(0, KNOWN_VALUES_MAX);
 }
 var LOADED_PLAIN = /* @__PURE__ */ new Set([
   "true",
@@ -11773,13 +11818,12 @@ function sensitiveCopyBelow(dir, reaches = () => true) {
   }
   return void 0;
 }
-var SENSITIVE_FILE_RULE = "sensitive-file";
 function sensitiveWriteTargets(toolInput, paths, cwd) {
   const none = { copies: [], values: [] };
   try {
     if (paths.length === 0 || !/SECRETGATE_[0-9a-f]{12}/.test(JSON.stringify(toolInput ?? null))) return none;
-    const sensitive = new Vault().secretsOf(SENSITIVE_FILE_RULE);
-    const ofFile = (text) => (text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? []).filter((p) => sensitive.some((e) => p.startsWith(e.placeholder)));
+    const sensitive = new Vault().sensitivePlaceholders();
+    const ofFile = (text) => (text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? []).filter((p) => sensitive.some((s) => p.startsWith(s)));
     const values = /* @__PURE__ */ new Set();
     let reproduces = false;
     mapStrings(toolInput, (text) => {
@@ -12655,7 +12699,7 @@ var SecretgatePlugin = {
             if (!redact) {
               const { allowlist } = loadConfig(cwd);
               const vault = maskingVault();
-              const known = knownSensitiveValues(vault);
+              const known = knownSensitiveValues(vault, allowlist);
               const until = performance.now() + SCAN_DEADLINE_MS / 4;
               const rules = eventRedactor(vault, "opencode:history", allowlist);
               redact = remembered(allowlist, known.length > 0 ? (s) => rules(maskKnownValues(s, known, until)) : rules);
@@ -12748,7 +12792,7 @@ ${masked}`;
       try {
         const vault = maskingVault();
         const rules = eventRedactor(vault, "opencode:prompt", cfg.allowlist, void 0, UNSCANNED_PROMPT_NOTICE);
-        const known = knownSensitiveValues(vault);
+        const known = knownSensitiveValues(vault, cfg.allowlist);
         const until = performance.now() + SCAN_DEADLINE_MS / 4;
         const redact = (text) => rules(maskKnownValues(text, known, until));
         mapped = parts.map((part) => typeof part?.text === "string" && !(bypass && typedText(part)) ? redact(part.text) : void 0);
@@ -12997,7 +13041,7 @@ ${notes.join("\n\n")}`;
         }
         const kind = extractToolCall(tool, event?.input).kind;
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
-        const known = off ? [] : mergeKnown(knownSensitiveValues(vault), decision?.values ? loadedValues(vault, decision.values) : []);
+        const known = off ? [] : mergeKnown(knownSensitiveValues(vault, cfg.allowlist), decision?.values ? loadedValues(vault, decision.values) : []);
         if (known.length > 0) {
           const until = performance.now() + SCAN_DEADLINE_MS / 4;
           mutateStringsInPlace(

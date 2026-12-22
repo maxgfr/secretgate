@@ -3454,7 +3454,7 @@ function homeBeingRemoved(home = defaultVaultHome()) {
   const tombstone = lstatSync(`${home.replace(/[\\/]+$/, "")}.uninstalling`, { throwIfNoEntry: false });
   return tombstone !== void 0 && Date.now() - tombstone.mtimeMs < TOMBSTONE_MAX_MS;
 }
-var VAULT_AAD, LOCK_WAIT_MS, LOCK_STALE_MS, TOMBSTONE_MAX_MS, sleeper, Vault;
+var VAULT_AAD, SENSITIVE_RULE, ofSensitiveFile, LOCK_WAIT_MS, LOCK_STALE_MS, TOMBSTONE_MAX_MS, sleeper, Vault;
 var init_vault = __esm({
   "src/vault/vault.ts"() {
     "use strict";
@@ -3463,11 +3463,13 @@ var init_vault = __esm({
     init_placeholder();
     if (!globalThis.crypto) Object.defineProperty(globalThis, "crypto", { value: webcrypto });
     VAULT_AAD = new TextEncoder().encode("secretgate/v2/vault");
+    SENSITIVE_RULE = "sensitive-file";
+    ofSensitiveFile = (e) => e.sensitive === true || e.ruleId === SENSITIVE_RULE;
     LOCK_WAIT_MS = 3e3;
     LOCK_STALE_MS = 1e4;
     TOMBSTONE_MAX_MS = 60 * 6e4;
     sleeper = new Int32Array(new SharedArrayBuffer(4));
-    Vault = class {
+    Vault = class _Vault {
       home;
       vaultPath;
       saltValue;
@@ -3589,6 +3591,10 @@ var init_vault = __esm({
                 entry.alone = true;
                 dirty = true;
               }
+              if (ruleId === SENSITIVE_RULE && !ofSensitiveFile(entry)) {
+                entry.sensitive = true;
+                dirty = true;
+              }
             } else {
               file.entries[placeholder] = { secret, ruleId, firstSeen: (/* @__PURE__ */ new Date()).toISOString(), sources: [source], ...alone ? { alone: true } : {} };
               dirty = true;
@@ -3617,18 +3623,19 @@ var init_vault = __esm({
       secrets() {
         return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
       }
-      /** The values recorded under one rule and their placeholders, from ONE read and without the lock. */
-      secretsOf(ruleId) {
-        return Object.entries(this.read().file.entries).filter(([, e]) => e.ruleId === ruleId).map(([placeholder, e]) => ({ placeholder, secret: e.secret }));
+      /** The placeholders of the values a sensitive file holds, from ONE read and without the lock. */
+      sensitivePlaceholders() {
+        return Object.entries(this.read().file.entries).filter(([, e]) => ofSensitiveFile(e)).map(([placeholder]) => placeholder);
       }
-      /** Every recorded value with its rule, whether it was ever restored and whether it stood alone, from ONE read and without the lock. */
+      /** Every recorded value with its rule and what is known of it (see VaultEntry), from ONE read and without the lock. */
       entries() {
         return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
           placeholder,
           secret: e.secret,
           ruleId: e.ruleId,
           restored: e.restored === true,
-          alone: e.alone === true
+          alone: e.alone === true,
+          sensitive: ofSensitiveFile(e)
         }));
       }
       /** Mark these placeholders' values as restored into a tool's input; written only when one was not yet marked. */
@@ -3651,6 +3658,16 @@ var init_vault = __esm({
           }
           if (dirty) this.write(file);
         });
+      }
+      /** Note that a sensitive file holds these values (recorded under SENSITIVE_RULE), most of them known already: written, and locked, only when that says something new. Throws when it cannot. */
+      noteSensitive(items) {
+        if (items.length === 0) return;
+        const known = new Map(Object.values(this.read().file.entries).map((e) => [e.secret, e]));
+        const news = items.filter(({ secret, alone }) => {
+          const entry = known.get(secret);
+          return !entry || !ofSensitiveFile(entry) || alone && entry.alone !== true;
+        });
+        _Vault.prototype.recordSecrets.call(this, news);
       }
       list() {
         return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
@@ -9918,9 +9935,34 @@ function sensitiveSpans(text, deadline = Number.POSITIVE_INFINITY) {
   }
   return { spans: out, stop: text.length };
 }
+function noteOrigin(text, vault, source, deadline) {
+  if (!text.includes(PLACEHOLDER_PREFIX)) return;
+  try {
+    const lookup = vault.lookup();
+    const secrets = /* @__PURE__ */ new Set();
+    let room = text.length + RAW_GROWTH_MAX;
+    const raw = text.replace(PLACEHOLDER_RE, (match) => {
+      for (const hexLen of PLACEHOLDER_LENGTHS) {
+        const placeholder = match.slice(0, PLACEHOLDER_PREFIX.length + hexLen);
+        const secret = lookup(placeholder);
+        if (secret === void 0) continue;
+        if (!QUOTED.test(secret)) secrets.add(secret);
+        room -= secret.length;
+        return room > 0 ? secret + match.slice(placeholder.length) : match;
+      }
+      return match;
+    });
+    const items = [...secrets].map((secret) => ({ secret, ruleId: SENSITIVE_RULE, source }));
+    for (const s of sensitiveSpans(raw, deadline).spans)
+      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...s.alone ? { alone: true } : {} });
+    vault.noteSensitive(items.filter(({ secret }) => !secret.includes(PLACEHOLDER_PREFIX)));
+  } catch {
+  }
+}
 function maskSensitiveValues(text, vault, source, deadline = Number.POSITIVE_INFINITY) {
   if (isBinaryText(text)) return void 0;
   const { spans, stop } = sensitiveSpans(text, deadline);
+  noteOrigin(text.slice(0, stop), vault, source, deadline);
   const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
   if (spans.length === 0) return text.slice(0, stop) + tail;
   const placeholders = vault.recordSecrets(
@@ -9971,14 +10013,16 @@ function aloneScope(secret) {
   const words3 = /^[A-Za-z]+(?:[-_.][A-Za-z]+)*$/.test(secret);
   return words3 && !LOADED_PLAIN.has(secret.toLowerCase()) && !/^(?:assistant|username|password)$/i.test(secret) ? "text" : "line";
 }
-function knownSensitiveValues(vault) {
+function knownSensitiveValues(vault, allowlist) {
   let entries;
   try {
     entries = vault.entries();
   } catch {
     return [];
   }
-  return entries.filter((e) => e.restored ? restoredWorthy(e.secret) : e.ruleId === SENSITIVE_RULE && sensitiveWorthy(e.secret)).map(({ secret, placeholder }) => ({ secret, placeholder })).sort((a, b) => b.secret.length - a.secret.length).slice(0, KNOWN_VALUES_MAX);
+  return entries.filter(
+    (e) => e.restored && restoredWorthy(e.secret) || e.sensitive && sensitiveWorthy(e.secret) && (e.ruleId === SENSITIVE_RULE || !isAllowedValue(e.secret, allowlist))
+  ).map(({ secret, placeholder }) => ({ secret, placeholder })).sort((a, b) => b.secret.length - a.secret.length).slice(0, KNOWN_VALUES_MAX);
 }
 function loadedValues(vault, placeholders) {
   let lookup;
@@ -10028,13 +10072,15 @@ function maskKnownValues(text, known, deadline = Number.POSITIVE_INFINITY, found
   }
   return out;
 }
-var MAX_ROUNDS, RedactionUnsettledError, MAX_NESTING, WINDOW_CHARS, WINDOW_OVERLAP, SENSITIVE_RULE, SENSITIVE_LATE_NOTICE, MAX_SENSITIVE_VALUES, DEADLINE_EVERY, ASSIGNMENT2, NPMRC, JSON_STRING, NETRC, PGPASS, TOKEN, COMMENT, STRUCTURE, SECTION, TOKEN_LIKE, BLOCK_OPENER, PLAIN_WORD, CREDENTIAL_WORD, PATH, LAZY_PATH, GREP_PREFIX, PREFIXES, VISIBLE_PREFIX, PEM_STANDIN, nothingLeft, indentOf, KNOWN_VALUES_MAX, VERSION, REGION, PIECE, RELEASED, MODEL, nameLike, ordinary, restoredWorthy, sensitiveWorthy, DATE, PATH_START, URL_HOST, PLAIN_MAX, isWordChar, LOADED_PLAIN;
+var MAX_ROUNDS, RedactionUnsettledError, MAX_NESTING, WINDOW_CHARS, WINDOW_OVERLAP, SENSITIVE_LATE_NOTICE, MAX_SENSITIVE_VALUES, DEADLINE_EVERY, ASSIGNMENT2, NPMRC, JSON_STRING, NETRC, PGPASS, TOKEN, COMMENT, STRUCTURE, SECTION, TOKEN_LIKE, BLOCK_OPENER, PLAIN_WORD, CREDENTIAL_WORD, PATH, LAZY_PATH, GREP_PREFIX, PREFIXES, VISIBLE_PREFIX, PEM_STANDIN, nothingLeft, indentOf, QUOTED, RAW_GROWTH_MAX, KNOWN_VALUES_MAX, VERSION, REGION, PIECE, RELEASED, MODEL, nameLike, ordinary, restoredWorthy, sensitiveWorthy, DATE, PATH_START, URL_HOST, PLAIN_MAX, isWordChar, LOADED_PLAIN;
 var init_redact = __esm({
   "src/redact.ts"() {
     "use strict";
+    init_allowlist();
     init_entropy();
     init_scanner2();
     init_placeholder();
+    init_vault();
     MAX_ROUNDS = 3;
     RedactionUnsettledError = class extends Error {
       constructor() {
@@ -10045,7 +10091,6 @@ var init_redact = __esm({
     MAX_NESTING = 4;
     WINDOW_CHARS = 64 * 1024;
     WINDOW_OVERLAP = 4 * 1024;
-    SENSITIVE_RULE = "sensitive-file";
     SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
     MAX_SENSITIVE_VALUES = 2e4;
     DEADLINE_EVERY = 256;
@@ -10070,6 +10115,8 @@ var init_redact = __esm({
     PEM_STANDIN = `${PLACEHOLDER_PREFIX}000000000000`;
     nothingLeft = (s) => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, ""));
     indentOf = (line) => /^[ \t]*/.exec(line)[0].length;
+    QUOTED = /^(["'`])[\s\S]*\1$/;
+    RAW_GROWTH_MAX = 4 * 1024 * 1024;
     KNOWN_VALUES_MAX = 4e3;
     VERSION = /^v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?$/i;
     REGION = /^(?:us|eu|ap|sa|ca|me|af|il|mx|cn|us-gov|asia|europe|northamerica|southamerica|australia)(?:-[a-z]+)+-?\d{1,2}[a-z]?$/;
@@ -10330,7 +10377,14 @@ function maskerFor(mode, fd, source, values = []) {
   } catch {
   }
   const vault = new MarkerFallbackVault();
-  return new StreamMasker({ vault, known: mergeKnown(knownSensitiveValues(vault), loadedValues(vault, values)), allowlist, source, mode, write: fdWriter(fd) });
+  return new StreamMasker({
+    vault,
+    known: mergeKnown(knownSensitiveValues(vault, allowlist), loadedValues(vault, values)),
+    allowlist,
+    source,
+    mode,
+    write: fdWriter(fd)
+  });
 }
 function parseArgs2(args) {
   let mode = "rules";
@@ -10663,6 +10717,7 @@ ${MARKER_NOTICE}
             cut = Math.max(cut, f.end - at);
             const [placeholder] = vault.recordSecrets([{ secret: f.secret, ruleId: f.ruleId, source }]);
             if (placeholder && f.secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(f.secret, placeholder);
+            if (this.opts.mode === "sensitive") vault.recordSecrets([{ secret: f.secret, ruleId: SENSITIVE_RULE, source }]);
             continue;
           }
           const last = spans.at(-1);
@@ -20726,13 +20781,12 @@ function sensitiveCopyBelow(dir, reaches = () => true) {
   }
   return void 0;
 }
-var SENSITIVE_FILE_RULE = "sensitive-file";
 function sensitiveWriteTargets(toolInput, paths, cwd) {
   const none = { copies: [], values: [] };
   try {
     if (paths.length === 0 || !/SECRETGATE_[0-9a-f]{12}/.test(JSON.stringify(toolInput ?? null))) return none;
-    const sensitive = new Vault().secretsOf(SENSITIVE_FILE_RULE);
-    const ofFile = (text) => (text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? []).filter((p) => sensitive.some((e) => p.startsWith(e.placeholder)));
+    const sensitive = new Vault().sensitivePlaceholders();
+    const ofFile = (text) => (text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? []).filter((p) => sensitive.some((s) => p.startsWith(s)));
     const values = /* @__PURE__ */ new Set();
     let reproduces = false;
     mapStrings(toolInput, (text) => {
@@ -22407,7 +22461,7 @@ ${masked}
 --- end of ${m.raw} ---`;
     out.masked.push(m.raw);
   }
-  const known = knownSensitiveValues(vault);
+  const known = knownSensitiveValues(vault, cfg.allowlist);
   let scanned = 0;
   for (const m of promptMentions(prompt, cwd)) {
     if (outside.some((o) => o.raw === m.raw) || out.masked.includes(m.raw) || out.withheld.includes(m.raw)) continue;
@@ -22456,7 +22510,7 @@ function promptDecision(input, cfg, opts) {
   const copy = mentionCopy(original, cfg, cwd, allow ? void 0 : vault);
   if (allow && copy.withheld.length === 0) return PASS;
   const knownHits = [];
-  const typed = allow ? copy.text : maskKnownValues(copy.text, knownSensitiveValues(vault), performance.now() + SCAN_DEADLINE_MS / 4, knownHits);
+  const typed = allow ? copy.text : maskKnownValues(copy.text, knownSensitiveValues(vault, cfg.allowlist), performance.now() + SCAN_DEADLINE_MS / 4, knownHits);
   const knownFindings = knownHits.map((k) => ({ ruleId: KNOWN_VALUE_RULE, match: k.secret, secret: k.secret, start: 0, end: 0, entropy: 0, line: 0 }));
   const withKnown = (m) => ({ ...m, findings: [...knownFindings, ...m.findings] });
   const r = allow ? { text: copy.text, findings: [], withheld: false } : withKnown(maskPrompt(typed, vault, cfg));
@@ -22803,7 +22857,7 @@ function postToolUse(input, cfg, lib, decision) {
   const attachment = toolName === "Read" && (response?.type === "image" || response?.type === "pdf") ? response.file : void 0;
   const mediaType = response?.type === "pdf" ? "application/pdf" : attachment?.type;
   const skip = (key, v, parent) => isBinaryField(key, v, parent) || attachment !== void 0 && parent === attachment && key === "base64" && isAttachmentPayload(v, mediaType);
-  const known = mergeKnown(knownSensitiveValues(vault), decision?.values ? loadedValues(vault, decision.values) : []);
+  const known = mergeKnown(knownSensitiveValues(vault, cfg.allowlist), decision?.values ? loadedValues(vault, decision.values) : []);
   const knownUntil = performance.now() + scanDeadlineMs() / 4;
   const base2 = known.length > 0 ? mapStrings(
     filtered.value,
