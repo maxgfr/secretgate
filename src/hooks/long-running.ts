@@ -19,15 +19,35 @@ const RUNNERS = new Set(
 );
 /** What stands between a runner and the script or subcommand it runs. */
 const BETWEEN = new Set(["run", "run-script", "artisan", "manage.py", "./manage.py", "emulators"]);
+/** Options whose value is the next word (`pnpm --filter web dev`): that word is no script's name. */
+const VALUED = new Map<string, RegExp>([
+  ["npm", /^(?:-w|--workspace|-C|--prefix|--userconfig|--globalconfig|--cache|--registry|--script-shell|--loglevel)$/],
+  ["pnpm", /^(?:-F|--filter|--filter-prod|-C|--dir|--workspace-concurrency|--reporter|--loglevel|--store-dir|--registry)$/],
+  ["yarn", /^(?:--cwd|--mutex|--registry|--cache-folder|--modules-folder|--use-yarnrc)$/],
+  ["bun", /^(?:-F|--filter|--cwd|-c|--config|--env-file|-r|--preload)$/],
+]);
 /** What runs the command after it (its options and assignments first). */
 const LAUNCHERS = new Set(["npx", "bunx", "pnpx", "env", "nohup", "time", "exec", "command", "sudo"]);
 const ASSIGNMENT = /^[A-Za-z_]\w*=/;
+
+/** The words of a program's arguments that are neither options nor their values. */
+function plainWords(program: string, args: readonly string[]): string[] {
+  const valued = VALUED.get(program);
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!;
+    // `yarn workspace web dev`: a package's name, too.
+    if (valued?.test(word) || (program === "yarn" && word === "workspace")) i++;
+    else if (!word.startsWith("-")) out.push(word);
+  }
+  return out;
+}
 
 function goesOn(line: readonly string[]): boolean {
   const argv = line.slice(line.findIndex((w) => !ASSIGNMENT.test(w)));
   const program = basename(argv[0] ?? "");
   const args = argv.slice(1);
-  const words = args.filter((a) => !a.startsWith("-"));
+  const words = plainWords(program, args);
   if (LAUNCHERS.has(program)) {
     const at = args.findIndex((a) => !a.startsWith("-"));
     return at >= 0 && goesOn(args.slice(at));
