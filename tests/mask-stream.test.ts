@@ -478,6 +478,19 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
     expect(out()).toMatch(/^SECRETGATE_[0-9a-f]{12,16}\n$/);
   });
 
+  // `cat` of a file that ends on no line break: the last line is the pause's unfinished one.
+  it("holds a key back with its last line, not without it", () => {
+    for (const mode of ["rules", "sensitive"] as const) {
+      const { m, out } = masker(mode);
+      m.push(`first\n${FAKE.privateKey}`);
+      m.flush(true);
+      expect(out(), mode).not.toContain("BEGIN");
+      m.flush();
+      m.end();
+      expect(out(), mode).toMatch(/^(?:first|SECRETGATE_[0-9a-f]{12,16})\nSECRETGATE_[0-9a-f]{12,16}$/);
+    }
+  });
+
   it("gives everything at the end, and forgets a line once it has ended", () => {
     const { m, out } = masker();
     m.push("build ab12cd34");

@@ -268,13 +268,11 @@ export class StreamMasker {
   flush(lines = false, final = false): void {
     if (this.failed || this.pending.length === 0) return;
     let cut = lines ? this.pending.lastIndexOf("\n") + 1 : this.pending.length;
-    if (!final) {
-      // The block may have opened in what is out already.
-      const out = this.context.length;
-      const open = openPemStart(this.context + this.pending, 0, out + this.pending.length);
-      if (open !== undefined) cut = Math.min(cut, Math.max(0, open - out));
-    }
-    if (!lines && !final && cut === this.pending.length) cut = this.holdFrom();
+    // Before a key not closed yet in what would go out (its last line is held back too), opened there or in what is out already.
+    const out = this.context.length;
+    const beforeKey = (at: number): number => Math.min(at, Math.max(0, (openPemStart(this.context + this.pending, 0, out + at) ?? out + at) - out));
+    if (!final) cut = beforeKey(cut);
+    if (!lines && !final && cut === this.pending.length) cut = beforeKey(this.holdFrom());
     if (cut > 0) this.heldAt = !lines && !final && cut < this.pending.length ? performance.now() : undefined;
     if (cut === 0) return;
     const text = this.pending.slice(0, cut);
