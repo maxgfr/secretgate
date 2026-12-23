@@ -24,6 +24,7 @@ import {
   maskSensitiveValues,
   mergeKnown,
   redactReason,
+  restoredNumbers,
   restorePlaceholders,
 } from "../redact.js";
 import { accessViolation, filterSearchOutput, promptScopeViolations } from "../scope.js";
@@ -224,6 +225,12 @@ function redactionMemo() {
   };
 }
 
+// Calls whose arguments are remembered as the model wrote them, and how much text of them.
+const WRITTEN_CALLS_MAX = 4096;
+const WRITTEN_CHARS_MAX = 16 * 1024 * 1024;
+// A tool call's own keys in the history: never a value.
+const CALL_ID_KEYS = new Set(["type", "id", "name", "toolCallId", "toolName"]);
+
 const WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
 const HISTORY_WITHHELD = "[secretgate withheld this part of the conversation: it could not be scanned safely]";
 const UNSCREENED_ATTACHMENTS = "[secretgate removed this prompt's attachments: they could not be checked]";
@@ -289,7 +296,7 @@ function bakedInvocation(): { file: string; args: string[] } | undefined {
 interface PluginContext {
   location?: { directory?: unknown };
   session: {
-    hook(name: "context" | "prompt" | "experimental.idle", callback: (event: any) => unknown): Promise<unknown>;
+    hook(name: "context" | "compaction" | "generate" | "title" | "prompt" | "experimental.idle", callback: (event: any) => unknown): Promise<unknown>;
     get(input: { sessionID: string }): Promise<unknown>;
   };
   tool: {
@@ -360,15 +367,50 @@ const SecretgatePlugin = {
       }
     };
 
-    // OpenCode keeps rewritten args in tool history, including failed calls.
-    // Redact that history immediately before it is sent to the model. The
-    // context messages are AI-SDK shaped: tool history lives in `tool-call` /
+    // The arguments of a call as the model wrote them, by the call's id: each
+    // string a restore changed, or left, and what it was. Bounded by calls and by text.
+    const written = new Map<string, { strings: Map<string, string>; size: number }>();
+    let writtenSize = 0;
+    const rememberWritten = (id: unknown, strings: Map<string, string>): void => {
+      if (typeof id !== "string" || !id || ![...strings].some(([now, before]) => now !== before)) return;
+      let size = 0;
+      for (const [now, before] of strings) size += now.length + before.length;
+      writtenSize += size - (written.get(id)?.size ?? 0);
+      written.delete(id);
+      written.set(id, { strings, size });
+      for (const [oldest, { size: freed }] of written) {
+        if (written.size <= WRITTEN_CALLS_MAX && writtenSize <= WRITTEN_CHARS_MAX) break;
+        written.delete(oldest);
+        writtenSize -= freed;
+      }
+    };
+
+    // Earlier versions of OpenCode 2 keep rewritten args in tool history,
+    // including failed calls: a call this process restored gets back the very
+    // strings the model wrote, whatever their values look like, and while
+    // paused too (as a failed call's error does, see redactError). For any
+    // other call (OpenCode was started again), the vault tells.
+    // Redact that history immediately before it is sent to the model: for a
+    // turn (`context`), and for the requests OpenCode makes of the same
+    // history by itself (a compaction's summary, a title). The
+    // messages are AI-SDK shaped: tool history lives in `tool-call` /
     // `tool-result` content parts, mutated in place. A user message carries the
     // files @-attached to it (as text, or as a text data URL): those never went
     // through the prompt hook, which only saw their names.
     // Never throws: what cannot be scanned is withheld part by part.
-    await ctx.session.hook("context", async (event) => {
+    const redactHistory = async (event: any): Promise<void> => {
       const messages: Array<{ role?: unknown; content?: unknown }> = Array.isArray(event?.messages) ? event.messages : [];
+      for (const message of messages) {
+        for (const part of Array.isArray(message?.content) ? (message.content as any[]) : []) {
+          const strings = part?.type === "tool-call" ? written.get(String(part.id ?? part.toolCallId))?.strings : undefined;
+          if (!strings) continue;
+          try {
+            mutateStringsInPlace(part, (s) => strings.get(s) ?? s);
+          } catch {
+            // Not writable in place: withheld below.
+          }
+        }
+      }
       let off = false;
       try {
         off = isOff(event?.sessionID);
@@ -378,6 +420,7 @@ const SecretgatePlugin = {
       if (off) return;
       // One config, vault and budget per call.
       let redact: ((s: string) => string) | undefined;
+      let numbers: KnownValue[] = [];
       for (const message of messages) {
         for (const part of Array.isArray(message?.content) ? (message.content as any[]) : []) {
           const tool = part?.type === "tool-call" || part?.type === "tool-result";
@@ -392,9 +435,16 @@ const SecretgatePlugin = {
               // Values masked before (a file a write restored them into, inlined by an @mention): their placeholders first.
               const known = knownSensitiveValues(vault, allowlist);
               const until = performance.now() + SCAN_DEADLINE_MS / 4;
+              numbers = restoredNumbers(vault);
               const rules = eventRedactor(vault, "opencode:history", allowlist);
               redact = remembered(allowlist, known.length > 0 ? (s: string) => rules(maskKnownValues(s, known, until)) : rules);
             }
+            if (part.type === "tool-call" && numbers.length > 0)
+              mutateStringsInPlace(
+                part,
+                (s) => s,
+                (key, value) => (CALL_ID_KEYS.has(key) ? value : maskKnownValues(value, numbers)),
+              );
             mutateStringsInPlace(part, redact);
           } catch {
             // The conversation goes on without what could not be scanned.
@@ -406,7 +456,15 @@ const SecretgatePlugin = {
           }
         }
       }
-    });
+    };
+    await ctx.session.hook("context", redactHistory);
+    for (const name of ["compaction", "generate", "title"] as const) {
+      try {
+        await ctx.session.hook(name, redactHistory);
+      } catch {
+        // An OpenCode without that hook: the turn's own remains.
+      }
+    }
 
     // Screen the draft: off switch, scope, sensitive attachments, redaction.
     const screenPrompt = async (sessionID: unknown, parts: PromptPart[]): Promise<void> => {
@@ -777,8 +835,15 @@ const SecretgatePlugin = {
           const used = new Set<string>();
           const place = isPatchTool(tool) ? patchLines : undefined;
           const lookup = vault.lookup();
-          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault, used, place).text);
+          const strings = new Map<string, string>();
+          mutateStringsInPlace(args, (s) => {
+            const { text } = restorePlaceholders(s, vault, used, place);
+            // Two strings that became one: the one with placeholders.
+            if (text !== s || !strings.has(text)) strings.set(text, s);
+            return text;
+          });
           rememberRestored(event, lookup, used);
+          if (used.size > 0) rememberWritten(event?.id ?? event?.callID ?? event?.callId, strings);
           // The values are on disk now: later results are looked through for them.
           vault.markRestored(used);
         } catch {
@@ -805,13 +870,13 @@ const SecretgatePlugin = {
       const result = event.result;
       if (result === null || result === undefined) return;
       if (typeof result === "object") {
-        screenResult(result, event, tool, decision);
+        screenResult(result, event, tool, decision, restored);
         return;
       }
       // Not a shape OpenCode 2 hands over: text is screened as one text part.
       if (typeof result !== "string") return;
       const holder: Record<string, any> = { content: [{ type: "text", text: result }] };
-      screenResult(holder, event, tool, decision);
+      screenResult(holder, event, tool, decision, restored);
       const content: unknown[] = Array.isArray(holder.content) ? holder.content : [];
       event.result = content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n");
     });
@@ -820,7 +885,7 @@ const SecretgatePlugin = {
     // scope filters both; redaction reaches every nested string. A decision
     // the result shows no trace of (a warning, a masked read) rides along as
     // a note: a plugin has no other channel to the user or the model.
-    const screenResult = (result: Record<string, any>, event: any, tool: string, decision: PreDecision | undefined): void => {
+    const screenResult = (result: Record<string, any>, event: any, tool: string, decision: PreDecision | undefined, restored: readonly KnownValue[]): void => {
       try {
         const { off, cfg } = stateFor(event?.sessionID);
         const vault = maskingVault();
@@ -833,7 +898,9 @@ const SecretgatePlugin = {
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
         // Values masked before and now on disk, back verbatim (a Read of a file a write restored them into, a copy's `git diff`): their placeholders first.
         // A command that only loaded a sensitive file into its environment: that file's values too.
-        const known = off ? [] : mergeKnown(knownSensitiveValues(vault, cfg.allowlist), decision?.values ? loadedValues(vault, decision.values) : []);
+        // The values restored into this very call: the model wrote placeholders, it gets placeholders back, while paused too.
+        const mine = loadedValues(vault, [...restored.map((r) => r.placeholder), ...((!off && decision?.values) || [])]);
+        const known = mergeKnown(off ? [] : knownSensitiveValues(vault, cfg.allowlist), mine);
         if (known.length > 0) {
           const until = performance.now() + SCAN_DEADLINE_MS / 4;
           mutateStringsInPlace(

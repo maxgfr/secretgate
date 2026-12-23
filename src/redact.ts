@@ -1112,6 +1112,24 @@ const LOADED_PLAIN = new Set([
   "staging",
 ]);
 
+/**
+ * The numbers a write put back in place of their placeholders, longest first:
+ * no output is looked through for a number (see restoredWorthy), but the
+ * arguments of a past call are, where the model wrote the placeholder.
+ */
+export function restoredNumbers(vault: Vault): KnownValue[] {
+  try {
+    return vault
+      .entries()
+      .filter((e) => e.restored && /^\d{6,64}$/.test(e.secret))
+      .map(({ secret, placeholder }) => ({ secret, placeholder }))
+      .sort((a, b) => b.secret.length - a.secret.length)
+      .slice(0, KNOWN_VALUES_MAX);
+  } catch {
+    return [];
+  }
+}
+
 /** The values behind these placeholders (see LOADED_PLAIN), longest first; none when the vault cannot be read. */
 export function loadedValues(vault: Vault, placeholders: readonly string[]): KnownValue[] {
   let lookup: (p: string) => string | undefined;

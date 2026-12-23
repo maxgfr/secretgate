@@ -351,7 +351,16 @@ describe("OpenCode 2 events", () => {
       time: {},
       location: {},
     }));
-    expect(Object.keys(registered).sort()).toEqual(["context", "execute.after", "execute.before", "experimental.idle", "prompt"]);
+    expect(Object.keys(registered).sort()).toEqual([
+      "compaction",
+      "context",
+      "execute.after",
+      "execute.before",
+      "experimental.idle",
+      "generate",
+      "prompt",
+      "title",
+    ]);
   });
 
   it("redacts the prompt draft in place", async () => {
@@ -442,6 +451,60 @@ describe("OpenCode 2 events", () => {
     const paused = contextEvent("v2off", { path: "copy.txt", content: FAKE.githubPat }, FAKE.githubPat);
     await registered.context!(paused);
     expect(JSON.stringify(paused.messages)).toContain(FAKE.githubPat);
+  });
+
+  // No rule knows a number, and no output is looked through for one.
+  const CODE = "4829" + "1673";
+  const failedPatch = async (oc: OpenCodeHooks, sessionID: string) => {
+    const placeholder = new Vault().recordSecret(CODE, "sensitive-file", "test");
+    const patchText = `*** Begin Patch\n*** Update File: a.txt\n@@\n-RECOVERY_CODE=${placeholder}\n+x\n*** End Patch`;
+    const input = { patchText };
+    await oc["execute.before"]!({ tool: "patch", sessionID, id: "toolu_1", input });
+    expect(input.patchText).toContain(CODE);
+    return { input, patchText, placeholder };
+  };
+
+  it("gives a call's arguments back in the history as the model wrote them, a number too, for every request made of it", async () => {
+    for (const name of ["context", "compaction", "generate", "title"]) {
+      const { input, patchText } = await failedPatch(registered, "v2w");
+      await registered[name]!(contextEvent("v2w", input, "patch verification failed"));
+      expect(input.patchText, name).toBe(patchText);
+    }
+    // Paused as well: the values are the user's, the placeholders the model's.
+    addPause({ scope: "session", target: "v2x", minutes: 60 });
+    const { input, patchText } = await failedPatch(registered, "v2x");
+    await registered.context!(contextEvent("v2x", input, "failed"));
+    expect(input.patchText).toBe(patchText);
+  });
+
+  it("knows a number a write put back once OpenCode was started again", async () => {
+    const { input, patchText } = await failedPatch(registered, "v2y");
+    const again = await openCodeHooks(home);
+    const event = contextEvent("v2y", input, "ran 48291 checks");
+    (event.messages[1]!.content as any[]).push({ type: "tool-call", id: "toolu_9", name: "shell", input: { command: `seq 1${CODE}` } });
+    await again.context!(event);
+    expect(input.patchText).toBe(patchText);
+    // Part of a longer number is another number.
+    expect((event.messages[1]!.content[2] as any).input.command).toBe(`seq 1${CODE}`);
+    expect((event.messages[2]!.content[0] as any).result.value).toBe("ran 48291 checks");
+  });
+
+  it("gives a completed call's result back its placeholders, for a number too", async () => {
+    const { input, placeholder } = await failedPatch(registered, "v2z");
+    const result = shellResult(`applied:\n-RECOVERY_CODE=${CODE}\n+x`);
+    await registered["execute.after"]!({ tool: "patch", sessionID: "v2z", id: "toolu_1", status: "completed", input, result });
+    expect(result.content[0].text).toBe(`applied:\n-RECOVERY_CODE=${placeholder}\n+x`);
+    expect(JSON.stringify(result)).not.toContain(CODE);
+  });
+
+  it("loads in an OpenCode that has none of the hooks for its own requests", async () => {
+    const names: string[] = [];
+    const hook = async (name: string) => {
+      if (["compaction", "generate", "title"].includes(name)) throw new Error(`unknown hook ${name}`);
+      names.push(name);
+    };
+    await SecretgatePlugin.setup({ location: { directory: home }, session: { hook, get: async () => ({}) }, tool: { hook } } as any);
+    expect(names.sort()).toEqual(["context", "execute.after", "execute.before", "experimental.idle", "prompt"]);
   });
 
   // The history is scanned on every turn. A result redacted next to

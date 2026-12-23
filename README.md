@@ -957,7 +957,11 @@ service test complements the deterministic request-capture tests.
 Clean hooks are silent. Path exceptions lift sensitive mode for a file while
 keeping the rules' redaction; the agent's own permissions can still deny access.
 OpenCode also scans tool history before model conversion, including restored
-write arguments and errors. Disabling protection intentionally skips this scan.
+write arguments and errors, for each turn and for the requests it makes of the
+same history by itself (a compaction's summary, a title). Disabling protection
+intentionally skips this scan, but for one thing: a value restored into a call
+goes back to the placeholder the model wrote, in that call's arguments, result
+or error.
 
 Install/uninstall preserve existing rules and foreign hooks, and keep a
 settings file's permissions. Secretgate's own hook entries are updated where
