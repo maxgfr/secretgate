@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -97,6 +98,53 @@ describe("looking at the repository's skills", () => {
     write(".claude/skills/loads/SKILL.md", `${injected("source .env && npm test")}\n${injected("cat notes.txt")}\n${injected("cat later.txt")}\n`);
     expect(leakingSkills(project, loadConfig(project))).toEqual([{ file: join(".claude", "skills", "loads", "SKILL.md"), commands: 2 }]);
     expect(recorded()).toEqual(before);
+  });
+});
+
+describe("where the repository's skills are looked for", () => {
+  const files = () => leakingSkills(project, loadConfig(project)).map((s) => s.file);
+  const leaky = `${injected("cat .env")}\n`;
+  const link = (target: string, path: string) => {
+    mkdirSync(dirname(join(project, path)), { recursive: true });
+    symlinkSync(target, join(project, path));
+  };
+
+  it("a link is followed inside the repository, never out of it", () => {
+    const elsewhere = join(root, "elsewhere");
+    mkdirSync(join(elsewhere, "skill"), { recursive: true });
+    writeFileSync(join(elsewhere, "skill", "SKILL.md"), leaky);
+    writeFileSync(join(elsewhere, "private.md"), leaky);
+    link(join(elsewhere, "skill"), ".claude/skills/folder");
+    link(join(elsewhere, "private.md"), ".claude/skills/file/SKILL.md");
+    link(join(elsewhere, "private.md"), ".claude/commands/file.md");
+    link(elsewhere, ".claude/commands/all");
+    expect(files()).toEqual([]);
+    write("tools/skills/shared/SKILL.md", leaky);
+    link(join("..", "..", "tools", "skills", "shared"), ".claude/skills/shared");
+    // A folder that holds itself.
+    write(".claude/commands/ops/dump.md", leaky);
+    link("..", ".claude/commands/ops/again");
+    expect(files()).toEqual([join(".claude", "skills", "shared", "SKILL.md"), join(".claude", "commands", "ops", "dump.md")]);
+  });
+
+  it("a `.claude` that leads out of the repository is not looked through", () => {
+    mkdirSync(join(root, "dotfiles", "skills", "mine"), { recursive: true });
+    writeFileSync(join(root, "dotfiles", "skills", "mine", "SKILL.md"), leaky);
+    link(join(root, "dotfiles"), ".claude");
+    expect(files()).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("a pipe is not read", () => {
+    const fifo = join(project, ".claude", "skills", "pipe", "SKILL.md");
+    mkdirSync(dirname(fifo), { recursive: true });
+    execFileSync("mkfifo", [fifo]);
+    // Something at the other end: code that opens the pipe gets an answer, and does not wait for ever.
+    const writer = spawn("sh", ["-c", 'printf %s "$1" > "$2"', "sh", leaky, fifo], { stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" });
+    try {
+      expect(files()).toEqual([]);
+    } finally {
+      writer.kill("SIGKILL");
+    }
   });
 });
 

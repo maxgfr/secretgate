@@ -1,7 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { type Dirent, existsSync, opendirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { SecretgateConfig } from "./config.js";
+import { readRegularFile } from "./fs-read.js";
+import { covers, isDirectory } from "./paths.js";
 import { printsGuarded } from "./skill-shell.js";
 
 // A skill (or a command file) can run shell commands as it loads: an
@@ -12,6 +14,9 @@ import { printsGuarded } from "./skill-shell.js";
 
 const FILES_MAX = 500;
 const BYTES_MAX = 1024 * 1024;
+// Names looked at below one `.claude`, and folders deep.
+const ENTRIES_MAX = 10_000;
+const DEPTH_MAX = 16;
 
 const INLINE = /(?:^|\s)!`([^`]+)`/gm;
 const BLOCK = /^[ \t]*```![^\n]*\n([\s\S]*?)^[ \t]*```/gm;
@@ -22,23 +27,62 @@ export function injectedCommands(text: string): string[] {
 }
 
 // `.claude/skills/<name>/SKILL.md` and `.claude/commands/**/*.md`, in `cwd`
-// and every parent up to the repository's root: what a session started here loads.
-function skillFiles(cwd: string): string[] {
-  const files: string[] = [];
-  const list = (dir: string, keep: (path: string) => boolean, recursive: boolean): void => {
-    let names: string[];
-    try {
-      names = readdirSync(dir, { recursive }) as string[];
-    } catch {
-      return;
-    }
-    for (const name of names.sort())
-      if (files.length < FILES_MAX && keep(join(dir, name))) files.push(recursive ? join(dir, name) : join(dir, name, "SKILL.md"));
-  };
+// and every parent up to the repository's root: what a session started here
+// loads. A repository may hold a link to anything: one is followed inside of
+// it only, and what is there is read as a regular file or not at all.
+function skillFiles(cwd: string): Array<{ file: string; real: string }> {
+  const files: Array<{ file: string; real: string }> = [];
+  const dirs: string[] = [];
+  let repository: string | undefined;
   for (let dir = resolve(cwd); dir !== resolve(homedir()); dir = dirname(dir)) {
-    list(join(dir, ".claude", "skills"), (p) => existsSync(join(p, "SKILL.md")), false);
-    list(join(dir, ".claude", "commands"), (p) => p.endsWith(".md"), true);
-    if (existsSync(join(dir, ".git")) || dirname(dir) === dir) break;
+    dirs.push(dir);
+    if (existsSync(join(dir, ".git"))) repository = dir;
+    if (repository !== undefined || dirname(dir) === dir) break;
+  }
+  for (const dir of dirs) {
+    let left = ENTRIES_MAX;
+    // Where a path really leads, when that is inside the repository.
+    const inside = (path: string): string | undefined => {
+      try {
+        const real = realpathSync(path);
+        return covers(repository ?? dir, real) ? real : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const add = (file: string): void => {
+      const real = files.length < FILES_MAX ? inside(file) : undefined;
+      if (real !== undefined) files.push({ file, real });
+    };
+    const namesIn = (path: string): string[] => {
+      const names: string[] = [];
+      if (inside(path) === undefined) return names;
+      try {
+        const listed = opendirSync(path);
+        try {
+          for (let entry: Dirent | null; left > 0 && (entry = listed.readSync()) !== null; left--) names.push(entry.name);
+        } finally {
+          listed.closeSync();
+        }
+      } catch {
+        // Not a folder, or not readable: Claude Code finds nothing there either.
+      }
+      return names.sort();
+    };
+    const seen = new Set<string>();
+    const commands = (path: string, depth: number): void => {
+      const real = inside(path);
+      if (real === undefined || seen.has(real) || depth > DEPTH_MAX) return;
+      seen.add(real);
+      for (const name of namesIn(path)) {
+        const below = join(path, name);
+        if (isDirectory(below)) commands(below, depth + 1);
+        else if (name.endsWith(".md")) add(below);
+      }
+    };
+    const skills = join(dir, ".claude", "skills");
+    for (const name of namesIn(skills)) add(join(skills, name, "SKILL.md"));
+    commands(join(dir, ".claude", "commands"), 0);
   }
   return files;
 }
@@ -46,11 +90,11 @@ function skillFiles(cwd: string): string[] {
 /** The repository's skills that run a command reading a sensitive file, or one out of the scope, as they load; relative to `cwd`. */
 export function leakingSkills(cwd: string, cfg: SecretgateConfig): Array<{ file: string; commands: number }> {
   const out: Array<{ file: string; commands: number }> = [];
-  for (const file of skillFiles(cwd)) {
+  for (const { file, real } of skillFiles(cwd)) {
     try {
-      if (statSync(file).size > BYTES_MAX) continue;
+      const text = readRegularFile(real, BYTES_MAX)?.toString("utf8");
+      if (text === undefined) continue;
       const vars: Record<string, string> = { CLAUDE_SKILL_DIR: dirname(file), CLAUDE_PROJECT_DIR: resolve(cwd) };
-      const text = readFileSync(file, "utf8");
       const shell = /^---\n(?:.*\n)*?shell:\s*["']?powershell/i.test(text) ? "powershell" : "bash";
       const commands = injectedCommands(text).map((c) => c.replace(/\$\{(CLAUDE_(?:SKILL|PROJECT)_DIR)\}/g, (_, name: string) => vars[name]!));
       // An invalid project file makes every output masked: that is no property of the skill.

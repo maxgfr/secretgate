@@ -1,5 +1,6 @@
-import { accessSync, closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
+import { readRegularFile } from "../fs-read.js";
 import { PLACEHOLDER_PREFIX } from "../vault/placeholder.js";
 import { linesOf, parsePatch, takesChunks } from "./codex-patch.js";
 
@@ -90,33 +91,15 @@ function writable(path: string): boolean {
 }
 
 // A file's text; null when Codex cannot read it either (it then names the
-// file and nothing else); undefined when nothing can be said of it. A device
-// or a pipe is never opened: reading one could wait forever, or never end.
+// file and nothing else); undefined when nothing can be said of it: too large,
+// a device or a pipe.
 function contentOf(path: string): string | null | undefined {
-  let fd: number | undefined;
   try {
-    const found = statSync(path);
-    if (found.isDirectory()) return null;
-    if (!found.isFile() || found.size > FILE_MAX) return undefined;
-    // It may have been replaced since: not waiting for a pipe's other end, and looked at again.
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.size > FILE_MAX) return undefined;
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for (;;) {
-      const chunk = Buffer.allocUnsafe(Math.max(64 * 1024, opened.size - total + 1));
-      const read = readSync(fd, chunk, 0, chunk.length, null);
-      if (read === 0) break;
-      total += read;
-      if (total > FILE_MAX) return undefined;
-      chunks.push(chunk.subarray(0, read));
-    }
+    if (statSync(path).isDirectory()) return null;
+    const bytes = readRegularFile(path, FILE_MAX);
     // Codex reads valid UTF-8 only, and keeps the byte order mark.
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+    return bytes && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return null;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
   }
 }
