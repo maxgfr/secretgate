@@ -178,6 +178,15 @@ describe("a command a skill runs as it loads", () => {
       "export -p",
       "declare -x",
       "printenv API_KEY",
+      // One word for a name of its own.
+      "printenv PGPASSWORD",
+      'echo "$PGPASSWORD"',
+      "echo $SSHPASS",
+      "echo $MYSQL_PWD",
+      "echo $REDISCLI_AUTH",
+      "echo $NPMTOKEN",
+      "echo $AZURE_STORAGE_CONNECTION_STRING",
+      "node -p process.env.PGPASSWORD",
       "env | grep -i token",
       "env | grep GITHUB",
       "env | grep -v PATH",
@@ -215,6 +224,7 @@ describe("a command a skill runs as it loads", () => {
       '[ -n "$API_KEY" ] && echo set',
       'echo "$GITHUB_TOKEN" | docker login --password-stdin',
       "KEY=abc; echo $KEY",
+      "echo $PGPASSFILE $PGHOST $GIT_ASKPASS $BYPASS $MONKEY $TOKENIZER $OLDPWD",
       "echo 'set $API_KEY first'",
     ])("an ordinary command runs: %s", async (command) => {
       expect(await ask(command)).toBeUndefined();

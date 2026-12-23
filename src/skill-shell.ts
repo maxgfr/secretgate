@@ -1,5 +1,6 @@
 import { basename, resolve } from "node:path";
 import type { SecretgateConfig } from "./config.js";
+import { namesCredential } from "./credential-names.js";
 import { preToolPolicy } from "./hooks/policy.js";
 import { exists, sensitivePathMatch } from "./paths.js";
 import { analyzeShell } from "./shell-paths.js";
@@ -110,26 +111,6 @@ function scriptReads(command: string, cfg: SecretgateConfig, cwd: string, until:
 }
 
 // ---- The environment
-
-const CREDENTIAL = new Set(
-  "PASSWORD PASSWORDS PASSWD PASS PASSPHRASE PWD SECRET SECRETS TOKEN TOKENS KEY KEYS APIKEY APIKEYS CREDENTIAL CREDENTIALS CREDS AUTH PAT DSN".split(" "),
-);
-// A file's place, a size, a name: said of a credential, not the credential.
-const ABOUT = new Set(
-  "SOCK SOCKET FILE FILES PATH DIR NAME HOST PORT TTL TYPE METHOD EXPIRY EXPIRES EXPIRATION LENGTH SIZE COUNT MAX MIN LIMIT PUBLIC".split(" "),
-);
-const STORE_URL = /^(?:\w+_)?(?:DATABASE|DB|REDIS|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|MYSQL|AMQP|RABBITMQ|SENTRY)_UR[IL]$/;
-
-/** Is a variable of this name one that holds a credential? */
-export function namesCredential(name: string): boolean {
-  if (/^(?:OLD)?PWD$/.test(name)) return false;
-  const words = name
-    .replace(/([a-z\d])([A-Z])/g, "$1_$2")
-    .toUpperCase()
-    .split("_");
-  if (STORE_URL.test(words.join("_"))) return true;
-  return words.some((w) => CREDENTIAL.has(w)) && !words.some((w) => ABOUT.has(w));
-}
 
 // A dump cut down to its names, to a count, or to the lines that hold a plain word.
 function narrowed(argv: readonly string[]): boolean {
