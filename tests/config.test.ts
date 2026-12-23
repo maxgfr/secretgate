@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -63,5 +63,29 @@ describe("trust is judged on the bytes that were parsed", () => {
     setTrust([file]);
     expect(loadConfig(root).allowlist.rules).toContain("x");
     expect(JSON.parse(readFileSync(join(home, "trusted.json"), "utf8")).files[file]).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe("the user's own config.json", () => {
+  const file = () => join(home, "config.json");
+
+  it("is missing when nothing has that name: no error", () => {
+    expect(loadConfig(root).userError).toBeUndefined();
+  });
+
+  it("is an error, not a missing file, when it is there and cannot be read", () => {
+    mkdirSync(file());
+    expect(loadConfig(root).userError).toEqual({ file: file(), message: "unreadable (not a regular file, or too large)" });
+  });
+
+  it.skipIf(process.platform === "win32")("is an error when it is a link that leads nowhere", () => {
+    symlinkSync(join(home, "dotfiles", "config.json"), file());
+    expect(loadConfig(root).userError?.message).toBe("unreadable (ENOENT)");
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("is an error when its permissions keep secretgate out", () => {
+    writeFileSync(file(), JSON.stringify({ blockSkillCommands: true }));
+    chmodSync(file(), 0);
+    expect(loadConfig(root)).toMatchObject({ blockSkillCommands: false, userError: { file: file(), message: "unreadable (EACCES)" } });
   });
 });

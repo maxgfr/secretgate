@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { loadConfig } from "../src/config.js";
 import { handleClaudeCode } from "../src/hooks/claude-code.js";
+import { handleCodex } from "../src/hooks/codex.js";
 import { recordSensitiveCopies } from "../src/hooks/tool-decisions.js";
 import { injectedCommands, leakingSkills } from "../src/skill-commands.js";
 
@@ -170,6 +171,18 @@ describe("a command a skill runs as it loads", () => {
     expect(await ask("cat .env")).toBeUndefined();
     write(".secretgate.json", JSON.stringify({ blockSkillCommands: true }));
     expect(await ask("cat .env")).toBeUndefined();
+  });
+
+  it("is still blocked, and the user told, when config.json is there and cannot be read", async () => {
+    mkdirSync(join(process.env.SECRETGATE_HOME!, "config.json"));
+    expect(await ask("cat .env")).toMatchObject({ permissionDecision: "deny" });
+    expect(await ask("git status")).toBeUndefined();
+    const call = { hook_event_name: "PreToolUse", session_id: "told", cwd: project, tool_name: "Bash", tool_input: { command: "git status" } };
+    for (const host of [handleClaudeCode, handleCodex]) {
+      const say = async (n: number) => (await host("pre-tool-use", JSON.stringify({ ...call, session_id: host.name, tool_use_id: `${n}` }))).stdout;
+      expect(JSON.parse(await say(1)).systemMessage, host.name).toContain("none of its options applies");
+      expect(await say(2), host.name).not.toContain("none of its options applies");
+    }
   });
 
   it("is then blocked when its output would have been masked or withheld, and only then", async () => {

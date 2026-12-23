@@ -1050,9 +1050,18 @@ function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled:
   const placeholderNote = deadPlaceholders(input, cfg);
   if (placeholderNote) result = addSystemMessage(result, placeholderNote);
   if (decision) result = addSystemMessage(result, decisionMessage(decision));
-  const notice = opts.codex && !disabled && updated === undefined ? partialOutputNotice(input, call, cfg, cwd) : undefined;
+  // Codex shows a notice that goes alone only (see codex.ts).
+  const mayTell = !disabled && (!opts.codex || updated === undefined);
+  const configNote = mayTell && cfg.userError && firstInSession(input, "user-config") ? userConfigNotice(cfg.userError) : undefined;
+  if (configNote) result = addSystemMessage(result, configNote);
+  const partial = opts.codex && mayTell ? partialOutputNotice(input, call, cfg, cwd) : undefined;
+  const notice = opts.codex ? [configNote, partial].filter((n) => n !== undefined).join("\n") : "";
   return notice ? { ...result, notice } : result;
 }
+
+// Every option at its default: the user may have asked for more.
+const userConfigNotice = (error: { file: string; message: string }): string =>
+  `secretgate: ${error.file} is ${error.message}, so none of its options applies (secrets are still masked, with the default options). Fix it to have them back. Said once per session.`;
 
 // Codex hands the model what a command has printed so far when the call
 // outlasts its yield time, and no hook runs for that. A command made to go on

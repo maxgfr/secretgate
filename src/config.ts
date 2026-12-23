@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { type ParseError, parse as parseJsonc, printParseErrorCode } from "jsonc-parser";
 import type { UserAllowlist } from "./engine/allowlist.js";
 import { writeFileAtomic } from "./fs-atomic.js";
+import { readRegularFile } from "./fs-read.js";
 import { canonical } from "./paths.js";
 import { defaultVaultHome } from "./vault/vault.js";
 import { readVerifierConfig, type VerifierConfig } from "./verifier/config.js";
@@ -57,7 +58,7 @@ export interface SecretgateConfig {
   scopes: ScopeConfig[];
   /** A project `.secretgate.json` that could not be used — tool calls fail closed. */
   error?: { file: string; message: string };
-  /** The user's own config.json when it is not valid JSON: every option in it is off, or at its default. */
+  /** The user's own config.json when it cannot be read or is not valid JSON: every option in it is off, or at its default. */
   userError?: { file: string; message: string };
   /** The experimental verifier (global config only: off by default, see docs/verifier.md). */
   verifier: VerifierConfig;
@@ -67,13 +68,19 @@ export interface SecretgateConfig {
 // README examples are commented. Parsed by VS Code's own jsonc-parser. The
 // hash is taken over the very bytes that were parsed: reading the file a
 // second time to hash it would let it change in between.
+// `missing`: nothing has that name. A file that is there and cannot be read (its
+// permissions, a link that leads nowhere) is not missing: what it asks for is unknown.
+const CONFIG_MAX = 16 * 1024 * 1024;
 export function readJsonFile(path: string): { ok: true; value: unknown; hash: string } | { ok: false; missing: boolean; message: string } {
-  let bytes: Buffer;
+  let bytes: Buffer | undefined;
   try {
-    bytes = readFileSync(path);
-  } catch {
-    return { ok: false, missing: true, message: "unreadable" };
+    bytes = readRegularFile(path, CONFIG_MAX);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if ((code === "ENOENT" || code === "ENOTDIR") && !isThere(path)) return { ok: false, missing: true, message: "missing" };
+    return { ok: false, missing: false, message: `unreadable (${code ?? "unknown error"})` };
   }
+  if (bytes === undefined) return { ok: false, missing: false, message: "unreadable (not a regular file, or too large)" };
   const raw = bytes.toString("utf8");
   const errors: ParseError[] = [];
   const value = parseJsonc(raw, errors, { allowTrailingComma: true, disallowComments: false });
@@ -83,6 +90,15 @@ export function readJsonFile(path: string): { ok: true; value: unknown; hash: st
     return { ok: false, missing: false, message: `not valid JSON: ${printParseErrorCode(e.error)} at line ${line}` };
   }
   return { ok: true, value, hash: sha256Bytes(bytes) };
+}
+
+function isThere(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const sha256Bytes = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
