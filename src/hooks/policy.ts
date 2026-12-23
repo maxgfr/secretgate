@@ -17,7 +17,7 @@ import { isPolicyFile, mayModify, toolCallScopeViolation } from "../scope.js";
 import { Vault } from "../vault/vault.js";
 import { analyzeShell, type PathRef, type ShellAnalysis, secretgateInvocation } from "../shell-paths.js";
 import type { NormalizedToolCall } from "./tool-call.js";
-import { isSensitiveCopy, restoredValuesIn, sensitiveCopyBelow } from "./tool-decisions.js";
+import { isSensitiveCopy, restoredValuesIn, sensitiveCopyBelow, withoutRecording } from "./tool-decisions.js";
 
 // What happens to a tool call's OUTPUT, decided before the call runs, for
 // every host. secretgate never stops the agent: the call always runs, and the
@@ -490,7 +490,16 @@ function shellDestinations(analysis: ShellAnalysis, base: string, groups?: Reado
 
 const shellCwd = (call: NormalizedToolCall, cwd: string): string => (call.workdir ? resolve(cwd, expandHome(call.workdir)) : cwd);
 
-export function preToolPolicy(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, opts: { disabled: boolean }): PreDecision | undefined {
+/** The same decision for a call nobody makes (`status`, a skill's command): nothing is recorded, in the vault or beside it. */
+export const classifyCall = (call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, disabled: boolean): PreDecision | undefined =>
+  withoutRecording(() => preToolPolicy(call, cfg, cwd, { disabled, classify: true }));
+
+export function preToolPolicy(
+  call: NormalizedToolCall,
+  cfg: SecretgateConfig,
+  cwd: string,
+  opts: { disabled: boolean; classify?: boolean },
+): PreDecision | undefined {
   return withPathCache(() => {
     const decisions: Array<PreDecision | undefined> = [];
     if (cfg.error && !touchesOnly(call, cfg.error.file, cwd)) {
@@ -516,6 +525,7 @@ export function preToolPolicy(call: NormalizedToolCall, cfg: SecretgateConfig, c
       // Only loaded into its environment (`source .env && npm test`): its
       // output is masked for that file's values and by the rules.
       if (
+        !opts.classify &&
         !scope &&
         sensitive &&
         decision.action === "mask-output" &&

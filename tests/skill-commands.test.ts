@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { loadConfig } from "../src/config.js";
 import { handleClaudeCode } from "../src/hooks/claude-code.js";
+import { recordSensitiveCopies } from "../src/hooks/tool-decisions.js";
 import { injectedCommands, leakingSkills } from "../src/skill-commands.js";
 
 // What a skill runs as it loads reaches the model through no hook.
@@ -76,6 +77,26 @@ describe("leakingSkills", () => {
     write(".claude/skills/b/SKILL.md", `${injected("cat .env")}\n`);
     writeFileSync(join(process.env.SECRETGATE_HOME!, "allowlist.json"), JSON.stringify({ paths: [".env"] }));
     expect(leakingSkills(project, loadConfig(project))).toEqual([]);
+  });
+});
+
+describe("looking at the repository's skills", () => {
+  const recorded = () => {
+    const base = process.env.SECRETGATE_HOME!;
+    return (readdirSync(base, { recursive: true }) as string[])
+      .sort()
+      .map((name) => [name, statSync(join(base, name)).isFile() ? readFileSync(join(base, name), "utf8") : ""]);
+  };
+
+  it("records nothing: neither the values of a file a command loads, nor what became of a copy", () => {
+    write(".env", `SERVICE_PASSWORD=${"Kite!9"}${"#Fern"}\n`);
+    write("notes.txt", "copied\n");
+    // Copies a call was about to make: one is there, the other not yet.
+    recordSensitiveCopies([join(project, "notes.txt"), join(project, "later.txt")]);
+    const before = recorded();
+    write(".claude/skills/loads/SKILL.md", `${injected("source .env && npm test")}\n${injected("cat notes.txt")}\n${injected("cat later.txt")}\n`);
+    expect(leakingSkills(project, loadConfig(project))).toEqual([{ file: join(".claude", "skills", "loads", "SKILL.md"), commands: 2 }]);
+    expect(recorded()).toEqual(before);
   });
 });
 

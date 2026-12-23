@@ -242,6 +242,20 @@ function recordRestoredValues(path: string, values: readonly string[]): void {
   writeFileAtomic(copyPath(path), JSON.stringify({ path, createdAt: Date.now(), values: all }), 0o600);
 }
 
+// Set while a question is answered that decides nothing: no entry is dropped or pinned.
+let asking = false;
+
+/** What `fn` returns, having asked what is recorded and changed none of it. */
+export function withoutRecording<T>(fn: () => T): T {
+  const before = asking;
+  asking = true;
+  try {
+    return fn();
+  } finally {
+    asking = before;
+  }
+}
+
 // The entry an entry file holds, when it still holds: see above.
 function liveEntry(file: string): CopyEntry | undefined {
   let entry: CopyEntry;
@@ -254,7 +268,7 @@ function liveEntry(file: string): CopyEntry | undefined {
   if (entry.values !== undefined && !(Array.isArray(entry.values) && entry.values.every((v) => typeof v === "string"))) return undefined;
   const drop = (): undefined => {
     try {
-      rmSync(file, { force: true });
+      if (!asking) rmSync(file, { force: true });
     } catch {
       // Read-only state: it counts for nothing all the same.
     }
@@ -272,6 +286,7 @@ function liveEntry(file: string): CopyEntry | undefined {
     return same ? entry : drop();
   }
   if (st.ctimeMs < entry.createdAt - CTIME_SLACK_MS) return drop();
+  if (asking) return entry;
   try {
     writeFileAtomic(file, JSON.stringify({ ...entry, pin: { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs } }), 0o600);
   } catch {

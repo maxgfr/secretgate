@@ -1,7 +1,7 @@
 import { basename, resolve } from "node:path";
 import type { SecretgateConfig } from "./config.js";
 import { namesCredential } from "./credential-names.js";
-import { preToolPolicy } from "./hooks/policy.js";
+import { classifyCall } from "./hooks/policy.js";
 import { exists, sensitivePathMatch } from "./paths.js";
 import { analyzeShell } from "./shell-paths.js";
 
@@ -29,7 +29,7 @@ export function printsGuarded(command: string, cfg: SecretgateConfig, cwd: strin
   const until = performance.now() + CHECK_MS;
   for (const reading of readings(command)) {
     if (performance.now() > until) return true;
-    const decision = preToolPolicy({ kind: "shell", paths: [], command: reading }, cfg, cwd, { disabled });
+    const decision = classifyCall({ kind: "shell", paths: [], command: reading }, cfg, cwd, disabled);
     if (decision !== undefined && decision.action !== "warn") return true;
     if (!disabled && (scriptReads(reading, cfg, cwd, until) || printsEnvironment(reading, cwd))) return true;
   }
@@ -190,11 +190,11 @@ const PS_NAMED = /(?:\$\{?env:|\benv:[\\/]?|GetEnvironmentVariable\s*\(\s*["'])(
 
 function powershellPrints(command: string, cfg: SecretgateConfig, cwd: string, disabled: boolean): boolean {
   const guarded = (path: string): boolean => {
-    const decision = preToolPolicy({ kind: "read", paths: [path] }, cfg, cwd, { disabled });
+    const decision = classifyCall({ kind: "read", paths: [path] }, cfg, cwd, disabled);
     return decision !== undefined && decision.action !== "warn";
   };
   // A project file that cannot be read may have held a scope.
-  const whole = preToolPolicy({ kind: "other", paths: [] }, cfg, cwd, { disabled });
+  const whole = classifyCall({ kind: "other", paths: [] }, cfg, cwd, disabled);
   if (whole !== undefined && whole.action !== "warn") return true;
   if (!disabled && (PS_DUMP.test(command) || [...command.matchAll(PS_NAMED)].some((m) => namesCredential(m[1]!)))) return true;
   for (const statement of command.split(/;|\n|&&|\|\|/)) {
