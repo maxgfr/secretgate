@@ -220,6 +220,7 @@ const STATE_ENTRIES = [
   "bin",
   "decisions",
   "sensitive-copies",
+  "opencode-calls.jsonl",
   "shell-rc.json",
   "pending",
   "run",

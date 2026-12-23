@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -535,6 +535,36 @@ describe("OpenCode 2 events", () => {
       await registered.context!(event);
       expect(call).toEqual({ type: "tool-call", id: "toolu_1", name, input: asked, providerExecuted: false });
     }
+  });
+
+  // The process that restored it is gone, and no rule nor any list of known values tells such a code.
+  it("gives a call's placeholders back once OpenCode was started again, from a private record that holds no value", async () => {
+    const vault = new Vault();
+    const code = "4829-" + "1673";
+    const placeholder = vault.recordSecret(code, "sensitive-file", "test");
+    const mode = vault.recordSecret("write", "sensitive-file", "test");
+    const asked = { patchText: `*** Begin Patch\n*** Update File: a.txt\n@@\n-RECOVERY_CODE=${placeholder}\n+write ${mode}\n*** End Patch` };
+    const input = structuredClone(asked);
+    await registered["execute.before"]!({ tool: "patch", sessionID: "v2q", id: "toolu_1", input });
+    expect(input.patchText).toContain(code);
+    const record = join(home, "opencode-calls.jsonl");
+    expect(statSync(record).mode & 0o777).toBe(0o600);
+    expect(readFileSync(record, "utf8")).not.toMatch(/4829|RECOVERY|write/);
+    // A line cut by a crash, one that is not a record.
+    appendFileSync(record, '{"id":"toolu_1","at":[[["patchText"],"x"]]}\n{"id":"tool');
+    const again: OpenCodeHooks = {};
+    const hook = async (name: string, callback: OpenCodeHooks[string]) => {
+      again[name] = callback;
+    };
+    await SecretgatePlugin.setup({ location: { directory: home }, session: { hook, get: async () => ({}) }, tool: { hook } } as any);
+    const event = contextEvent("v2q", input, "patch verification failed");
+    await again.context!(event);
+    expect((event.messages[1]!.content[1] as any).input).toEqual(asked);
+    // Another call's own words are its own.
+    const other = contextEvent("v2q", { path: "write", content: `write ${code}` }, "done");
+    (other.messages[1]!.content[1] as any).id = "toolu_2";
+    await again.context!(other);
+    expect((other.messages[1]!.content[1] as any).input).toEqual({ path: "write", content: `write ${code}` });
   });
 
   it("knows a number a write put back once OpenCode was started again", async () => {

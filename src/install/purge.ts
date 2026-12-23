@@ -235,6 +235,7 @@ const HOME_ENTRIES = new Set([
   "config.json",
   "decisions",
   "disabled.json",
+  "opencode-calls.jsonl",
   "pending",
   "run",
   "salt",

@@ -965,7 +965,10 @@ write arguments and errors, for each turn and for the requests it makes of the
 same history by itself (a compaction's summary, a title). Disabling protection
 intentionally skips this scan, but for one thing: a value restored into a call
 goes back to the placeholder the model wrote, in that call's arguments, result
-or error.
+or error. For a conversation resumed later, secretgate keeps where the
+placeholders of each such call stood in `opencode-calls.jsonl` in its home
+(0600, 4 MB at most): the call's id, the positions and the placeholders, no
+value and no other text.
 
 Install/uninstall preserve existing rules and foreign hooks, and keep a
 settings file's permissions. Secretgate's own hook entries are updated where
