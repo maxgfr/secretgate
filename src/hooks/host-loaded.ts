@@ -132,6 +132,11 @@ interface Block {
   at: number;
 }
 
+// The first and last line of a patch in a command: alone on their line in a
+// heredoc, against a quote in `apply_patch '*** Begin Patch…*** End Patch'`.
+const BEGINS = /(?:^|["'])\s*\*\*\* Begin Patch$/;
+const ENDS = /^\*\*\* End Patch(?=\s*$|["'])/;
+
 // The patches in a text, envelope included. `all`: the text is a patch, well formed or not.
 function patchBlocks(text: string, all: boolean): Block[] {
   if (all) return text.includes("*** ") ? [{ text, at: 0 }] : [];
@@ -139,11 +144,13 @@ function patchBlocks(text: string, all: boolean): Block[] {
   let open: number | undefined;
   let at = 0;
   for (const line of text.split("\n")) {
-    if (open === undefined && trim(line) === "*** Begin Patch") open = at;
+    if (open === undefined && BEGINS.test(trim(line))) open = at + line.lastIndexOf("*** Begin Patch");
+    const end = open === undefined ? null : ENDS.exec(line);
+    if (open !== undefined && end) {
+      blocks.push({ text: text.slice(open, at + end[0].length), at: open });
+      open = undefined;
+    }
     at += line.length + 1;
-    if (open === undefined || line.trimEnd() !== "*** End Patch") continue;
-    blocks.push({ text: text.slice(open, at - 1), at: open });
-    open = undefined;
   }
   if (open !== undefined) blocks.push({ text: text.slice(open), at: open });
   return blocks;

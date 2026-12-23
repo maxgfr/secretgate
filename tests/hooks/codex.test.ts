@@ -128,6 +128,26 @@ describe("Codex PreToolUse", () => {
     }
   });
 
+  it("keeps the placeholders of AGENTS.md in a patch the shell gets between quotes", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true, maskBashOutput: false }));
+    const agents = ["*** Add File: AGENTS.md", `+A=${placeholder}`];
+    const env = ["*** Add File: .env", `+B=${placeholder}`];
+    const patch = (...files: string[]) => ["*** Begin Patch", ...files, "*** End Patch"].join("\n");
+    const commands: ((patch: string) => string)[] = [
+      (p) => `apply_patch '${p}'`,
+      (p) => `cd . && apply_patch "${p}" && echo ok`,
+      (p) => `printf '%s\\n' '${p}' | apply_patch`,
+    ];
+    for (const command of commands) {
+      expect(await handleCodex("pre-tool-use", pre("exec_command", { cmd: command(patch(...agents)) }))).toEqual({ stdout: "", exit: 0 });
+      const { stdout } = await handleCodex("pre-tool-use", pre("exec_command", { cmd: command(patch(...agents, ...env)) }));
+      expect(JSON.parse(stdout).hookSpecificOutput.updatedInput.cmd).toBe(
+        command(patch(...agents, ...env)).replace(`+B=${placeholder}`, `+B=${FAKE.githubPat}`),
+      );
+    }
+  });
+
   it("restores what a patch writes to other files than AGENTS.md, and refuses the call when that cannot be told apart", async () => {
     const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
     const patch = (...agents: string[]) => ["*** Begin Patch", ...agents, "*** Add File: .env", `+B=${placeholder}`, "*** End Patch"].join("\n");
