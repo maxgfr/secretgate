@@ -61,6 +61,7 @@ export function streamCase(seed: number, mode: StreamMode): StreamCase {
     () => `token ${token()} accepted`,
     () => `Authorization: Bearer ${random()}`,
     () => `password=${password()}`,
+    () => `db_password="${secrets.length > 0 ? planted(`${pick(secrets)}-${word(ALNUM, 6 + below(6))}`) : password()}"`,
     () => `api_key:\n${random()}`,
     () => `-----BEGIN ${"PRIVATE KEY-----"}\n${planted(word(ALNUM, 64))}\n${planted(word(ALNUM, 64))}\n-----END ${"PRIVATE KEY-----"}`,
   ];

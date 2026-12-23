@@ -1061,7 +1061,7 @@ export function aloneScope(secret: string): "text" | "line" {
   const words = /^[A-Za-z]+(?:[-_.][A-Za-z]+)*$/.test(secret);
   return words && !LOADED_PLAIN.has(secret.toLowerCase()) && !/^(?:assistant|username|password)$/i.test(secret) ? "text" : "line";
 }
-const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
+export const isWordChar = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9_]/.test(c);
 
 /**
  * The values worth looking for in any output (see above); none when the vault

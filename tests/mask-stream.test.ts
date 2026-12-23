@@ -342,6 +342,45 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
     expect(out().match(PLACEHOLDER)).toHaveLength(8);
   });
 
+  // Its start is out once it is held no longer, and is a value of its own until the rest comes.
+  it("masks a password whole in what follows, when its end came long after its start", () => {
+    const END = "Grove" + "!42";
+    for (const after of [
+      [`${END}"\nretry ${FERN}${END}\n`],
+      [`${END}"\n`, `retry ${FERN}${END}\n`],
+      [`${END}"\nretry ${FERN}${END.slice(0, 3)}`, `${END.slice(3)}\n`],
+    ]) {
+      const { m, out } = masker();
+      m.push(`password="${FERN}`);
+      m.flush();
+      vi.advanceTimersByTime(HOLD_MS);
+      m.flush();
+      for (const piece of after) {
+        m.push(piece);
+        m.flush(true);
+      }
+      m.end();
+      expect(out(), String(after)).toMatch(/^password="SECRETGATE_[0-9a-f]{12,16}\[secretgate:masked\]"\nretry SECRETGATE_[0-9a-f]{12,16}\n$/);
+    }
+  });
+
+  it("masks a password that begins with another one whole, whichever was known first", () => {
+    const longer = `${FERN}-2` + "024Xq";
+    const vault = new Vault();
+    vault.recordSecret(FERN, "sensitive-file", "test");
+    for (const known of [[], knownSensitiveValues(vault)]) {
+      let out = "";
+      const m = new StreamMasker({ vault, known, source: "test", write: (s) => (out += s) });
+      m.push(`password="${FERN}"\n`);
+      m.flush(true);
+      m.push(`db_password="${longer}"\nretry ${longer}, not ${FERN}\n`);
+      m.flush(true);
+      m.push(`again ${longer}\n`);
+      m.end();
+      expect(out).toMatch(/^password="(SECRETGATE_[0-9a-f]{12,16})"\ndb_password="(SECRETGATE_[0-9a-f]{12,16})"\nretry \2, not \1\nagain \2\n$/);
+    }
+  });
+
   // Read without its name, a value that ends on `=` passes for a name with no value.
   it("masks an assignment of a sensitive file cut from its value, however long the pause", () => {
     const value = Buffer.from("abcd1").toString("base64");
@@ -421,6 +460,8 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
       cut.m.end();
       const what = `seed ${seed}: ${JSON.stringify(steps)}`;
       for (const secret of secrets) if (!whole.out().includes(secret)) expect(cut.out(), what).not.toContain(secret);
+      // Nor its end: what begins it may be known already.
+      for (const end of secrets.map((s) => s.slice(-6))) if (!whole.out().includes(end)) expect(cut.out(), what).not.toContain(end);
       const lines = cut.out().split("\n");
       for (const line of ordinary) if (whole.out().split("\n").includes(line)) expect(lines, what).toContain(line);
     }

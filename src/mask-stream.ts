@@ -9,11 +9,11 @@ import { UNSCANNED_OUTPUT_NOTICE } from "./hooks/scan-budget.js";
 import {
   detectWindows,
   expandCopies,
+  isWordChar,
   type KnownValue,
   knownSensitiveValues,
   loadedValues,
   MAX_ROUNDS,
-  maskKnownValues,
   maskSensitiveValues,
   mergeKnown,
   mergeSpans,
@@ -203,6 +203,12 @@ const marksOf = ({ ruleId, alone, listed }: SecretRecord): number => (ruleId ===
 /** What follows an output in which a value had to become the marker: nobody would know otherwise. */
 export const MARKER_NOTICE = `[secretgate: its vault could not store some values, so they are masked as ${UNRESTORABLE_MARKER}: such a value cannot be restored, and a file written with it needs the real value put back by hand]`;
 
+interface KnownSpan {
+  start: number;
+  end: number;
+  placeholder: string;
+}
+
 export class StreamMasker {
   private pending = "";
   private failed = false;
@@ -211,6 +217,9 @@ export class StreamMasker {
   private context = "";
   /** Whether that begins inside a line. */
   private contextCut = false;
+  /** The same end as it was printed, whatever was known, and whether that begins inside a line. */
+  private printed = "";
+  private printedCut = false;
   /** The same end, as the rules left it. */
   private masked = "";
   private readonly cursor = sensitiveStart();
@@ -363,7 +372,7 @@ export class StreamMasker {
     const { allowlist, source, mode } = this.opts;
     const deadline = performance.now() + ROUND_DEADLINE_MS;
     const at = this.context.length;
-    const text = this.context + this.maskKnown(raw);
+    const text = this.context + this.maskKnown(raw, end);
     const first = detectWindows(text + end, { allowlist }, deadline);
     const withheld = first.safeEnd < text.length;
     const scanned = text.slice(0, Math.max(at, first.safeEnd));
@@ -379,6 +388,7 @@ export class StreamMasker {
       out = next;
     }
     [this.context, this.contextCut] = lookback(text);
+    [this.printed, this.printedCut] = lookback(this.printed + raw);
     [this.masked] = lookback(this.masked + out);
     if (withheld) out += `\n${UNSCANNED_OUTPUT_NOTICE}\n`;
     if (mode !== "sensitive") return out;
@@ -387,21 +397,95 @@ export class StreamMasker {
 
   // The values known before, in text about to go out: what sensitive mode
   // masked earlier, and what was found earlier in this output.
-  private maskKnown(raw: string): string {
-    const { known = [] } = this.opts;
-    const at = this.context.length;
-    // One whose start is out: the rest of it.
+  private maskKnown(raw: string, end: string): string {
+    let from = this.restOfKnown(raw);
+    let spans = this.knownSpans(raw, from);
+    if ((from > 0 || spans.length > 0 || this.printed !== this.context) && this.learnLonger(raw, end)) {
+      from = this.restOfKnown(raw);
+      spans = this.knownSpans(raw, from);
+    }
+    const pieces: string[] = from > 0 ? [UNRESTORABLE_MARKER] : [];
+    let done = from;
+    for (const s of spans) {
+      if (s.end <= done) continue;
+      // One that begins inside another and goes on after it: the rest of it.
+      pieces.push(raw.slice(done, Math.max(done, s.start)), s.start < done ? UNRESTORABLE_MARKER : s.placeholder);
+      done = s.end;
+    }
+    pieces.push(raw.slice(done));
+    return pieces.join("");
+  }
+
+  // Where the end of a known value whose start is out stops in `raw`.
+  private restOfKnown(raw: string): number {
+    const at = this.printed.length;
     let cut = 0;
     for (const secret of this.values()) {
       const from = Math.max(0, at - secret.length + 1);
-      const around = this.context.slice(from) + raw.slice(0, secret.length - 1);
+      const around = this.printed.slice(from) + raw.slice(0, secret.length - 1);
       for (let i = around.indexOf(secret); i !== -1 && from + i < at; i = around.indexOf(secret, i + 1)) cut = Math.max(cut, from + i + secret.length - at);
     }
-    // The character before tells whether a value begins a word.
-    const edge = cut > 0 ? "" : this.context.slice(-1);
-    let text = maskKnownValues(edge + raw.slice(cut), known, performance.now() + ROUND_DEADLINE_MS / 4).slice(edge.length);
-    for (const [secret, placeholder] of this.known) if (text.includes(secret)) text = text.split(secret).join(placeholder);
-    return (cut > 0 ? UNRESTORABLE_MARKER : "") + text;
+    return cut;
+  }
+
+  // Where known values stand in `raw` after `from`, in order, the longest
+  // first where several begin (one may be the start of another): what sensitive
+  // mode masked earlier as a word, what was found in this output anywhere.
+  private knownSpans(raw: string, from: number): KnownSpan[] {
+    const spans: KnownSpan[] = [];
+    const before = (at: number): string | undefined => (at > from ? raw[at - 1] : from > 0 ? undefined : this.printed.at(-1));
+    const look = (secret: string, placeholder: string, word: boolean): void => {
+      const head = word && isWordChar(secret[0]);
+      const tail = word && isWordChar(secret.at(-1));
+      for (let at = raw.indexOf(secret, from); at !== -1; ) {
+        const end = at + secret.length;
+        const apart = !(head && isWordChar(before(at))) && !(tail && isWordChar(raw[end]));
+        if (apart) spans.push({ start: at, end, placeholder });
+        at = raw.indexOf(secret, apart ? end : at + 1);
+      }
+    };
+    const deadline = performance.now() + ROUND_DEADLINE_MS / 4;
+    for (const { secret, placeholder } of this.opts.known ?? []) {
+      if (performance.now() > deadline) break;
+      look(secret, placeholder, true);
+    }
+    for (const [secret, placeholder] of this.known) look(secret, placeholder, false);
+    return spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  }
+
+  // A value that goes on past a known one (its start went out before the rest
+  // came; another password begins with it) is only told while that one is not
+  // replaced. Learned first, it is what its copies are. Was there one?
+  private learnLonger(raw: string, end: string): boolean {
+    const at = this.printed.length;
+    const text = this.printed + raw;
+    const { findings } = detectWindows(text + end, { allowlist: this.opts.allowlist }, performance.now() + ROUND_DEADLINE_MS / 2);
+    const seen = [...this.values()].filter((secret) => text.includes(secret));
+    let learned = false;
+    for (const f of mergeSpans(
+      text,
+      findings.filter((f) => f.end <= text.length),
+    )) {
+      if (f.end <= at || this.isPartial(f, this.printedCut) || this.known.has(f.secret)) continue;
+      if (!seen.some((secret) => secret.length < f.secret.length && f.secret.includes(secret))) continue;
+      // It takes the place of what was known of it when no more can be.
+      if (this.known.size >= KNOWN_MAX) for (const secret of this.known.keys()) if (f.secret.includes(secret)) this.known.delete(secret);
+      this.learn(f, this.record(f));
+      learned = true;
+    }
+    return learned;
+  }
+
+  // Not a value whole: cut by the start of what is kept, or masked in part.
+  private isPartial(f: Finding, cut = this.contextCut): boolean {
+    return (f.start === 0 && cut) || f.secret.includes(UNRESTORABLE_MARKER) || f.secret.includes(PLACEHOLDER_PREFIX);
+  }
+
+  private record(f: Finding): string {
+    const { source, mode } = this.opts;
+    const records = [{ secret: f.secret, ruleId: f.ruleId, source }];
+    if (mode === "sensitive") records.push({ secret: f.secret, ruleId: SENSITIVE_RULE, source });
+    return this.vault.recordSecrets(records)[0]!;
   }
 
   // text[at…] with these findings, and the copies of every value found so far,
@@ -414,13 +498,10 @@ export class StreamMasker {
     for (const f of expandCopies(text, merged, [...merged, ...this.learned.values()])) {
       if (f.end > at && (f.start >= at || !nothingLeft(text.slice(at, f.end)))) kept.push(f);
       // Out already, whole or in part, and told by what came after: its copies to come are masked.
-      const partial = (f.start === 0 && this.contextCut) || f.secret.includes(UNRESTORABLE_MARKER) || f.secret.includes(PLACEHOLDER_PREFIX);
-      if (f.start >= at || again || partial || this.learned.has(f.secret) || this.late.has(f.secret)) continue;
+      if (f.start >= at || again || this.isPartial(f) || this.learned.has(f.secret) || this.late.has(f.secret)) continue;
       if (this.late.size >= LEARNED_MAX) this.late.clear();
       this.late.add(f.secret);
-      const records = [{ secret: f.secret, ruleId: f.ruleId, source }];
-      if (this.opts.mode === "sensitive") records.push({ secret: f.secret, ruleId: SENSITIVE_RULE, source });
-      this.learn(f, vault.recordSecrets(records)[0]!);
+      this.learn(f, this.record(f));
     }
     const whole = kept.filter((f) => f.start >= at);
     const placeholders = whole.length > 0 ? vault.recordSecrets(whole.map((f) => ({ secret: f.secret, ruleId: f.ruleId, source }))) : [];
