@@ -379,6 +379,33 @@ describe("ordinary values of a sensitive file", () => {
     expect(JSON.parse(got[6]!).message.content).toBe('envs: ["production","username"]');
   });
 
+  // `grep -n -C1`, and a diff: what they put before a line is no part of it.
+  it("nor of the lines a search or a diff shows, whatever stands before them", () => {
+    maskSensitiveText('["blueberry","dragonfly"]', vault, "test", {}, performance.now() + 5000);
+    maskSensitiveText("production\n", vault, "test", {}, performance.now() + 5000);
+    maskSensitiveText("machine api.example.com login deployer password Wintergreen\n", vault, "test", {}, performance.now() + 5000);
+    const nine = "*".repeat(9);
+    const shown = (word: string, other: string, name: string, pass: string) => [
+      `./credentials.json-1-[\n./credentials.json-2-  "${word}",\n./credentials.json:3:  "${other}"\n./credentials.json-4-]`,
+      `logs/2026-12-23/list-7-  "${word}",\n12-  "${other}"\n12:  "${word}",\nlist.json-  "${word}",\nlist.json-["${word}","${other}"]`,
+      `@@ -1,3 +1,3 @@\n [\n-  "${word}",\n+  "${other}",`,
+      `etc/stage-2-${name}\n./env.txt:2:${name}\n2-${name}`,
+      `.netrc-2-password ${pass}\n.netrc:2:password ${pass}\n-password ${pass}`,
+    ];
+    const copies = shown("blueberry", "dragonfly", "production", "Wintergreen");
+    const prose = [
+      'a pie-2-go "blueberry", they said\n- "blueberry"\nsee x.md-2-3 for "dragonfly", then',
+      "web-2-production\nstage-production\nforgot-password Wintergreen",
+    ];
+    writeFileSync(file, copies.map((c) => record([{ type: "tool_result", content: c }])).join("") + copies[0] + "\n" + prose.map((p) => record(p)).join(""));
+    scrubFile(file, vault, opts);
+    const got = read().trimEnd().split("\n");
+    const masked = shown(nine, nine, "*".repeat(10), "*".repeat(11));
+    expect(got.slice(0, 5).map((l) => JSON.parse(l).message.content[0].content)).toEqual(masked);
+    expect(got.slice(5, 9).join("\n")).toBe(masked[0]);
+    expect(got.slice(9).map((l) => JSON.parse(l).message.content)).toEqual(prose);
+  });
+
   it("masks a word recorded with its key once it is read alone, over the whole file again", () => {
     writeFileSync(file, record("Wintergreen"));
     expect(scrubFile(file, vault, opts).secrets).toBe(0);

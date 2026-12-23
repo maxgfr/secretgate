@@ -1481,7 +1481,7 @@ function assigned(buf: Buffer, line: LineShape, start: number, end: number): boo
   const [from, to] = literalAt(line, start, end) ?? [line.start, line.end];
   const lead = buf.toString("latin1", Math.max(from, start - ASSIGN_REACH), start);
   return (
-    /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) &&
+    /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt]|\d[:-]|(?:^|\\n)[+-])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) &&
     (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)))
   );
 }
@@ -1514,8 +1514,23 @@ function standsAlone(buf: Buffer, line: LineShape, start: number, end: number, s
   if (scope === "text") return /(?:^|[^A-Za-z0-9_]|\\[nrtbf])$/.test(before) && !/^[A-Za-z0-9_]/.test(after);
   const nl = literal ? before.lastIndexOf("\\n") : -1;
   if (nl === -1 && lead > from) return false;
-  return LINE_PREFIX.test(nl === -1 ? before : before.slice(nl + 2)) && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
+  const prefix = nl === -1 ? before : before.slice(nl + 2);
+  return (LINE_PREFIX.test(prefix) || afterContext(prefix, false) === "") && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
 }
+
+// What stands on a line after what grep puts before one around a match
+// (`-C`: `path-12-`, `12-`, or `path-` without `-n`). A bare word there
+// (`web-2-production`) is a name of its own unless a file is named. Before a
+// quote, a diff's `+` or `-` is left out too, not a list's `- `.
+function afterContext(prefix: string, quoted: boolean): string {
+  const numbered = /^(?:([^\s:"]{1,200})-)?\d{1,7}-/.exec(prefix);
+  if (numbered && (quoted || numbered[1] === undefined || FILE_LIKE.test(numbered[1]))) return prefix.slice(numbered[0].length);
+  if (!quoted) return prefix;
+  const named = /^([^\s:"]{1,200})-/.exec(prefix);
+  if (named && FILE_LIKE.test(named[1]!)) return prefix.slice(named[0].length);
+  return prefix.replace(/^[+-](?! \\*"$)/, "");
+}
+const FILE_LIKE = /\/|\.[A-Za-z]\w{0,15}$/;
 
 // Is [start, end) a JSON string of its own in a text: an array's element
 // (`["blueberry","dragonfly"]`, one a line or not, after a line number or
@@ -1532,10 +1547,13 @@ function listedIn(buf: Buffer, line: LineShape, start: number, end: number): boo
   const before = `${lead > from ? "\0" : ""}${buf.toString("utf8", lead, start)}`;
   const tail = Math.min(to, end + PREFIX_REACH);
   const after = `${buf.toString("utf8", end, tail)}${tail < to ? "\0" : ""}`;
-  return LISTED_BEFORE.test(before) && LISTED_AFTER.test(after);
+  if (!LISTED_AFTER.test(after)) return false;
+  if (LISTED_BEFORE.test(before)) return true;
+  const last = before.split(/\n|\\n/).at(-1)!;
+  return !last.startsWith("\0") && LISTED_BEFORE.test(afterContext(last, true));
 }
 const LISTED_BEFORE = /(?:^|[[,\n]|\\n)(?:[ \t\r]|\\[rt])*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|))?(?:[ \t]|\\t)*\\*"$/;
-const LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
+const LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:[ \t\r]|\\[rt])*(?:\n|\\n)|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
 
 // Is the complete string literal closing at `close` a key (a `:` follows)?
 function isKey(buf: Buffer, close: number, lineEnd: number): boolean {
