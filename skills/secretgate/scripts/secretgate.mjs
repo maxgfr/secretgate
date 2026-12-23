@@ -22371,17 +22371,21 @@ function keptRanges(text, call2) {
   whole(outside, done, text.length);
   return kept;
 }
+var BEGINS = /(?:^|["'])\s*\*\*\* Begin Patch$/;
+var ENDS2 = /^\*\*\* End Patch(?=\s*$|["'])/;
 function patchBlocks(text, all) {
   if (all) return text.includes("*** ") ? [{ text, at: 0 }] : [];
   const blocks = [];
   let open2;
   let at = 0;
   for (const line of text.split("\n")) {
-    if (open2 === void 0 && trim(line) === "*** Begin Patch") open2 = at;
+    if (open2 === void 0 && BEGINS.test(trim(line))) open2 = at + line.lastIndexOf("*** Begin Patch");
+    const end = open2 === void 0 ? null : ENDS2.exec(line);
+    if (open2 !== void 0 && end) {
+      blocks.push({ text: text.slice(open2, at + end[0].length), at: open2 });
+      open2 = void 0;
+    }
     at += line.length + 1;
-    if (open2 === void 0 || line.trimEnd() !== "*** End Patch") continue;
-    blocks.push({ text: text.slice(open2, at - 1), at: open2 });
-    open2 = void 0;
   }
   if (open2 !== void 0) blocks.push({ text: text.slice(open2), at: open2 });
   return blocks;
