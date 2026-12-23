@@ -223,17 +223,39 @@ export interface RestoreResult {
 // bounded, so a vault that loops on itself cannot hang a hook).
 const MAX_NESTING = 4;
 
+/** A part of a text: where it starts, where it ends. */
+export type TextRange = readonly [start: number, end: number];
+
 /**
  * `used`: collects every placeholder that was replaced. `place`: what a value
  * becomes where it goes (`text` is the text it goes into, `at` its offset).
+ * `kept`: whole lines, in order, whose placeholders stay.
  */
 export function restorePlaceholders(
   text: string,
   vault: Vault,
   used?: Set<string>,
   place: (text: string, at: number, value: string) => string = (_text, _at, value) => value,
+  kept: readonly TextRange[] = [],
 ): RestoreResult {
   if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
+  if (kept.length > 0) {
+    let restored = 0;
+    let done = 0;
+    const parts: string[] = [];
+    const restore = (to: number): void => {
+      const part = restorePlaceholders(text.slice(done, to), vault, used, place);
+      restored += part.restored;
+      parts.push(part.text);
+    };
+    for (const [start, end] of kept) {
+      restore(start);
+      parts.push(text.slice(start, end));
+      done = end;
+    }
+    restore(text.length);
+    return { text: parts.join(""), restored };
+  }
   const lookup = vault.lookup();
   let restored = 0;
   let out = text;

@@ -626,6 +626,15 @@ describe("a sensitive file copied to another name", () => {
     }
   });
 
+  it("restores the rest of a patch over such a file and others, and still says what was kept", async () => {
+    const held = JSON.parse((await submit(`remember for later: the CI token is ${FAKE.githubPat}`, "h1")).stdout);
+    const placeholder = /SECRETGATE_[0-9a-f]{12,16}/.exec(held.reason)![0];
+    const patch = `*** Begin Patch\n*** Add File: AGENTS.md\n+A=${placeholder}\n*** Add File: ci.md\n+B=${placeholder}\n*** End Patch`;
+    const out = await pre("apply_patch", { patch }, "h2");
+    expect(out.hookSpecificOutput.updatedInput.patch).toBe(patch.replace(`B=${placeholder}`, `B=${FAKE.githubPat}`));
+    expect(out.systemMessage).toMatch(/'AGENTS\.md', which the agent sends to the model on every session: they were kept/);
+  });
+
   it("records only what the part of a command that reads the file writes: not another part's own output", async () => {
     for (const [i, command, file] of [
       [1, "set -a && . ./.env && set +a && npm test > test.log 2>&1", "test.log"],

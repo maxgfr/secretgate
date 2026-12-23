@@ -18,8 +18,8 @@ and it reads docs/private.md         -> it runs; its output is withheld from the
 afterwards                           -> local histories and transcripts are scrubbed
 ```
 
-secretgate never stops the agent: nothing is denied, no turn or session is
-stopped. What it sees is masked or withheld, and the work goes on. The one
+secretgate never stops the agent: nothing is denied (but for one kind of
+write, see "Redact-and-restore" below), no turn or session is stopped. What it sees is masked or withheld, and the work goes on. The one
 prompt it holds back is one it cannot send as typed (Claude Code and Codex
 cannot rewrite a prompt from a hook): one you typed with a secret in it, one
 that `@`-mentions a file the host would inline and must not (a sensitive file
@@ -97,7 +97,11 @@ anything per-use.
   on Write/Edit — except into the files the agent loads into every session by
   itself (`CLAUDE.md`, `AGENTS.md` at any level, Markdown under `.claude/`,
   `.codex/`, `.opencode/` and the agents' own directories: memory, rules,
-  commands), which keep the placeholder, and you are told. Restoring inside
+  commands), which keep the placeholder, and you are told. A patch over such a
+  file and others is restored file by file. Where that cannot be told apart (a
+  shell command that writes placeholders to `AGENTS.md` and to `.env`, a patch
+  that is not well formed), the call is refused with the reason, the only one
+  that ever is: a dead placeholder in `.env`, or a value in `AGENTS.md`, is worse. Restoring inside
   Bash commands is **off by default** — a prompt-injected `curl $PLACEHOLDER`
   must not exfiltrate the real value.
 - **Sensitive files, masked**: reads of `.env`, `.env.*`, `.envrc`, `*.pem`, `*.key`,

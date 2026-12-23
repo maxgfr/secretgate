@@ -25,8 +25,9 @@ import {
   restorePlaceholders,
   WINDOW_CHARS,
 } from "../redact.js";
-import { canonical, hostLoadedFile, sensitivePathMatch } from "../paths.js";
+import { canonical, sensitivePathMatch } from "../paths.js";
 import { filterSearchOutput, promptMentions, promptScopeViolations } from "../scope.js";
+import { analyzeShell } from "../shell-paths.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 import { UNRESTORABLE_MARKER } from "../mask-stream.js";
 import type { Seen } from "../verifier/hook.js";
@@ -46,8 +47,8 @@ import { isWrapped, maskerCommand, maskerInvocation, WRAPPER_COMMANDS, wrapBashC
 import { wrapperMayBeRefused } from "./permission-rules.js";
 import { firstInSession, isSensitiveCopy, saveTaskDecision, saveToolDecision, takeToolDecision, taskDecision, trackSensitiveCopies } from "./tool-decisions.js";
 import { keepsRunning } from "./long-running.js";
-import { type NormalizedToolCall, extractToolCall, shellPatchPaths } from "./tool-call.js";
-import { analyzeShell } from "../shell-paths.js";
+import { hostLoadedTargets, keptIn, MixedDestinationsError, type WritingCall } from "./host-loaded.js";
+import { type NormalizedToolCall, extractToolCall } from "./tool-call.js";
 import { COMMAND_MAX, printsGuarded } from "../skill-shell.js";
 import { mapStrings } from "./walk.js";
 
@@ -60,7 +61,8 @@ export interface HookResult {
 
 // secretgate never stops the agent. It masks (vault placeholders) or
 // withholds by REPLACING output, and the agent always goes on: no hook here
-// ends a turn or a session, nor refuses a tool call. The one refusal left is a
+// ends a turn or a session, nor refuses a tool call, but for one whose
+// placeholders cannot be sorted (see refusedCall). The other refusal is a
 // prompt that cannot go as typed — the host can rewrite neither a prompt nor
 // the files it inlines for an @mention: one the user typed with a secret in
 // it, one that mentions a sensitive file with values or a file outside the
@@ -335,7 +337,8 @@ function failedWrite(input: Record<string, any>, fallback: HookResult): HookResu
   let restored: unknown;
   try {
     restored = restoredInput(input, { restoreBash: false });
-  } catch {
+  } catch (error) {
+    if (error instanceof MixedDestinationsError) return refusedCall(error);
     let text = "";
     try {
       text = JSON.stringify(input.tool_input ?? null);
@@ -349,9 +352,10 @@ function failedWrite(input: Record<string, any>, fallback: HookResult): HookResu
       `secretgate: this ${String(input.tool_name ?? "tool")} call writes SECRETGATE_ placeholders${file ? ` to '${file}'` : ""}, and secretgate could not restore their real values (its vault could not be read). The placeholders are written as they are: put the values back by hand.`,
     );
   }
-  if (restored !== undefined) return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
-  const loadedNote = hostLoadedNote(input, { restoreBash: false });
-  return loadedNote ? addSystemMessage(fallback, loadedNote) : fallback;
+  const result: HookResult =
+    restored === undefined ? fallback : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
+  const loadedNote = hostLoadedNote(input, { restoreBash: false }, restored);
+  return loadedNote ? addSystemMessage(result, loadedNote) : result;
 }
 
 /** The answer for an event when the hook itself cannot decide. It never stops the agent. */
@@ -1006,7 +1010,7 @@ function normalizeToolName(name: string): string {
 // Tools whose input may legitimately carry placeholders back to disk.
 const RESTORE_TOOLS = new Set(["Write", "Edit"]);
 
-// No call is refused: a decision is about the call's OUTPUT, kept for its
+// No call is refused (but for refusedCall): a decision is about the call's OUTPUT, kept for its
 // PostToolUse (masked or withheld there), and the user is told. Restore runs
 // as for any call; a Bash call's output is then masked in its own shell.
 function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled: boolean, opts: HookOptions = {}): HookResult {
@@ -1022,7 +1026,13 @@ function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled:
       // Unwritable state: the output is still redacted as any other.
     }
   }
-  const restored = restoredInput(input, cfg);
+  let restored: unknown;
+  try {
+    restored = restoredInput(input, cfg);
+  } catch (error) {
+    if (error instanceof MixedDestinationsError) return refusedCall(error);
+    throw error;
+  }
   trackSensitiveCopies(decision, call, input.tool_input, cwd, restored !== undefined && writesFiles(input), String(input.tool_name ?? ""));
   // While paused, only the scope holds: a call whose output it withholds is still wrapped.
   const masked = disabled && decision?.action !== "withhold-output" ? undefined : maskBashCall(input, restored ?? input.tool_input, cfg, decision, opts);
@@ -1045,7 +1055,7 @@ function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled:
     );
   }
   if (monitorNote) result = addSystemMessage(result, monitorNote);
-  const loadedNote = restored === undefined ? hostLoadedNote(input, cfg) : undefined;
+  const loadedNote = hostLoadedNote(input, cfg, restored);
   if (loadedNote) result = addSystemMessage(result, loadedNote);
   const placeholderNote = deadPlaceholders(input, cfg);
   if (placeholderNote) result = addSystemMessage(result, placeholderNote);
@@ -1144,15 +1154,15 @@ function restoredInput(input: Record<string, any>, cfg: Pick<SecretgateConfig, "
   const cwd = str(input.cwd) ?? process.cwd();
   const patch = isPatchTool(String(input.tool_name ?? ""));
   let refused = false;
+  const call = writingCall(input);
   const { value, changed } = mapStrings(toolInput, (s) => {
-    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : undefined);
+    // What a file the host sends to the model on every session gets keeps its placeholders (see hostLoadedNote).
+    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : undefined, keptIn(s, call, vault));
     if (patch && restored > 0 && patchRefused(s, text, cwd)) refused = true;
     return text;
   });
   // It cannot apply, and the host's answer quotes it to the model: with its placeholders.
   if (refused) return undefined;
-  // A file the host sends to the model on every session keeps its placeholders (see hostLoadedNote).
-  if (changed && hostLoadedTargets(input, cfg).length > 0) return undefined;
   // The values are on disk now: every later output is looked through for them (knownSensitiveValues).
   try {
     vault.markRestored(used);
@@ -1162,38 +1172,36 @@ function restoredInput(input: Record<string, any>, cfg: Pick<SecretgateConfig, "
   return changed ? value : undefined;
 }
 
-// The files a write restores placeholders into that the host loads into the
-// model's context by itself, every session (CLAUDE.md, AGENTS.md, memory,
-// rules: see hostLoadedFile): no hook sees that text again, so a value
-// restored there would reach the provider each time. They keep the
-// placeholder; the user is told.
-function hostLoadedTargets(input: Record<string, any>, cfg: Pick<SecretgateConfig, "restoreBash">): string[] {
-  const toolName = normalizeToolName(String(input.tool_name ?? ""));
-  const cwd = str(input.cwd) ?? process.cwd();
-  let paths: string[];
-  if (toolName === "Bash") {
-    if (!cfg.restoreBash) return [];
-    const command = input.tool_input?.command ?? input.tool_input?.cmd;
-    if (typeof command !== "string" && !Array.isArray(command)) return [];
-    paths = analyzeShell(command, { cwd })
-      .refs.filter((r) => r.kind === "write")
-      .map((r) => r.path)
-      .concat(shellPatchPaths(command));
-  } else if (RESTORE_TOOLS.has(toolName)) paths = extractToolCall(String(input.tool_name ?? ""), input.tool_input).paths;
-  else return [];
-  return paths.filter((p) => hostLoadedFile(p, cwd));
-}
+const writingCall = (input: Record<string, any>): WritingCall => ({
+  tool: String(input.tool_name ?? ""),
+  input: input.tool_input ?? {},
+  cwd: str(input.cwd) ?? process.cwd(),
+  shell: normalizeToolName(String(input.tool_name ?? "")) === "Bash",
+});
 
-function hostLoadedNote(input: Record<string, any>, cfg: Pick<SecretgateConfig, "restoreBash">): string | undefined {
+// The answer to a call that writes placeholders to files of both kinds, the
+// one kind of call secretgate refuses (see MixedDestinationsError).
+const refusedCall = (error: MixedDestinationsError): HookResult => ({
+  stdout: JSON.stringify({
+    hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: error.message },
+  }),
+  exit: 0,
+});
+
+// What the user is told of placeholders left in such a file. `restored`: the
+// call's input as it goes, when some of it was restored.
+function hostLoadedNote(input: Record<string, any>, cfg: Pick<SecretgateConfig, "restoreBash">, restored?: unknown): string | undefined {
   let text: string;
   try {
-    text = JSON.stringify(input.tool_input ?? null);
+    text = JSON.stringify(restored ?? input.tool_input ?? null);
   } catch {
     return undefined;
   }
   const found = [...new Set(text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? [])];
   if (found.length === 0) return undefined;
-  const file = hostLoadedTargets(input, cfg)[0];
+  const toolName = normalizeToolName(String(input.tool_name ?? ""));
+  if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return undefined;
+  const file = hostLoadedTargets(writingCall(input))[0];
   if (file === undefined) return undefined;
   try {
     const lookup = new Vault().lookup();
@@ -1221,12 +1229,13 @@ function oversizedPreToolUse(input: Record<string, any>, cfg: SecretgateConfig):
   let restored: unknown;
   try {
     restored = restoredInput(input, cfg);
-  } catch {
+  } catch (error) {
+    if (error instanceof MixedDestinationsError) return refusedCall(error);
     // The vault cannot be read: the call runs with its placeholders.
   }
   let result: HookResult =
     restored === undefined ? DEFER : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
-  const loadedNote = restored === undefined && write ? hostLoadedNote(input, cfg) : undefined;
+  const loadedNote = write ? hostLoadedNote(input, cfg, restored) : undefined;
   if (loadedNote) result = addSystemMessage(result, loadedNote);
   return addSystemMessage(
     result,

@@ -31,6 +31,7 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
       output.hookSpecificOutput.permissionDecision = "allow";
       return { ...r, stdout: JSON.stringify(output) };
     }
+    if (output.hookSpecificOutput?.permissionDecision === "deny") return { ...r, stdout: JSON.stringify(output) };
     // The "{}" abstain is a Claude-Code-only workaround (claude-code#77782);
     // Codex keeps its silent empty-stdout abstain. A notice goes alone, never
     // with a rewritten input: a Codex too old to take it only drops the notice.

@@ -1,20 +1,20 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.js";
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
 import { AUTO_PASS_FLAG, historyScrubDisabled, OPENCODE_LOG_SETTLE_FLAG, scrubHistoryAsync } from "../history/agents.js";
+import { keptIn, MixedDestinationsError, type WritingCall } from "../hooks/host-loaded.js";
 import { isPatchTool, patchLines } from "../hooks/patch.js";
 import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
-import { extractToolCall, shellPatchPaths } from "../hooks/tool-call.js";
+import { extractToolCall } from "../hooks/tool-call.js";
 import { isSensitiveCopy, trackSensitiveCopies } from "../hooks/tool-decisions.js";
 import { MarkerFallbackVault } from "../mask-stream.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
-import { canonical, hostLoadedFile, sensitivePathMatch } from "../paths.js";
-import { analyzeShell } from "../shell-paths.js";
+import { canonical, sensitivePathMatch } from "../paths.js";
 import {
   type KnownValue,
   knownSensitiveValues,
@@ -39,7 +39,7 @@ import { defaultVaultHome, Vault } from "../vault/vault.js";
 // rewritten in place). Unlike Claude Code, OpenCode lets us REWRITE the
 // prompt, so secrets in prompts are redacted (not blocked) here. No hook
 // throws: a throw would refuse the prompt or the call. A tool call always
-// runs, and what the policy decided about it is applied to its result
+// runs (but for one, see MixedDestinationsError), and what the policy decided about it is applied to its result
 // (masked, or withheld); a warning (tamper, a write outside the scope) rides
 // the result as a note, the only channel a plugin has.
 //
@@ -94,24 +94,6 @@ interface PromptPart {
   url?: unknown;
   filename?: unknown;
   mime?: unknown;
-}
-
-// Does this call write a file the host loads into the model's context by itself (see hostLoadedFile)?
-function writesHostLoaded(tool: string, args: Record<string, any>, project: string): boolean {
-  try {
-    const call = extractToolCall(tool, args);
-    const cwd = typeof args.workdir === "string" ? resolve(project, args.workdir) : project;
-    const paths =
-      call.kind === "shell" && call.command !== undefined
-        ? analyzeShell(call.command, { cwd })
-            .refs.filter((r) => r.kind === "write")
-            .map((r) => r.path)
-            .concat(shellPatchPaths(call.command))
-        : call.paths;
-    return paths.some((p) => hostLoadedFile(p, cwd));
-  } catch {
-    return false;
-  }
 }
 
 // The file an attachment part inlines (an @mention), when it is a local file.
@@ -805,8 +787,8 @@ const SecretgatePlugin = {
       if (restoredValues.size > 256) restoredValues.delete(restoredValues.keys().next().value!);
     };
 
-    // Never throws: a throw here would refuse the call. The call always runs;
-    // what the policy decided is applied to its result.
+    // A throw here refuses the call: for a MixedDestinationsError only. Any
+    // other call runs; what the policy decided is applied to its result.
     await ctx.tool.hook("execute.before", async (event) => {
       const tool = String(event?.tool ?? "").toLowerCase();
       const args: Record<string, any> = event?.input && typeof event.input === "object" ? event.input : {};
@@ -827,17 +809,19 @@ const SecretgatePlugin = {
         remember(event, { action: "mask-output", reason: UNCHECKED_CALL });
       }
       // OpenCode 2 names its shell tool `shell`; `restoreBash` applies to it.
-      // A file OpenCode loads into the model's context by itself (AGENTS.md)
-      // keeps its placeholders: no hook would see that text again.
-      if ((RESTORE_TOOLS.has(tool) || ((tool === "shell" || tool === "bash") && restoreBash)) && !writesHostLoaded(tool, args, cwd)) {
+      // What a file OpenCode loads into the model's context by itself
+      // (AGENTS.md) gets keeps its placeholders: no hook would see that text again.
+      const shell = tool === "shell" || tool === "bash";
+      if (RESTORE_TOOLS.has(tool) || (shell && restoreBash)) {
         try {
           const vault = new Vault();
           const used = new Set<string>();
           const place = isPatchTool(tool) ? patchLines : undefined;
           const lookup = vault.lookup();
+          const call: WritingCall = { tool, input: args, cwd, shell };
           const strings = new Map<string, string>();
           mutateStringsInPlace(args, (s) => {
-            const { text } = restorePlaceholders(s, vault, used, place);
+            const { text } = restorePlaceholders(s, vault, used, place, keptIn(s, call, vault));
             // Two strings that became one: the one with placeholders.
             if (text !== s || !strings.has(text)) strings.set(text, s);
             return text;
@@ -846,7 +830,8 @@ const SecretgatePlugin = {
           if (used.size > 0) rememberWritten(event?.id ?? event?.callID ?? event?.callId, strings);
           // The values are on disk now: later results are looked through for them.
           vault.markRestored(used);
-        } catch {
+        } catch (error) {
+          if (error instanceof MixedDestinationsError) throw error;
           // The vault cannot be read: the call runs with its placeholders.
         }
       }

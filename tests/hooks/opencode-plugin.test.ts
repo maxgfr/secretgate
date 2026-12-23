@@ -119,6 +119,42 @@ describe("execute.before — decide + restore (never refuse)", () => {
     }
   });
 
+  // The whole patch kept its placeholders, and `.env` was written with a dead one.
+  it("restores what a patch writes to other files than the one it keeps from the model, deleted or not", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    const patch = (...agents: string[]) => ["*** Begin Patch", ...agents, "*** Add File: .env", `+TOKEN=${placeholder}`, "*** End Patch"].join("\n");
+    const line = `+TOKEN=${placeholder}`;
+    const restored = `+TOKEN=${FAKE.githubPat}`;
+    const cases = [
+      [patch("*** Delete File: AGENTS.md"), patch("*** Delete File: AGENTS.md").replace(line, restored)],
+      [patch("*** Add File: AGENTS.md", line), patch("*** Add File: AGENTS.md", "KEPT").replace(line, restored).replace("KEPT", line)],
+    ] as const;
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true }));
+    for (const [written, expected] of cases) {
+      const input = { patchText: written };
+      await runBefore("apply_patch", input);
+      expect(input.patchText).toBe(expected);
+      const shell = { command: `cd app && apply_patch <<'EOF'\n${written}\nEOF` };
+      await runBefore("shell", shell);
+      expect(shell.command).toBe(`cd app && apply_patch <<'EOF'\n${expected}\nEOF`);
+    }
+  });
+
+  it("refuses a call whose placeholders cannot be told apart, and changes nothing of it", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true }));
+    for (const [tool, input] of [
+      ["apply_patch", { patchText: `*** Add File: AGENTS.md\nno patch\n+${placeholder}\n*** Add File: .env\n+${placeholder}` }],
+      ["shell", { command: `echo ${placeholder} >> AGENTS.md; echo ${placeholder} > .env` }],
+    ] as const) {
+      const before = JSON.stringify(input);
+      await expect(runBefore(tool, input)).rejects.toThrow(/^secretgate refused this call: .*'[^']*AGENTS\.md'/);
+      expect(JSON.stringify(input)).toBe(before);
+    }
+    // Not when none of it is one of the vault's: nothing would be restored.
+    await runBefore("shell", { command: "echo SECRETGATE_0123456789ab >> AGENTS.md; echo SECRETGATE_0123456789ab > .env" });
+  });
+
   it("allows a configured sensitive path while still redacting its output", async () => {
     writeFileSync(join(home, "allowlist.json"), JSON.stringify({ paths: [".env"] }));
     await expect(runBefore("read", { path: join(home, ".env") })).resolves.toBeUndefined();

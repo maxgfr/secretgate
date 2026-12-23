@@ -128,6 +128,22 @@ describe("Codex PreToolUse", () => {
     }
   });
 
+  it("restores what a patch writes to other files than AGENTS.md, and refuses the call when that cannot be told apart", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    const patch = (...agents: string[]) => ["*** Begin Patch", ...agents, "*** Add File: .env", `+B=${placeholder}`, "*** End Patch"].join("\n");
+    writeFileSync(join(home, "AGENTS.md"), "notes\n");
+    for (const agents of [["*** Delete File: AGENTS.md"], ["*** Update File: AGENTS.md", "@@", "-notes", `+A=${placeholder}`]]) {
+      const out = JSON.parse((await handleCodex("pre-tool-use", pre("apply_patch", { command: patch(...agents) }))).stdout).hookSpecificOutput;
+      expect(out.permissionDecision).toBe("allow");
+      expect(out.updatedInput.command).toBe(patch(...agents).replace(`+B=${placeholder}`, `+B=${FAKE.githubPat}`));
+    }
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true, maskBashOutput: false }));
+    const mixed = { cmd: `echo ${placeholder} >> AGENTS.md; echo ${placeholder} > .env` };
+    const out = JSON.parse((await handleCodex("pre-tool-use", pre("exec_command", mixed))).stdout).hookSpecificOutput;
+    expect(out).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("AGENTS.md") });
+    expect(out.updatedInput).toBeUndefined();
+  });
+
   // Codex answers a patch that does not apply with the lines it looked for,
   // and runs no PostToolUse: a value restored into them went to the model.
   describe("a patch Codex will refuse keeps its placeholders", () => {

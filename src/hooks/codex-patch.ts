@@ -24,6 +24,8 @@ export interface PatchFile {
   kind: "Add" | "Delete" | "Update";
   path: string;
   moveTo?: string;
+  /** Its header's line in the text, from 0. */
+  line: number;
   chunks: PatchChunk[];
 }
 
@@ -71,10 +73,13 @@ const bounded = (lines: readonly string[]): boolean => lines.length > 0 && trim(
 /** The files a patch names and what each hunk looks for; undefined when Codex refuses the text itself, quoting the line it stopped at. */
 export function parsePatch(patch: string): ParsedPatch | undefined {
   let lines = trim(patch).split("\n").map(withoutReturn);
+  // The first of `lines`, in the text as it was given.
+  let first = patch.slice(0, patch.indexOf(trim(patch))).split("\n").length - 1;
   if (!bounded(lines)) {
     // A here-document passed as it is written.
     if (!/^<<(?:EOF|'EOF'|"EOF")$/.test(lines[0]!) || !lines.at(-1)!.endsWith("EOF") || lines.length < 4) return undefined;
     lines = lines.slice(1, -1);
+    first++;
     if (!bounded(lines)) return undefined;
   }
 
@@ -87,7 +92,7 @@ export function parsePatch(patch: string): ParsedPatch | undefined {
     return file?.kind === "Update" && (file.chunks.length === 0 || emptyChunk(file.chunks.at(-1)));
   };
   // A line that ends the file before it: true once taken, undefined when it cannot stand there.
-  const header = (line: string): boolean | undefined => {
+  const header = (line: string, at: number): boolean | undefined => {
     if (mode === "start" && line.startsWith(ENVIRONMENT)) {
       const id = trim(line.slice(ENVIRONMENT.length));
       if (environment !== undefined || id === "") return undefined;
@@ -100,12 +105,12 @@ export function parsePatch(patch: string): ParsedPatch | undefined {
     if (kind === "End") mode = "ended";
     else {
       mode = kind as PatchFile["kind"];
-      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), chunks: [] });
+      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), line: first + at, chunks: [] });
     }
     return true;
   };
 
-  for (const l of lines.slice(1, -1)) {
+  for (const [i, l] of lines.slice(1, -1).entries()) {
     // Codex takes a carriage return off each line twice.
     const line = withoutReturn(l);
     if (mode === "ended") {
@@ -113,13 +118,13 @@ export function parsePatch(patch: string): ParsedPatch | undefined {
       continue;
     }
     if (mode !== "Update") {
-      const taken = header(trim(line));
+      const taken = header(trim(line), i + 1);
       if (taken === undefined || (!taken && !(mode === "Add" && line.startsWith("+")))) return undefined;
       continue;
     }
     // Inside an update, a line may start with spaces of its own: only its end is trimmed.
     const text = trimEnd(line);
-    const taken = header(text);
+    const taken = header(text, i + 1);
     if (taken === undefined) return undefined;
     if (taken) continue;
     if (!updateLine(files.at(-1)!, line, text)) return undefined;

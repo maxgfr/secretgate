@@ -50,12 +50,6 @@ export function patchPaths(patch: string): string[] {
   return [...new Set(named.flatMap((path) => (files ? [path, trim(path.trim())] : [trim(path.trim())])))].filter((path) => path !== "");
 }
 
-/** The paths of a patch a shell command hands to `apply_patch`: Codex applies it itself, wherever it stands in the command. */
-export function shellPatchPaths(command: string | readonly string[]): string[] {
-  const text = typeof command === "string" ? command : command.map(String).join("\n");
-  return /\bapply_?patch\b/.test(text) ? patchPaths(text) : [];
-}
-
 function filePaths(input: Record<string, any>): string[] {
   const out: string[] = [];
   // Also move/copy style arguments (`mcp__filesystem__move_file {source, destination}`).

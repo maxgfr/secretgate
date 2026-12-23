@@ -1,7 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { readRegularFile } from "../fs-read.js";
-import { PLACEHOLDER_PREFIX } from "../vault/placeholder.js";
 import { linesOf, parsePatch, takesChunks } from "./codex-patch.js";
 
 // A patch in Codex's format (`*** Begin Patch` … `*** End Patch`), which
@@ -23,7 +22,8 @@ export function patchLines(text: string, at: number, value: string): string {
 // A larger file is not looked through: reading it would cost the hook more time and memory than the check is worth.
 const FILE_MAX = 8 * 1024 * 1024;
 
-const holds = (text: string | undefined): boolean => text?.includes(PLACEHOLDER_PREFIX) === true;
+// Does a value stand in what was restored from this?
+const differs = (from: readonly string[], to: readonly string[]): boolean => from.length !== to.length || from.some((line, i) => line !== to[i]);
 
 /**
  * Will Codex refuse this patch, and answer with a value that is in it?
@@ -41,17 +41,18 @@ export function patchRefused(original: string, restored: string, cwd: string): b
   // The same patch, to know where the placeholders are.
   const masked = parsePatch(original);
   if (!patch || !masked || patch.files.length === 0 || patch.files.length !== masked.files.length) return true;
-  if (holds(masked.environment)) return true;
+  if (masked.environment !== patch.environment) return true;
   const seen = new Set<string>();
   for (const [i, file] of patch.files.entries()) {
     const from = masked.files[i]!;
-    const named = holds(from.path);
+    const named = from.path !== file.path;
     const path = resolve(cwd, file.path);
-    if (holds(from.moveTo) && !writable(resolve(cwd, file.moveTo!))) return true;
+    if (from.moveTo !== file.moveTo && !writable(resolve(cwd, file.moveTo!))) return true;
     if (file.kind === "Add") {
       if (named && (seen.has(path) || !writable(path))) return true;
     } else {
-      const quoted = from.chunks.some((c) => holds(c.context) || c.old.some(holds));
+      const quoted =
+        from.chunks.length !== file.chunks.length || from.chunks.some((c, n) => c.context !== file.chunks[n]!.context || differs(c.old, file.chunks[n]!.old));
       // The same file twice: this version of Codex refuses, naming it; another takes the second on what the first one left.
       const content = seen.has(path) ? undefined : contentOf(path);
       if (named && (typeof content !== "string" || !writable(path))) return true;
