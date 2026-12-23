@@ -114,7 +114,7 @@ export interface ScrubOptions {
   deadline?: number;
   /** Absolute deadline of masking (performance.now()); none: masking always finishes. */
   maskDeadline?: number;
-  /** Small steps for a caller that yields between slices: each detection call gets a slice's budget. */
+  /** Small steps for a caller that yields between slices: each detection call gets a slice's budget first (see SLICED_UNIT_MAX_MS). */
   sliced?: boolean;
   /** Ignore the incremental state: mask and detect the whole file. */
   full?: boolean;
@@ -198,9 +198,15 @@ const SLICE_OVERLAP = 4 * 1024;
 /** The same, for the sliced runner: smaller units, each well within a slice. */
 const SLICED_SLICE_BYTES = 8 * 1024;
 const SLICED_OVERLAP = 2 * 1024;
-/** The sliced runner's time between two yields to the event loop, and one detection call's budget. */
+/** The sliced runner's time between two yields to the event loop, and one detection call's first budget. */
 export const SLICE_MS = 10;
 const SLICED_UNIT_MS = 10;
+/**
+ * A detection call that overruns its budget (a machine under load, a slow
+ * one, rules run for the first time) is made again with twice as much, up to
+ * this: one slow unit must not end the pass, or stop every later one there.
+ */
+const SLICED_UNIT_MAX_MS = 160;
 /** Bytes read, hashed, scanned for a newline or searched in one step. */
 const READ_CHUNK = 1024 * 1024;
 const HASH_CHUNK = 1024 * 1024;
@@ -391,7 +397,7 @@ class DryVault {
 
 class BudgetSpent extends Error {}
 
-type Detect = (text: string) => void;
+type Detect = (text: string) => Steps<void>;
 
 // A JSON record's string values, with the key each one sits under.
 function stringsOf(value: unknown): Array<[string, string]> {
@@ -428,7 +434,7 @@ function* detectLine(line: string, detect: Detect): Steps<void> {
   try {
     parsed = JSON.parse(line);
   } catch {
-    detect(line);
+    yield* detect(line);
     return;
   }
   const strings = stringsOf(parsed).filter(([, v]) => v.trim() !== "");
@@ -436,12 +442,12 @@ function* detectLine(line: string, detect: Detect): Steps<void> {
   for (const [, v] of strings) {
     if (v.length < MIN_VALUE_BYTES || scanned.has(v)) continue;
     scanned.add(v);
-    detect(v);
+    yield* detect(v);
     yield;
   }
   const pairs = new Set(strings.map(([k, v]) => (k ? `${k}: ${joinedValue(v)}` : joinedValue(v))));
   const joined = [...pairs].join("\n");
-  if (joined !== strings[0]?.[1]) detect(joined);
+  if (joined !== strings[0]?.[1]) yield* detect(joined);
 }
 
 const JSON_ESCAPE = /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g;
@@ -452,11 +458,11 @@ const unescapeJson = (s: string): string =>
 // A slice of a line too long to scan whole: the raw text, and the same text
 // with JSON escapes decoded, which is how the value was typed.
 function* detectSlice(text: string, detect: Detect): Steps<void> {
-  detect(text);
+  yield* detect(text);
   const decoded = unescapeJson(text);
   if (decoded === text) return;
   yield;
-  detect(decoded);
+  yield* detect(decoded);
 }
 
 interface Detection {
@@ -1315,19 +1321,25 @@ function* detectOpen(
       return vault.recordSecrets(items);
     },
   };
-  const detect: Detect = (text) => {
-    let left = deadline === undefined ? undefined : deadline - performance.now();
-    if (left !== undefined && left <= 0) throw new BudgetSpent();
-    if (opts.sliced) left = Math.min(left ?? SLICED_UNIT_MS, SLICED_UNIT_MS);
-    try {
-      redactText(text, recorder as unknown as Vault, source, {
-        ...(opts.allowlist ? { allowlist: opts.allowlist } : {}),
-        ...(left !== undefined ? { deadlineMs: left } : {}),
-      });
-    } catch (err) {
-      if (err instanceof ScanBudgetError) throw new BudgetSpent();
-      // A value that will not settle was still recorded; anything else (the vault) ends this pass.
-      if (!(err instanceof RedactionUnsettledError)) throw err;
+  const detect: Detect = function* (text) {
+    for (let unitMs = SLICED_UNIT_MS; ; unitMs *= 2) {
+      const left = deadline === undefined ? undefined : deadline - performance.now();
+      if (left !== undefined && left <= 0) throw new BudgetSpent();
+      const cut = !!opts.sliced && (left === undefined || unitMs < left);
+      const budget = cut ? unitMs : left;
+      try {
+        redactText(text, recorder as unknown as Vault, source, {
+          ...(opts.allowlist ? { allowlist: opts.allowlist } : {}),
+          ...(budget !== undefined ? { deadlineMs: budget } : {}),
+        });
+        return;
+      } catch (err) {
+        // A value that will not settle was still recorded; anything else (the vault) ends this pass.
+        if (err instanceof RedactionUnsettledError) return;
+        if (!(err instanceof ScanBudgetError)) throw err;
+        if (!cut || unitMs >= SLICED_UNIT_MAX_MS) throw new BudgetSpent();
+      }
+      yield;
     }
   };
   const from = verified ? prev!.detected : 0;

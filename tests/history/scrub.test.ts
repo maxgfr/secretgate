@@ -23,9 +23,9 @@ import {
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_SCRUB_BUDGET_MS, QUEUE_CAP, scrubHistoryAsync, scrubTargets } from "../../src/history/agents.js";
-import { readScrubState, type ScrubOptions, type ScrubPhase, scrubFile, scrubFilesSteps } from "../../src/history/scrub.js";
+import { readScrubState, runStepsSliced, type ScrubOptions, type ScrubPhase, scrubFile, scrubFilesSteps } from "../../src/history/scrub.js";
 import { maskSensitiveText, redactText, restorePlaceholders } from "../../src/redact.js";
 import { childInvocation } from "../../src/self.js";
 import { Vault } from "../../src/vault/vault.js";
@@ -1127,6 +1127,44 @@ describe("cancellation", () => {
     },
     120_000,
   );
+});
+
+describe("the sliced pass on a slow machine", () => {
+  // The clock while the rules run: `cost(n)` ms go by before its n-th reading.
+  const detectAt = async (cost: (n: number) => number) => {
+    const real = performance.now.bind(performance);
+    let lost = 0;
+    let readings: number | undefined;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+      if (readings !== undefined) lost += cost(++readings);
+      return real() + lost;
+    });
+    try {
+      const onPhase = (phase: ScrubPhase) => (readings = phase === "detect" ? 0 : undefined);
+      return (await runStepsSliced(scrubFilesSteps([{ path: file }], vault, { ...opts, sliced: true, budgetMs: 2_000, onPhase })))[0]!;
+    } finally {
+      clock.mockRestore();
+    }
+  };
+
+  it("does not give the pass up when one detection call is held up", async () => {
+    // Held up for 50 ms once, at each reading of the clock in turn: a busy machine, or a pause of the runtime.
+    for (let at = 1; at <= 20; at++) {
+      vault = new Vault(join(dir, `vault-${at}`));
+      opts = { statePath: join(dir, `state-${at}.json`) };
+      writeFileSync(file, line(`deploy with ${SECRET} please`));
+      const result = await detectAt((n) => (n === at ? 50 : 0));
+      expect(readFileSync(file, "utf8"), `held up at reading ${at}`).not.toContain(SECRET);
+      expect(result, `held up at reading ${at}`).toMatchObject({ lines: 1, secrets: 1, partial: false });
+    }
+  });
+
+  it("goes past a line that always takes longer than a slice", async () => {
+    writeFileSync(file, line(`deploy with ${SECRET} please`) + line(`then ${SECRET}`));
+    const result = await detectAt(() => 3);
+    expect(readFileSync(file, "utf8")).not.toContain(SECRET);
+    expect(result).toMatchObject({ lines: 2, secrets: 2, partial: false });
+  });
 });
 
 describe("queue and lock, round 5", () => {
