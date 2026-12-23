@@ -3827,6 +3827,7 @@ function canonical(p) {
   const abs = resolve2(expandHome(p));
   const memo = pathMemo?.get(abs);
   if (memo !== void 0) return memo;
+  inTime();
   let head = abs;
   const tail = [];
   let out;
@@ -3847,13 +3848,20 @@ function canonical(p) {
   pathMemo?.set(abs, out);
   return out;
 }
-function withPathCache(fn) {
+function inTime() {
+  if (pathDeadline !== Number.POSITIVE_INFINITY && performance.now() > pathDeadline) throw new CheckLateError("not checked in time");
+}
+function withPathCache(fn, deadline = Number.POSITIVE_INFINITY) {
   if (pathMemo) return fn();
   pathMemo = /* @__PURE__ */ new Map();
+  matchMemo = /* @__PURE__ */ new Map();
+  pathDeadline = deadline;
   try {
     return fn();
   } finally {
     pathMemo = void 0;
+    matchMemo = void 0;
+    pathDeadline = Number.POSITIVE_INFINITY;
   }
 }
 function fold(p) {
@@ -3878,6 +3886,15 @@ function hostLoadedFile(path, cwd = process.cwd()) {
   return roots.some((r) => r && covers(resolve2(r), abs));
 }
 function sensitivePathMatch(path, allowlist, cwd = process.cwd(), opts = {}) {
+  if (!matchMemo) return matchSensitivePath(path, allowlist, cwd, opts);
+  const key = JSON.stringify([path, cwd, opts.asIfPresent === true, allowlist?.paths]);
+  if (matchMemo.has(key)) return matchMemo.get(key);
+  inTime();
+  const hit = matchSensitivePath(path, allowlist, cwd, opts);
+  matchMemo.set(key, hit);
+  return hit;
+}
+function matchSensitivePath(path, allowlist, cwd, opts) {
   const normalized = expandHome(path.replaceAll("\\", "/"));
   const absolute2 = resolve2(cwd, normalized).replaceAll("\\", "/");
   const real = canonical(absolute2).replaceAll("\\", "/");
@@ -4037,7 +4054,7 @@ function sensitiveFileBelow(dir, spec, allowlist, cwd) {
   if (result === "overflow" && spec.aliasTo && staysSensitive(aliasOf(spec.aliasTo, join3(canonical(dir), ".env")), allowlist, cwd)) return void 0;
   return result === "overflow" ? "overflow" : hit;
 }
-var SENSITIVE_GLOBS, FIXTURE_DIRS, EXEMPT_GLOBS, CASE_INSENSITIVE_FS, pathMemo, HOST_LOADED_NAMES, HOST_DIRS, HOST_LOADED_EXT, CONTENT_COMMANDS, PYTHON, INTERPRETER_CONTENT, ALIASING, staysSensitive, TREE_LIMIT;
+var SENSITIVE_GLOBS, FIXTURE_DIRS, EXEMPT_GLOBS, CASE_INSENSITIVE_FS, pathMemo, matchMemo, pathDeadline, CheckLateError, HOST_LOADED_NAMES, HOST_DIRS, HOST_LOADED_EXT, CONTENT_COMMANDS, PYTHON, INTERPRETER_CONTENT, ALIASING, staysSensitive, TREE_LIMIT;
 var init_paths = __esm({
   "src/paths.ts"() {
     "use strict";
@@ -4088,6 +4105,9 @@ var init_paths = __esm({
     ]);
     EXEMPT_GLOBS = ["**/.env.example", "**/.env.sample", "**/.env.template", "**/.env.dist", "**/.env.defaults", "**/*.pub"];
     CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
+    pathDeadline = Number.POSITIVE_INFINITY;
+    CheckLateError = class extends Error {
+    };
     HOST_LOADED_NAMES = /* @__PURE__ */ new Set(["claude.md", "claude.local.md", "agents.md", "agents.override.md"]);
     HOST_DIRS = /* @__PURE__ */ new Set([".claude", ".codex", ".opencode"]);
     HOST_LOADED_EXT = /\.(?:md|mdc|markdown|txt)$/i;
@@ -9060,11 +9080,11 @@ function scanRaw(text, cfg, deadline, merge = true) {
   const starts = lineStarts(text);
   const pragmaLines = cfg.pragmas === false ? /* @__PURE__ */ new Set() : pragmaAllowedLines(text);
   const findings = [];
-  const holds2 = keywordGate(lower);
+  const holds = keywordGate(lower);
   for (const rule of COMPILED) {
     if (isDisabledRule(rule.id, cfg.allowlist)) continue;
     if (rule.scope && cfg.sourcePath && !rule.scope.test(cfg.sourcePath)) continue;
-    if (rule.keywords.length > 0 && !rule.keywords.some(holds2)) continue;
+    if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
     if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
     rule.re.lastIndex = 0;
     for (const match of subject.matchAll(rule.re)) {
@@ -9124,9 +9144,9 @@ function withAwsSecretKeys(findings, text, starts, pragmaLines, cfg) {
   return paired.length === 0 ? findings : [...findings, ...paired].sort((a, b) => a.start - b.start);
 }
 function dedupe(findings, text) {
-  const sorted = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
+  const sorted2 = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
   const kept = [];
-  for (const f of sorted) {
+  for (const f of sorted2) {
     const other = kept[kept.length - 1];
     if (other === void 0 || f.start >= other.end) {
       kept.push(f);
@@ -9138,9 +9158,9 @@ function dedupe(findings, text) {
       if (preferF && !hasMaterial(around)) kept[kept.length - 1] = f;
       continue;
     }
-    const named = preferF ? f : other;
+    const named2 = preferF ? f : other;
     const secret = text.slice(other.start, f.end);
-    const merged = { ...named, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy(secret), line: other.line };
+    const merged = { ...named2, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy(secret), line: other.line };
     delete merged.encoding;
     kept[kept.length - 1] = merged;
   }
@@ -9689,14 +9709,39 @@ function redactText(text, vault, source, cfg = {}, extra, protectCopies = false)
   }
   return { text: current, findings, replaced };
 }
-function restorePlaceholders(text, vault, used, place = (_text, _at, value) => value) {
+function restorePlaceholders(text, vault, used, place = (_text, _at, value) => value, kept = [], spans) {
   if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
+  if (kept.length > 0) {
+    let restored2 = 0;
+    let done = 0;
+    let length = 0;
+    const parts = [];
+    const add = (part) => {
+      parts.push(part);
+      length += part.length;
+    };
+    const restore = (to) => {
+      const found = spans && [];
+      const part = restorePlaceholders(text.slice(done, to), vault, used, place, [], found);
+      restored2 += part.restored;
+      for (const s of found ?? []) spans.push({ ...s, start: s.start + length, end: s.end + length });
+      add(part.text);
+    };
+    for (const [start, end] of kept) {
+      restore(start);
+      add(text.slice(start, end));
+      done = end;
+    }
+    restore(text.length);
+    return { text: parts.join(""), restored: restored2 };
+  }
   const lookup = vault.lookup();
   let restored = 0;
   let out = text;
   for (let depth = 0; depth < MAX_NESTING; depth++) {
     const before = restored;
     const from = out;
+    const edits = [];
     out = out.replace(PLACEHOLDER_RE, (match, at) => {
       const hex = match.slice(PLACEHOLDER_PREFIX.length);
       for (const len of PLACEHOLDER_LENGTHS) {
@@ -9706,13 +9751,37 @@ function restorePlaceholders(text, vault, used, place = (_text, _at, value) => v
         if (secret === void 0) continue;
         restored++;
         used?.add(placeholder);
-        return place(from, at, secret) + hex.slice(len);
+        const value = place(from, at, secret);
+        if (spans) edits.push({ start: at, end: at + placeholder.length, placeholder, size: value.length });
+        return value + hex.slice(len);
       }
       return match;
     });
+    if (spans) follow(spans, edits);
     if (restored === before || !out.includes(PLACEHOLDER_PREFIX)) break;
   }
   return { text: out, restored };
+}
+function follow(spans, edits) {
+  let shift = 0;
+  let n = 0;
+  const out = [];
+  const pass = (to) => {
+    for (; n < edits.length && edits[n].start < to; n++) {
+      const { start, end, placeholder, size } = edits[n];
+      out.push({ start: start + shift, end: start + shift + size, placeholder });
+      shift += size - (end - start);
+    }
+  };
+  for (const s of spans) {
+    pass(s.start);
+    const start = s.start + shift;
+    for (; n < edits.length && edits[n].start < s.end; n++) shift += edits[n].size - (edits[n].end - edits[n].start);
+    out.push({ ...s, start, end: s.end + shift });
+  }
+  pass(Number.POSITIVE_INFINITY);
+  spans.length = 0;
+  for (const s of out) spans.push(s);
 }
 function windowEnd(text, nominal) {
   if (nominal >= text.length) return text.length;
@@ -10480,8 +10549,8 @@ import { closeSync as closeSync9, constants as constants4, lstatSync as lstatSyn
 import { basename as basename7, join as join16 } from "path";
 import { StringDecoder } from "string_decoder";
 function openValue(line, known) {
-  const named = NAMED_VALUE.exec(line);
-  if (named) return line.length - named[1].length;
+  const named2 = NAMED_VALUE.exec(line);
+  if (named2) return line.length - named2[1].length;
   const quoted = QUOTED_VALUE.exec(line);
   if (quoted) return line.length - (quoted[1] ?? quoted[2]).length;
   const assigned2 = ASSIGNED.exec(line);
@@ -10604,7 +10673,7 @@ async function cmdMaskStream(args, io) {
   }
   if (parsed.wrap === void 0) {
     const masker = maskerFor(parsed.mode, 1, "mask-stream", parsed.values);
-    await new Promise((resolve20) => pump(process.stdin, masker, resolve20));
+    await new Promise((resolve21) => pump(process.stdin, masker, resolve21));
     return 0;
   }
   return wrapSide(parsed.wrap, parsed.mode, parsed.values);
@@ -10633,8 +10702,8 @@ async function wrapSide(dir, mode, values) {
   let streams = [];
   let finished = () => {
   };
-  const done = new Promise((resolve20) => {
-    finished = resolve20;
+  const done = new Promise((resolve21) => {
+    finished = resolve21;
   });
   const fifos = [];
   const polled = (name, masker, onEnd) => {
@@ -10743,7 +10812,7 @@ function pollFifo(fd, onData, onEnd) {
   setImmediate(round);
   return { drain };
 }
-var CHUNK, LOOKBACK, KEYWORD_CONTEXT, IDLE_MS, LINE_IDLE_MS, HOLD_MS2, ROUND_DEADLINE_MS, KNOWN_MAX, LEARNED_MAX, MASK_FAILED_NOTICE, WITHHELD_STREAM_NOTICE, UNMASKABLE_NOTICE, VENDOR_START, NAMED_VALUE, QUOTED_VALUE, ASSIGNED, MEASURE, OPEN_QUOTE, OPEN_USERINFO, MarkerFallbackVault, MARKER_NOTICE, StreamMasker, sleepMs, CONTROL_POLL_MS, BG_SETTLE_MS, OUTPUT_POLL_MAX_MS, OUTPUT_READS_PER_ROUND;
+var CHUNK, LOOKBACK, KEYWORD_CONTEXT, IDLE_MS, LINE_IDLE_MS, HOLD_MS2, ROUND_DEADLINE_MS, KNOWN_MAX, LEARNED_MAX, MASK_FAILED_NOTICE, WITHHELD_STREAM_NOTICE, UNMASKABLE_NOTICE, VENDOR_START, NAMED_VALUE, QUOTED_VALUE, ASSIGNED, MEASURE, OPEN_QUOTE, OPEN_USERINFO, MarkerFallbackVault, RecordedOnce, marksOf, MARKER_NOTICE, StreamMasker, sleepMs, CONTROL_POLL_MS, BG_SETTLE_MS, OUTPUT_POLL_MAX_MS, OUTPUT_READS_PER_ROUND;
 var init_mask_stream = __esm({
   "src/mask-stream.ts"() {
     "use strict";
@@ -10785,6 +10854,56 @@ var init_mask_stream = __esm({
         }
       }
     };
+    RecordedOnce = class extends Vault {
+      vault;
+      placeholders = /* @__PURE__ */ new Map();
+      values = /* @__PURE__ */ new Map();
+      /** What the vault was told of a value besides its first rule (see marksOf). */
+      marks = /* @__PURE__ */ new Map();
+      constructor(vault) {
+        super();
+        this.vault = vault;
+      }
+      recordSecrets(items) {
+        if (this.placeholders.size + items.length > LEARNED_MAX) this.forget();
+        const news = items.filter((item) => !this.placeholders.has(item.secret) || this.isNews(item));
+        const given = /* @__PURE__ */ new Map();
+        if (news.length > 0) {
+          for (const [i, placeholder] of this.vault.recordSecrets(news).entries()) {
+            const item = news[i];
+            given.set(item.secret, placeholder);
+            if (placeholder === UNRESTORABLE_MARKER) continue;
+            this.placeholders.set(item.secret, placeholder);
+            this.values.set(placeholder, item.secret);
+            this.mark(item);
+          }
+        }
+        return items.map(({ secret }) => given.get(secret) ?? this.placeholders.get(secret));
+      }
+      noteSensitive(items) {
+        if (this.marks.size + items.length > LEARNED_MAX) this.forget();
+        const news = items.filter((item) => this.isNews(item));
+        if (news.length === 0) return;
+        this.vault.noteSensitive(news);
+        for (const item of news) this.mark(item);
+      }
+      lookup() {
+        let inVault;
+        return (placeholder) => this.values.get(placeholder) ?? (inVault ??= this.vault.lookup())(placeholder);
+      }
+      isNews(item) {
+        return (marksOf(item) & ~(this.marks.get(item.secret) ?? 0)) !== 0;
+      }
+      mark(item) {
+        this.marks.set(item.secret, (this.marks.get(item.secret) ?? 0) | marksOf(item));
+      }
+      forget() {
+        this.placeholders.clear();
+        this.values.clear();
+        this.marks.clear();
+      }
+    };
+    marksOf = ({ ruleId, alone, listed }) => (ruleId === SENSITIVE_RULE ? 1 : 0) | (alone ? 2 : 0) | (listed ? 4 : 0);
     MARKER_NOTICE = `[secretgate: its vault could not store some values, so they are masked as ${UNRESTORABLE_MARKER}: such a value cannot be restored, and a file written with it needs the real value put back by hand]`;
     StreamMasker = class {
       pending = "";
@@ -10794,6 +10913,9 @@ var init_mask_stream = __esm({
       context = "";
       /** Whether that begins inside a line. */
       contextCut = false;
+      /** The same end as it was printed, whatever was known, and whether that begins inside a line. */
+      printed = "";
+      printedCut = false;
       /** The same end, as the rules left it. */
       masked = "";
       cursor = sensitiveStart();
@@ -10801,9 +10923,13 @@ var init_mask_stream = __esm({
       heldAt;
       known = /* @__PURE__ */ new Map();
       learned = /* @__PURE__ */ new Map();
+      /** Values told by what came after them, once they were out: each is recorded once. */
+      late = /* @__PURE__ */ new Set();
+      vault;
       opts;
       constructor(opts) {
         this.opts = opts;
+        this.vault = new RecordedOnce(opts.vault);
       }
       /** Raw output in. Writes what is safe to write now. */
       push(text) {
@@ -10835,12 +10961,10 @@ ${MARKER_NOTICE}
       flush(lines = false, final = false) {
         if (this.failed || this.pending.length === 0) return;
         let cut = lines ? this.pending.lastIndexOf("\n") + 1 : this.pending.length;
-        if (!final) {
-          const out = this.context.length;
-          const open2 = openPemStart(this.context + this.pending, 0, out + this.pending.length);
-          if (open2 !== void 0) cut = Math.min(cut, Math.max(0, open2 - out));
-        }
-        if (!lines && !final && cut === this.pending.length) cut = this.holdFrom();
+        const out = this.context.length;
+        const beforeKey = (at) => Math.min(at, Math.max(0, (openPemStart(this.context + this.pending, 0, out + at) ?? out + at) - out));
+        if (!final) cut = beforeKey(cut);
+        if (!lines && !final && cut === this.pending.length) cut = beforeKey(this.holdFrom());
         if (cut > 0) this.heldAt = !lines && !final && cut < this.pending.length ? performance.now() : void 0;
         if (cut === 0) return;
         const text = this.pending.slice(0, cut);
@@ -10922,10 +11046,11 @@ ${MARKER_NOTICE}
       // fixed marker: no placeholder stands for a part of a value. `end`: what a
       // value cut at the end of `raw` may go on with (see `ending`), not written.
       mask(raw, end) {
-        const { vault, allowlist, source, mode } = this.opts;
+        const { vault } = this;
+        const { allowlist, source, mode } = this.opts;
         const deadline = performance.now() + ROUND_DEADLINE_MS;
         const at = this.context.length;
-        const text = this.context + this.maskKnown(raw);
+        const text = this.context + this.maskKnown(raw, end);
         const first = detectWindows(text + end, { allowlist }, deadline);
         const withheld = first.safeEnd < text.length;
         const scanned = text.slice(0, Math.max(at, first.safeEnd));
@@ -10940,6 +11065,7 @@ ${MARKER_NOTICE}
           out = next;
         }
         [this.context, this.contextCut] = lookback(text);
+        [this.printed, this.printedCut] = lookback(this.printed + raw);
         [this.masked] = lookback(this.masked + out);
         if (withheld) out += `
 ${UNSCANNED_OUTPUT_NOTICE}
@@ -10949,33 +11075,104 @@ ${UNSCANNED_OUTPUT_NOTICE}
       }
       // The values known before, in text about to go out: what sensitive mode
       // masked earlier, and what was found earlier in this output.
-      maskKnown(raw) {
-        const { known = [] } = this.opts;
-        const at = this.context.length;
+      maskKnown(raw, end) {
+        let from = this.restOfKnown(raw);
+        let spans = this.knownSpans(raw, from);
+        if ((from > 0 || spans.length > 0 || this.printed !== this.context) && this.learnLonger(raw, end)) {
+          from = this.restOfKnown(raw);
+          spans = this.knownSpans(raw, from);
+        }
+        const pieces = from > 0 ? [UNRESTORABLE_MARKER] : [];
+        let done = from;
+        for (const s of spans) {
+          if (s.end <= done) continue;
+          pieces.push(raw.slice(done, Math.max(done, s.start)), s.start < done ? UNRESTORABLE_MARKER : s.placeholder);
+          done = s.end;
+        }
+        pieces.push(raw.slice(done));
+        return pieces.join("");
+      }
+      // Where the end of a known value whose start is out stops in `raw`.
+      restOfKnown(raw) {
+        const at = this.printed.length;
         let cut = 0;
         for (const secret of this.values()) {
           const from = Math.max(0, at - secret.length + 1);
-          const around = this.context.slice(from) + raw.slice(0, secret.length - 1);
+          const around = this.printed.slice(from) + raw.slice(0, secret.length - 1);
           for (let i = around.indexOf(secret); i !== -1 && from + i < at; i = around.indexOf(secret, i + 1)) cut = Math.max(cut, from + i + secret.length - at);
         }
-        const edge = cut > 0 ? "" : this.context.slice(-1);
-        let text = maskKnownValues(edge + raw.slice(cut), known, performance.now() + ROUND_DEADLINE_MS / 4).slice(edge.length);
-        for (const [secret, placeholder] of this.known) if (text.includes(secret)) text = text.split(secret).join(placeholder);
-        return (cut > 0 ? UNRESTORABLE_MARKER : "") + text;
+        return cut;
+      }
+      // Where known values stand in `raw` after `from`, in order, the longest
+      // first where several begin (one may be the start of another): what sensitive
+      // mode masked earlier as a word, what was found in this output anywhere.
+      knownSpans(raw, from) {
+        const spans = [];
+        const before = (at) => at > from ? raw[at - 1] : from > 0 ? void 0 : this.printed.at(-1);
+        const look = (secret, placeholder, word) => {
+          const head = word && isWordChar(secret[0]);
+          const tail = word && isWordChar(secret.at(-1));
+          for (let at = raw.indexOf(secret, from); at !== -1; ) {
+            const end = at + secret.length;
+            const apart = !(head && isWordChar(before(at))) && !(tail && isWordChar(raw[end]));
+            if (apart) spans.push({ start: at, end, placeholder });
+            at = raw.indexOf(secret, apart ? end : at + 1);
+          }
+        };
+        const deadline = performance.now() + ROUND_DEADLINE_MS / 4;
+        for (const { secret, placeholder } of this.opts.known ?? []) {
+          if (performance.now() > deadline) break;
+          look(secret, placeholder, true);
+        }
+        for (const [secret, placeholder] of this.known) look(secret, placeholder, false);
+        return spans.sort((a, b) => a.start - b.start || b.end - a.end);
+      }
+      // A value that goes on past a known one (its start went out before the rest
+      // came; another password begins with it) is only told while that one is not
+      // replaced. Learned first, it is what its copies are. Was there one?
+      learnLonger(raw, end) {
+        const at = this.printed.length;
+        const text = this.printed + raw;
+        const { findings } = detectWindows(text + end, { allowlist: this.opts.allowlist }, performance.now() + ROUND_DEADLINE_MS / 2);
+        const seen = [...this.values()].filter((secret) => text.includes(secret));
+        let learned = false;
+        for (const f of mergeSpans(
+          text,
+          findings.filter((f2) => f2.end <= text.length)
+        )) {
+          if (f.end <= at || this.isPartial(f, this.printedCut) || this.known.has(f.secret)) continue;
+          if (!seen.some((secret) => secret.length < f.secret.length && f.secret.includes(secret))) continue;
+          if (this.known.size >= KNOWN_MAX) {
+            for (const secret of this.known.keys()) if (f.secret.includes(secret)) this.known.delete(secret);
+          }
+          this.learn(f, this.record(f));
+          learned = true;
+        }
+        return learned;
+      }
+      // Not a value whole: cut by the start of what is kept, or masked in part.
+      isPartial(f, cut = this.contextCut) {
+        return f.start === 0 && cut || f.secret.includes(UNRESTORABLE_MARKER) || f.secret.includes(PLACEHOLDER_PREFIX);
+      }
+      record(f) {
+        const { source, mode } = this.opts;
+        const records = [{ secret: f.secret, ruleId: f.ruleId, source }];
+        if (mode === "sensitive") records.push({ secret: f.secret, ruleId: SENSITIVE_RULE, source });
+        return this.vault.recordSecrets(records)[0];
       }
       // text[at…] with these findings, and the copies of every value found so far,
       // replaced. `again`: what is before `at` is masked already.
       replace(text, at, findings, again = false) {
-        const { vault, source } = this.opts;
+        const { vault } = this;
+        const { source } = this.opts;
         const merged = mergeSpans(text, findings);
         const kept = [];
         for (const f of expandCopies(text, merged, [...merged, ...this.learned.values()])) {
           if (f.end > at && (f.start >= at || !nothingLeft(text.slice(at, f.end)))) kept.push(f);
-          const partial = f.start === 0 && this.contextCut || f.secret.includes(UNRESTORABLE_MARKER) || f.secret.includes(PLACEHOLDER_PREFIX);
-          if (f.start >= at || again || partial || this.learned.has(f.secret)) continue;
-          const records = [{ secret: f.secret, ruleId: f.ruleId, source }];
-          if (this.opts.mode === "sensitive") records.push({ secret: f.secret, ruleId: SENSITIVE_RULE, source });
-          this.learn(f, vault.recordSecrets(records)[0]);
+          if (f.start >= at || again || this.isPartial(f) || this.learned.has(f.secret) || this.late.has(f.secret)) continue;
+          if (this.late.size >= LEARNED_MAX) this.late.clear();
+          this.late.add(f.secret);
+          this.learn(f, this.record(f));
         }
         const whole = kept.filter((f) => f.start >= at);
         const placeholders = whole.length > 0 ? vault.recordSecrets(whole.map((f) => ({ secret: f.secret, ruleId: f.ruleId, source }))) : [];
@@ -11054,11 +11251,11 @@ var init_child = __esm({
 
 // src/verifier/common.ts
 import { appendFileSync, writeSync as writeSync5 } from "fs";
-import { isAbsolute as isAbsolute9, relative as relative6, resolve as resolve14, sep as sep5 } from "path";
+import { isAbsolute as isAbsolute9, relative as relative6, resolve as resolve15, sep as sep5 } from "path";
 function repositoryPath(file, cwd) {
   if (typeof file !== "string" || file.length === 0) return void 0;
-  const abs = resolve14(cwd, file);
-  const root = repositoryRoot(cwd) ?? resolve14(cwd);
+  const abs = resolve15(cwd, file);
+  const root = repositoryRoot(cwd) ?? resolve15(cwd);
   const rel = relative6(root, abs);
   if (rel === "" || rel === ".." || rel.startsWith(`..${sep5}`) || isAbsolute9(rel)) return void 0;
   return rel.split(sep5).join("/");
@@ -16045,9 +16242,9 @@ function dedupeFindings(findings, text) {
   return dedupe2(findings, text);
 }
 function dedupe2(findings, text) {
-  const sorted = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
+  const sorted2 = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
   const kept = [];
-  for (const f of sorted) {
+  for (const f of sorted2) {
     const other = kept[kept.length - 1];
     if (other === void 0 || f.start >= other.end) {
       kept.push(f);
@@ -16059,9 +16256,9 @@ function dedupe2(findings, text) {
       if (preferF && remainder < MIN_REMAINDER) kept[kept.length - 1] = f;
       continue;
     }
-    const named = preferF ? f : other;
+    const named2 = preferF ? f : other;
     const secret = text.slice(other.start, f.end);
-    kept[kept.length - 1] = { ...named, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy2(secret), line: other.line };
+    kept[kept.length - 1] = { ...named2, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy2(secret), line: other.line };
   }
   return kept;
 }
@@ -17020,7 +17217,7 @@ init_config2();
 import { execFileSync as execFileSync5, spawnSync as spawnSync3 } from "child_process";
 import { copyFileSync as copyFileSync5, existsSync as existsSync20, mkdirSync as mkdirSync17, mkdtempSync as mkdtempSync2, readFileSync as readFileSync25, readdirSync as readdirSync8, realpathSync as realpathSync9, rmSync as rmSync13, statSync as statSync14, writeFileSync as writeFileSync2 } from "fs";
 import { homedir as homedir15, tmpdir as tmpdir5 } from "os";
-import { delimiter as delimiter3, dirname as dirname20, isAbsolute as isAbsolute11, join as join30, relative as relative9, resolve as resolve19 } from "path";
+import { delimiter as delimiter3, dirname as dirname20, isAbsolute as isAbsolute11, join as join30, relative as relative9, resolve as resolve20 } from "path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL as pathToFileURL2 } from "url";
 
 // src/install/shell.ts
@@ -17385,6 +17582,7 @@ var STATE_ENTRIES = [
   "bin",
   "decisions",
   "sensitive-copies",
+  "opencode-calls.jsonl",
   "shell-rc.json",
   "pending",
   "run",
@@ -17921,7 +18119,7 @@ function scanWithGitleaks(text, opts = {}) {
   if (!bin) return Promise.resolve([]);
   const dir = mkdtempSync(join9(tmpdir2(), "secretgate-gl-"));
   const report = join9(dir, "report.json");
-  return new Promise((resolve20, reject) => {
+  return new Promise((resolve21, reject) => {
     const child = spawn(bin, ["stdin", "--no-banner", "--exit-code", String(LEAK_EXIT), "--report-format", "json", "--report-path", report], {
       stdio: ["pipe", "ignore", "pipe"],
       timeout: opts.timeoutMs ?? 1e4
@@ -17937,7 +18135,7 @@ function scanWithGitleaks(text, opts = {}) {
     child.on("close", (code) => {
       try {
         if (code === 0) {
-          resolve20([]);
+          resolve21([]);
           return;
         }
         if (code !== LEAK_EXIT) {
@@ -17945,7 +18143,7 @@ function scanWithGitleaks(text, opts = {}) {
           return;
         }
         const raw = JSON.parse(readFileSync7(report, "utf8"));
-        resolve20(
+        resolve21(
           raw.map((f) => ({
             ruleId: f.RuleID,
             secret: f.Secret,
@@ -18548,12 +18746,12 @@ var Decoded = class {
     return pos <= this.dEnd[k] ? this.rEnd[k] : this.rEnd[k] + (pos - this.dEnd[k]);
   }
 };
-function lowerBound(sorted, x) {
+function lowerBound(sorted2, x) {
   let lo = 0;
-  let hi = sorted.length;
+  let hi = sorted2.length;
   while (lo < hi) {
     const mid = lo + hi >> 1;
-    if (sorted[mid] < x) lo = mid + 1;
+    if (sorted2[mid] < x) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -18933,7 +19131,7 @@ function* maskRegion(file, lines, from, values, opts, deadline) {
 function assigned(buf, line, start, end) {
   const [from, to] = literalAt(line, start, end) ?? [line.start, line.end];
   const lead = buf.toString("latin1", Math.max(from, start - ASSIGN_REACH), start);
-  return /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) && (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)));
+  return /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt]|\d[:-]|(?:^|\\n)[+-])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) && (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)));
 }
 var ASSIGN_REACH = 16;
 var TEXT_KEYS = new Set("content text stdout stderr output aggregated_output formatted_output result prompt display input message lastPrompt".split(" "));
@@ -18955,8 +19153,18 @@ function standsAlone(buf, line, start, end, scope) {
   if (scope === "text") return /(?:^|[^A-Za-z0-9_]|\\[nrtbf])$/.test(before) && !/^[A-Za-z0-9_]/.test(after);
   const nl = literal ? before.lastIndexOf("\\n") : -1;
   if (nl === -1 && lead > from) return false;
-  return LINE_PREFIX.test(nl === -1 ? before : before.slice(nl + 2)) && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
+  const prefix2 = nl === -1 ? before : before.slice(nl + 2);
+  return (LINE_PREFIX.test(prefix2) || afterContext(prefix2, false) === "") && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
 }
+function afterContext(prefix2, quoted) {
+  const numbered = /^(?:([^\s:"]{1,200})-)?\d{1,7}-/.exec(prefix2);
+  if (numbered && (quoted || numbered[1] === void 0 || FILE_LIKE.test(numbered[1]))) return prefix2.slice(numbered[0].length);
+  if (!quoted) return prefix2;
+  const named2 = /^([^\s:"]{1,200})-/.exec(prefix2);
+  if (named2 && FILE_LIKE.test(named2[1])) return prefix2.slice(named2[0].length);
+  return prefix2.replace(/^[+-](?! \\*"$)/, "");
+}
+var FILE_LIKE = /\/|\.[A-Za-z]\w{0,15}$/;
 function listedIn(buf, line, start, end) {
   const literal = literalAt(line, start, end);
   const [from, to] = literal ?? [line.start, line.end];
@@ -18968,10 +19176,13 @@ function listedIn(buf, line, start, end) {
   const before = `${lead > from ? "\0" : ""}${buf.toString("utf8", lead, start)}`;
   const tail = Math.min(to, end + PREFIX_REACH);
   const after = `${buf.toString("utf8", end, tail)}${tail < to ? "\0" : ""}`;
-  return LISTED_BEFORE.test(before) && LISTED_AFTER.test(after);
+  if (!LISTED_AFTER.test(after)) return false;
+  if (LISTED_BEFORE.test(before)) return true;
+  const last = before.split(/\n|\\n/).at(-1);
+  return !last.startsWith("\0") && LISTED_BEFORE.test(afterContext(last, true));
 }
 var LISTED_BEFORE = /(?:^|[[,\n]|\\n)(?:[ \t\r]|\\[rt])*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|))?(?:[ \t]|\\t)*\\*"$/;
-var LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
+var LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:[ \t\r]|\\[rt])*(?:\n|\\n)|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
 function isKey(buf, close, lineEnd) {
   let k = close + 1;
   while (k < lineEnd && isSpace(buf[k])) k++;
@@ -20509,12 +20720,12 @@ function applyPromptDirective(directive, sessionId, cwd) {
 // src/hooks/claude-code.ts
 init_redact();
 init_paths();
+init_shell_paths();
 init_vault();
 init_mask_stream();
 
 // src/hooks/patch.ts
 init_fs_read();
-init_placeholder();
 import { accessSync as accessSync3, constants as constants5, statSync as statSync9 } from "fs";
 import { basename as basename8, dirname as dirname9, resolve as resolve9 } from "path";
 
@@ -20539,9 +20750,11 @@ var withoutReturn = (line) => line.endsWith("\r") ? line.slice(0, -1) : line;
 var bounded = (lines) => lines.length > 0 && trim(lines[0]) === BEGIN && trim(lines.at(-1)) === END2;
 function parsePatch(patch) {
   let lines = trim(patch).split("\n").map(withoutReturn);
+  let first = patch.slice(0, patch.indexOf(trim(patch))).split("\n").length - 1;
   if (!bounded(lines)) {
     if (!/^<<(?:EOF|'EOF'|"EOF")$/.test(lines[0]) || !lines.at(-1).endsWith("EOF") || lines.length < 4) return void 0;
     lines = lines.slice(1, -1);
+    first++;
     if (!bounded(lines)) return void 0;
   }
   const files = [];
@@ -20551,7 +20764,7 @@ function parsePatch(patch) {
     const file = files.at(-1);
     return file?.kind === "Update" && (file.chunks.length === 0 || emptyChunk(file.chunks.at(-1)));
   };
-  const header = (line) => {
+  const header = (line, at) => {
     if (mode === "start" && line.startsWith(ENVIRONMENT)) {
       const id = trim(line.slice(ENVIRONMENT.length));
       if (environment !== void 0 || id === "") return void 0;
@@ -20564,23 +20777,23 @@ function parsePatch(patch) {
     if (kind === "End") mode = "ended";
     else {
       mode = kind;
-      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), chunks: [] });
+      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), line: first + at, chunks: [] });
     }
     return true;
   };
-  for (const l of lines.slice(1, -1)) {
+  for (const [i, l] of lines.slice(1, -1).entries()) {
     const line = withoutReturn(l);
     if (mode === "ended") {
       if (trim(line) !== "") return void 0;
       continue;
     }
     if (mode !== "Update") {
-      const taken2 = header(trim(line));
+      const taken2 = header(trim(line), i + 1);
       if (taken2 === void 0 || !taken2 && !(mode === "Add" && line.startsWith("+"))) return void 0;
       continue;
     }
     const text = trimEnd(line);
-    const taken = header(text);
+    const taken = header(text, i + 1);
     if (taken === void 0) return void 0;
     if (taken) continue;
     if (!updateLine(files.at(-1), line, text)) return void 0;
@@ -20687,24 +20900,24 @@ function patchLines(text, at, value) {
 ${marker}`) : value;
 }
 var FILE_MAX = 8 * 1024 * 1024;
-var holds = (text) => text?.includes(PLACEHOLDER_PREFIX) === true;
+var differs = (from, to) => from.length !== to.length || from.some((line, i) => line !== to[i]);
 function patchRefused(original, restored, cwd) {
   const patch = parsePatch(restored);
   const masked = parsePatch(original);
   if (!patch || !masked || patch.files.length === 0 || patch.files.length !== masked.files.length) return true;
-  if (holds(masked.environment)) return true;
+  if (masked.environment !== patch.environment) return true;
   const seen = /* @__PURE__ */ new Set();
   for (const [i, file] of patch.files.entries()) {
     const from = masked.files[i];
-    const named = holds(from.path);
+    const named2 = from.path !== file.path;
     const path = resolve9(cwd, file.path);
-    if (holds(from.moveTo) && !writable(resolve9(cwd, file.moveTo))) return true;
+    if (from.moveTo !== file.moveTo && !writable(resolve9(cwd, file.moveTo))) return true;
     if (file.kind === "Add") {
-      if (named && (seen.has(path) || !writable(path))) return true;
+      if (named2 && (seen.has(path) || !writable(path))) return true;
     } else {
-      const quoted = from.chunks.some((c) => holds(c.context) || c.old.some(holds));
+      const quoted = from.chunks.length !== file.chunks.length || from.chunks.some((c, n) => c.context !== file.chunks[n].context || differs(c.old, file.chunks[n].old));
       const content = seen.has(path) ? void 0 : contentOf(path);
-      if (named && (typeof content !== "string" || !writable(path))) return true;
+      if (named2 && (typeof content !== "string" || !writable(path))) return true;
       if (content === void 0 && quoted) return true;
       if (typeof content === "string" && file.kind === "Update") {
         const fits = takesChunks(linesOf(content), file.chunks);
@@ -21236,17 +21449,23 @@ var restoredInto = (target, values) => ({
 });
 function copiedShellRead(analysis, base2) {
   const restored = [];
-  for (const ref of analysis.refs) {
-    if (!readsContent(ref)) continue;
-    const values = restoredValuesIn(canonical(resolve11(base2, ref.path)));
+  for (const [path, ref] of eachPath(analysis.refs.filter(readsContent), base2)) {
+    const values = restoredValuesIn(path);
     if (values) restored.push(restoredInto(ref.raw, values));
   }
   return copiedRead(analysis, base2) ?? strongest(restored);
 }
+function eachPath(refs, base2) {
+  const seen = /* @__PURE__ */ new Set();
+  return refs.flatMap((ref) => {
+    const path = canonical(resolve11(base2, ref.path));
+    if (!ref.walk && seen.has(path)) return [];
+    if (!ref.walk) seen.add(path);
+    return [[path, ref]];
+  });
+}
 function copiedRead(analysis, base2) {
-  for (const ref of analysis.refs) {
-    if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec") continue;
-    const abs = canonical(resolve11(base2, ref.path));
+  for (const [abs, ref] of eachPath(analysis.refs.filter(readsContent), base2)) {
     const walk = ref.walk;
     const below = walk && isDirectory(abs) ? sensitiveCopyBelow(abs, (copy) => walkReaches(abs, copy, walk)) : void 0;
     if (isSensitiveCopy(abs) || below)
@@ -21332,15 +21551,23 @@ function carryingGroups(analysis, allowlist, base2) {
   if (analysis.commands.some((argv) => COMPOUND.has(argv[0] ?? ""))) return { loads };
   const at = (r) => canonical(resolve11(base2, r.path));
   const sensitive = (r) => Boolean(sensitivePathMatch(resolve11(base2, r.path), allowlist, base2)) || isSensitiveCopy(at(r)) || restoredValuesIn(at(r)) !== void 0 || r.walk !== void 0;
-  const last = Math.max(0, ...analysis.commandGroups, ...analysis.refs.map((r) => r.group ?? 0));
+  const refsOf = /* @__PURE__ */ new Map();
+  const argvsOf = /* @__PURE__ */ new Map();
+  const put = (map, group, item) => {
+    const items = map.get(group);
+    if (items) items.push(item);
+    else map.set(group, [item]);
+  };
+  for (const r of analysis.refs) if (r.group !== void 0) put(refsOf, r.group, r);
+  for (const [i, argv] of analysis.commands.entries()) put(argvsOf, analysis.commandGroups[i] ?? 0, argv);
   const groups = /* @__PURE__ */ new Set();
   const written = /* @__PURE__ */ new Set();
   let reads = false;
   let loaded = false;
   let tainted = false;
-  for (let g = 0; g <= last; g++) {
-    const refs = analysis.refs.filter((r) => r.group === g);
-    const argvs = analysis.commands.filter((_, i) => analysis.commandGroups[i] === g);
+  for (const g of [.../* @__PURE__ */ new Set([...refsOf.keys(), ...argvsOf.keys()])].sort((a, b) => a - b)) {
+    const refs = refsOf.get(g) ?? [];
+    const argvs = argvsOf.get(g) ?? [];
     const dataRead = refs.some((r) => readsContent(r) && (LOADERS.has(r.command) ? false : sensitive(r) || written.has(at(r))));
     for (const r of refs)
       if (readsContent(r) && LOADERS.has(r.command) && !r.walk && sensitive(r)) {
@@ -21443,10 +21670,10 @@ function preToolPolicy(call2, cfg, cwd, opts) {
     const sensitive = opts.disabled ? void 0 : sensitiveDecision(call2, cfg, cwd, analysis);
     decisions.push(sensitive);
     let decision = strongest(decisions);
-    if (decision && analysis && (scope || sensitive)) {
+    if (decision && analysis && (scope || sensitive) && !opts.classify) {
       const base2 = shellCwd(call2, cwd);
       const carrying = scope ? { loads: [] } : carryingGroups(analysis, cfg.allowlist, base2);
-      if (!opts.classify && !scope && sensitive && decision.action === "mask-output" && carrying.groups && carrying.loads.length > 0 && !readsSensitiveData(analysis, cfg.allowlist, base2)) {
+      if (!scope && sensitive && decision.action === "mask-output" && carrying.groups && carrying.loads.length > 0 && !readsSensitiveData(analysis, cfg.allowlist, base2)) {
         const values = loadedValues2(carrying.loads, cfg.allowlist);
         if (values)
           decision = strongest([...decisions.filter((d) => d !== sensitive), { action: "mask-output", reason: loadReason(carrying.loads, base2), values }]) ?? decision;
@@ -21980,6 +22207,13 @@ function keepsRunning(command, cwd) {
   return analyzeShell(command, { cwd }).commands.some(goesOn);
 }
 
+// src/hooks/host-loaded.ts
+init_paths();
+init_redact();
+init_shell_paths();
+init_placeholder();
+import { resolve as resolve13 } from "path";
+
 // src/hooks/tool-call.ts
 var SHELL = /* @__PURE__ */ new Set(["bash", "shell", "exec", "exec_command", "local_shell", "localshell", "run_command", "container.exec", "unified_exec", "monitor"]);
 var READ = /* @__PURE__ */ new Set(["read", "read_file", "view", "open_file", "notebookread", "cat"]);
@@ -21991,12 +22225,8 @@ var SEARCH_GREP = /* @__PURE__ */ new Set(["grep", "search", "search_files", "co
 var str = (v) => typeof v === "string" && v.length > 0 ? v : void 0;
 function patchPaths(patch) {
   const files = parsePatch(patch)?.files;
-  const named = files ? files.flatMap((f) => [f.path, ...f.moveTo === void 0 ? [] : [f.moveTo]]) : patch.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []);
-  return [...new Set(named.flatMap((path) => files ? [path, trim(path.trim())] : [trim(path.trim())]))].filter((path) => path !== "");
-}
-function shellPatchPaths(command) {
-  const text = typeof command === "string" ? command : command.map(String).join("\n");
-  return /\bapply_?patch\b/.test(text) ? patchPaths(text) : [];
+  const named2 = files ? files.flatMap((f) => [f.path, ...f.moveTo === void 0 ? [] : [f.moveTo]]) : patch.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []);
+  return [...new Set(named2.flatMap((path) => files ? [path, trim(path.trim())] : [trim(path.trim())]))].filter((path) => path !== "");
 }
 function filePaths(input) {
   const out = [];
@@ -22063,12 +22293,133 @@ function extractToolCall(toolName, toolInput) {
   return { kind: "other", paths: filePaths(input) };
 }
 
-// src/hooks/claude-code.ts
-init_shell_paths();
+// src/hooks/host-loaded.ts
+var MixedDestinationsError = class extends Error {
+  constructor(file) {
+    super(
+      `secretgate refused this call: it writes SECRETGATE_ placeholders both to '${file}', which is sent to the model on every session and must keep them, and to other files, which need the real values, and secretgate cannot tell which goes where. Nothing was written. Write '${file}' in a call of its own.`
+    );
+  }
+};
+var sorted = (paths, cwd) => {
+  const all = [...new Set(paths)];
+  const loaded = all.filter((p) => hostLoadedFile(p, cwd));
+  return { loaded, others: all.filter((p) => !loaded.includes(p)) };
+};
+var commandOf = ({ input }) => {
+  const command = typeof input === "string" ? input : input.command ?? input.cmd;
+  return typeof command === "string" ? command : Array.isArray(command) ? command.map(String) : void 0;
+};
+var withWorkdir = ({ input, cwd }) => typeof input !== "string" && typeof input.workdir === "string" ? resolve13(cwd, input.workdir) : cwd;
+function shellWrites(call2) {
+  const command = commandOf(call2);
+  if (command === void 0) return { loaded: [], others: [] };
+  const cwd = withWorkdir(call2);
+  const { refs } = analyzeShell(command, { cwd });
+  return sorted(
+    refs.filter((r) => r.kind === "write" && !r.path.startsWith("/dev/")).map((r) => r.path),
+    cwd
+  );
+}
+var PATCHES = /\bapply_?patch\b/;
+var isPatch = (call2) => !call2.shell && extractToolCall(call2.tool, call2.input).kind === "patch";
+function hostLoadedTargets(call2) {
+  const cwd = withWorkdir(call2);
+  const texts = [];
+  const collect = (value) => {
+    if (typeof value === "string") texts.push(value);
+    else if (value !== null && typeof value === "object") for (const item of Object.values(value)) collect(item);
+  };
+  if (call2.shell) collect(commandOf(call2));
+  else if (isPatch(call2)) collect(call2.input);
+  else return sorted(extractToolCall(call2.tool, call2.input).paths, cwd).loaded;
+  const patched = call2.shell && !texts.some((t) => PATCHES.test(t)) ? [] : texts.flatMap((t) => patchBlocks(t, !call2.shell).flatMap((b) => blockWrites(b.text, cwd)));
+  return [.../* @__PURE__ */ new Set([...call2.shell ? shellWrites(call2).loaded : [], ...sorted(patched, cwd).loaded])];
+}
+function keptIn(text, call2, vault) {
+  try {
+    return keptRanges(text, call2);
+  } catch (error) {
+    if (!(error instanceof MixedDestinationsError) || restorePlaceholders(text, vault).restored > 0) throw error;
+    return [];
+  }
+}
+function keptRanges(text, call2) {
+  if (!text.includes(PLACEHOLDER_PREFIX)) return [];
+  const cwd = withWorkdir(call2);
+  const kept = [];
+  const whole = ({ loaded, others }, from, to) => {
+    if (loaded.length === 0 || !text.slice(from, to).includes(PLACEHOLDER_PREFIX)) return;
+    if (others.length > 0) throw new MixedDestinationsError(loaded[0]);
+    kept.push([from, to]);
+  };
+  if (!call2.shell && !isPatch(call2)) {
+    whole(sorted(extractToolCall(call2.tool, call2.input).paths, cwd), 0, text.length);
+    return kept;
+  }
+  const command = call2.shell ? commandOf(call2) : void 0;
+  const blocks = call2.shell && !(Array.isArray(command) ? command : [command ?? ""]).some((c) => PATCHES.test(c)) ? [] : patchBlocks(text, !call2.shell);
+  const outside = call2.shell ? shellWrites(call2) : { loaded: [], others: [] };
+  let done = 0;
+  for (const block of blocks) {
+    whole(outside, done, block.at);
+    const ranges = splitPatch(block.text, cwd);
+    if (ranges) for (const [from, to] of ranges) kept.push([block.at + from, block.at + to]);
+    else whole(sorted(blockWrites(block.text, cwd), cwd), block.at, block.at + block.text.length);
+    done = block.at + block.text.length;
+  }
+  whole(outside, done, text.length);
+  return kept;
+}
+function patchBlocks(text, all) {
+  if (all) return text.includes("*** ") ? [{ text, at: 0 }] : [];
+  const blocks = [];
+  let open2;
+  let at = 0;
+  for (const line of text.split("\n")) {
+    if (open2 === void 0 && trim(line) === "*** Begin Patch") open2 = at;
+    at += line.length + 1;
+    if (open2 === void 0 || line.trimEnd() !== "*** End Patch") continue;
+    blocks.push({ text: text.slice(open2, at - 1), at: open2 });
+    open2 = void 0;
+  }
+  if (open2 !== void 0) blocks.push({ text: text.slice(open2), at: open2 });
+  return blocks;
+}
+function named(path, cwd) {
+  const bare = trim(path.trim());
+  return !hostLoadedFile(bare, cwd) && hostLoadedFile(path, cwd) ? path : bare;
+}
+function blockWrites(text, cwd) {
+  const files = parsePatch(text)?.files;
+  if (files) return files.filter((f) => f.kind !== "Delete").map((f) => named(f.moveTo ?? f.path, cwd));
+  return text.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []).map((path) => named(path, cwd)).filter((path) => path !== "");
+}
+function splitPatch(text, cwd) {
+  const files = parsePatch(text)?.files;
+  if (!files) return void 0;
+  const known = /* @__PURE__ */ new Map();
+  const loaded = (path) => {
+    const is = known.get(path) ?? hostLoadedFile(named(path, cwd), cwd);
+    known.set(path, is);
+    return is;
+  };
+  const kept = [];
+  let at = 0;
+  let n = -1;
+  for (const [i, line] of text.split("\n").entries()) {
+    while (n + 1 < files.length && files[n + 1].line <= i) n++;
+    const file = files[n];
+    const goes = line.startsWith("+") || /^\*\*\* Move to: /.test(line);
+    if (file && line.includes(PLACEHOLDER_PREFIX) && loaded(goes ? file.moveTo ?? file.path : file.path)) kept.push([at, at + line.length]);
+    at += line.length + 1;
+  }
+  return kept;
+}
 
 // src/skill-shell.ts
 init_credential_names();
-import { basename as basename13, resolve as resolve13 } from "path";
+import { basename as basename13, resolve as resolve14 } from "path";
 init_paths();
 init_shell_paths();
 var COMMAND_MAX = 256 * 1024;
@@ -22076,13 +22427,23 @@ var CHECK_MS = 1e4;
 var READINGS_MAX = 32;
 function printsGuarded(command, cfg, cwd, disabled = false, shell = "bash") {
   if (command.length > COMMAND_MAX) return true;
-  if (shell === "powershell") return powershellPrints(command, cfg, cwd, disabled);
   const until = performance.now() + CHECK_MS;
+  const check = () => shell === "powershell" ? powershellPrints(command, cfg, cwd, disabled) : shellPrints(command, cfg, cwd, disabled);
+  try {
+    return withPathCache(check, until);
+  } catch (error) {
+    if (error instanceof CheckLateError) return true;
+    throw error;
+  }
+}
+function shellPrints(command, cfg, cwd, disabled) {
   for (const reading of readings(command)) {
-    if (performance.now() > until) return true;
+    inTime();
     const decision = classifyCall({ kind: "shell", paths: [], command: reading }, cfg, cwd, disabled);
     if (decision !== void 0 && decision.action !== "warn") return true;
-    if (!disabled && (scriptReads(reading, cfg, cwd, until) || printsEnvironment(reading, cwd))) return true;
+    if (disabled) continue;
+    const analysis = analyzeShell(reading, { cwd });
+    if (scriptReads(reading, analysis, cfg, cwd) || printsEnvironment(reading, analysis)) return true;
   }
   return false;
 }
@@ -22109,7 +22470,9 @@ function resolved2(command) {
   let text = command;
   for (const re of SUBSTITUTED) text = text.replace(re, (_, word) => unquoted(word));
   const values = /* @__PURE__ */ new Map();
+  const named2 = new Set([...text.matchAll(NAMED)].map(([, name]) => name));
   const add = (name, word) => {
+    if (!named2.has(name)) return;
     const known = values.get(name) ?? /* @__PURE__ */ new Set();
     if (known.size < READINGS_MAX) known.add(unquoted(word));
     values.set(name, known);
@@ -22119,6 +22482,7 @@ function resolved2(command) {
     for (const [, name, words3] of text.matchAll(re)) for (const [word] of words3.matchAll(new RegExp(LITERAL, "g"))) add(name, word);
   let out = [text];
   for (const [name, known] of values) {
+    inTime();
     const used = new RegExp(String.raw`\$(?:${name}(?!\w)|\{${name}(?:[:%#/,^[][^}]*)?\})`, "g");
     out = out.flatMap((t) => t.search(used) === -1 ? [t] : [...known].map((value) => t.replace(used, () => value)));
     if (out.length > READINGS_MAX) out.length = READINGS_MAX;
@@ -22132,9 +22496,9 @@ var RUNS_TEXT = /\s(?:-[A-Za-z]*[cerpE]|--eval|--print|eval)(?=[\s'"=]|$)|<</;
 var ASKS_ONLY = /\b(?:exists(?:Sync)?|isfile|is_?file|file_exists|access(?:Sync)?|stat(?:Sync)?|File\.exist)\??\s*\(\s*$/;
 var ENV_DUMP = /(?<!\bin\s)(?:\bprocess\.env\b(?!\s*(?:\.|\[|\?\.))|\bos\.environ\b(?!\s*(?:\.\s*get\b|\[)))|%ENV\b|\bENV\.(?:to_|inspect|each|map|sort)|\bgetenv\(\s*\)/;
 var ENV_READ = /(?:\bprocess\.env(?:\?\.|\.|\[\s*\\?['"])|\bos\.environ(?:\.get\(|\[)\s*\\?['"]|\bgetenv\(\s*\\?['"]|\$?ENV[[{]\s*\\?['"]?)(\w+)/g;
-function scriptReads(command, cfg, cwd, until) {
+function scriptReads(command, analysis, cfg, cwd) {
   if (!RUNS_TEXT.test(command)) return false;
-  if (!analyzeShell(command, { cwd }).commands.some((argv) => argv.some((word) => INTERPRETER.test(basename13(word))))) return false;
+  if (!analysis.commands.some((argv) => argv.some((word) => INTERPRETER.test(basename13(word))))) return false;
   if (ENV_DUMP.test(command) || [...command.matchAll(ENV_READ)].some((m) => namesCredential(m[1]))) return true;
   const strings2 = /* @__PURE__ */ new Set();
   let before = "";
@@ -22142,7 +22506,7 @@ function scriptReads(command, cfg, cwd, until) {
     if (piece.length > 0 && piece.length < 1024 && !/[\n(){};]/.test(piece) && !ASKS_ONLY.test(before)) strings2.add(piece.trim());
     before = piece;
   }
-  for (const text of strings2) if (performance.now() > until || sensitivePathMatch(text, cfg.allowlist, cwd)) return true;
+  for (const text of strings2) if (sensitivePathMatch(text, cfg.allowlist, cwd)) return true;
   return false;
 }
 function narrowed(argv) {
@@ -22174,8 +22538,7 @@ var DUMPS = {
 var PRINTS_ON = /^(?:cat|tee|base64|base32|rev|xxd|od|hexdump|fold|head|tail|tr|sed|awk|cut|sort|less|more|nl|fmt|column|jq|grep|echo|xargs)$/;
 var SHOWN = /(?:^|[;&|\n({`]|\b(?:then|do|else)\s|\s-[a-z]*c\s+['"])\s*(?:(?:echo|printf|print)\s|cat\s*<<<)((?:"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^;&|\n)`"'])*)(\|\s*[\w./-]+)?/g;
 var NAMED = /\$\{?([A-Za-z_]\w*)(:?\+)?/g;
-function printsEnvironment(command, cwd) {
-  const { commands: commands2, commandGroups } = analyzeShell(command, { cwd });
+function printsEnvironment(command, { commands: commands2, commandGroups }) {
   for (const [i, argv] of commands2.entries()) {
     const k = argv.findIndex((w) => !/^[A-Za-z_]\w*=/.test(w) && !/^(?:command|builtin|sudo|exec|time)$/.test(w));
     if (k === -1) continue;
@@ -22189,9 +22552,9 @@ function printsEnvironment(command, cwd) {
     if (name === "printenv" && args.some((a) => namesCredential(a))) return true;
   }
   const shown = /\s-[a-z]*c\s/.test(command) ? command : command.replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, (s) => s[0] === "'" ? "''" : s);
-  const credentials = (text) => [...text.matchAll(NAMED)].some(([, name, instead]) => !instead && holds2(name));
+  const credentials = (text) => [...text.matchAll(NAMED)].some(([, name, instead]) => !instead && holds(name));
   const given = /* @__PURE__ */ new Map();
-  const holds2 = (name) => given.get(name) ?? namesCredential(name);
+  const holds = (name) => given.get(name) ?? namesCredential(name);
   for (const [, name, value] of shown.matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)=("(?:[^"\\]|\\[\s\S])*"|[^\s;&|]*)/g)) given.set(name, credentials(value));
   for (const [, args, next] of shown.matchAll(SHOWN)) {
     if (/(?:^|[^<>&\d])>(?!\s*(?:&|\/dev\/(?:stdout|stderr|tty|fd)))/.test(args)) continue;
@@ -22218,7 +22581,7 @@ function powershellPrints(command, cfg, cwd, disabled) {
       const path = word.replaceAll("\\", "/").replace(/^(?:\$\{?\w+\}?\/?|FileSystem::)/i, "");
       if (path === "" || path.startsWith("-") || path.includes("://") || path.length > 1024) continue;
       if (!disabled && sensitivePathMatch(path, cfg.allowlist, cwd)) return true;
-      if (/^(?:[A-Za-z]:|~|\.{1,2})?\/|^\.\.?$/.test(path) || exists(resolve13(cwd, path))) {
+      if (/^(?:[A-Za-z]:|~|\.{1,2})?\/|^\.\.?$/.test(path) || exists(resolve14(cwd, path))) {
         if (guarded(path)) return true;
       }
     }
@@ -22415,7 +22778,8 @@ function failedWrite(input, fallback) {
   let restored;
   try {
     restored = restoredInput(input, { restoreBash: false });
-  } catch {
+  } catch (error) {
+    if (error instanceof MixedDestinationsError) return refusedCall(error);
     let text = "";
     try {
       text = JSON.stringify(input.tool_input ?? null);
@@ -22428,9 +22792,9 @@ function failedWrite(input, fallback) {
       `secretgate: this ${String(input.tool_name ?? "tool")} call writes SECRETGATE_ placeholders${file ? ` to '${file}'` : ""}, and secretgate could not restore their real values (its vault could not be read). The placeholders are written as they are: put the values back by hand.`
     );
   }
-  if (restored !== void 0) return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
-  const loadedNote = hostLoadedNote(input, { restoreBash: false });
-  return loadedNote ? addSystemMessage(fallback, loadedNote) : fallback;
+  const result = restored === void 0 ? fallback : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
+  const loadedNote = hostLoadedNote(input, { restoreBash: false }, restored);
+  return loadedNote ? addSystemMessage(result, loadedNote) : result;
 }
 function failClosed(event, input, blockFallback = false, opts = {}) {
   switch (event) {
@@ -22915,7 +23279,13 @@ function preToolUse(input, cfg, disabled, opts = {}) {
     } catch {
     }
   }
-  const restored = restoredInput(input, cfg);
+  let restored;
+  try {
+    restored = restoredInput(input, cfg);
+  } catch (error) {
+    if (error instanceof MixedDestinationsError) return refusedCall(error);
+    throw error;
+  }
   trackSensitiveCopies(decision, call2, input.tool_input, cwd, restored !== void 0 && writesFiles(input), String(input.tool_name ?? ""));
   const masked = disabled && decision?.action !== "withhold-output" ? void 0 : maskBashCall(input, restored ?? input.tool_input, cfg, decision, opts);
   const updated = masked ?? restored;
@@ -22929,7 +23299,7 @@ function preToolUse(input, cfg, disabled, opts = {}) {
     );
   }
   if (monitorNote) result = addSystemMessage(result, monitorNote);
-  const loadedNote = restored === void 0 ? hostLoadedNote(input, cfg) : void 0;
+  const loadedNote = hostLoadedNote(input, cfg, restored);
   if (loadedNote) result = addSystemMessage(result, loadedNote);
   const placeholderNote = deadPlaceholders(input, cfg);
   if (placeholderNote) result = addSystemMessage(result, placeholderNote);
@@ -23000,42 +23370,43 @@ function restoredInput(input, cfg) {
   const cwd = str2(input.cwd) ?? process.cwd();
   const patch = isPatchTool(String(input.tool_name ?? ""));
   let refused = false;
+  const call2 = writingCall(input);
   const { value, changed } = mapStrings(toolInput, (s) => {
-    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : void 0);
+    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : void 0, keptIn(s, call2, vault));
     if (patch && restored > 0 && patchRefused(s, text, cwd)) refused = true;
     return text;
   });
   if (refused) return void 0;
-  if (changed && hostLoadedTargets(input, cfg).length > 0) return void 0;
   try {
     vault.markRestored(used);
   } catch {
   }
   return changed ? value : void 0;
 }
-function hostLoadedTargets(input, cfg) {
-  const toolName = normalizeToolName(String(input.tool_name ?? ""));
-  const cwd = str2(input.cwd) ?? process.cwd();
-  let paths;
-  if (toolName === "Bash") {
-    if (!cfg.restoreBash) return [];
-    const command = input.tool_input?.command ?? input.tool_input?.cmd;
-    if (typeof command !== "string" && !Array.isArray(command)) return [];
-    paths = analyzeShell(command, { cwd }).refs.filter((r) => r.kind === "write").map((r) => r.path).concat(shellPatchPaths(command));
-  } else if (RESTORE_TOOLS.has(toolName)) paths = extractToolCall(String(input.tool_name ?? ""), input.tool_input).paths;
-  else return [];
-  return paths.filter((p) => hostLoadedFile(p, cwd));
-}
-function hostLoadedNote(input, cfg) {
+var writingCall = (input) => ({
+  tool: String(input.tool_name ?? ""),
+  input: input.tool_input ?? {},
+  cwd: str2(input.cwd) ?? process.cwd(),
+  shell: normalizeToolName(String(input.tool_name ?? "")) === "Bash"
+});
+var refusedCall = (error) => ({
+  stdout: JSON.stringify({
+    hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: error.message }
+  }),
+  exit: 0
+});
+function hostLoadedNote(input, cfg, restored) {
   let text;
   try {
-    text = JSON.stringify(input.tool_input ?? null);
+    text = JSON.stringify(restored ?? input.tool_input ?? null);
   } catch {
     return void 0;
   }
   const found = [...new Set(text.match(/SECRETGATE_[0-9a-f]{12,16}/g) ?? [])];
   if (found.length === 0) return void 0;
-  const file = hostLoadedTargets(input, cfg)[0];
+  const toolName = normalizeToolName(String(input.tool_name ?? ""));
+  if (!RESTORE_TOOLS.has(toolName) && !(toolName === "Bash" && cfg.restoreBash)) return void 0;
+  const file = hostLoadedTargets(writingCall(input))[0];
   if (file === void 0) return void 0;
   try {
     const lookup = new Vault().lookup();
@@ -23055,10 +23426,11 @@ function oversizedPreToolUse(input, cfg) {
   let restored;
   try {
     restored = restoredInput(input, cfg);
-  } catch {
+  } catch (error) {
+    if (error instanceof MixedDestinationsError) return refusedCall(error);
   }
   let result = restored === void 0 ? DEFER : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: restored } }), exit: 0 };
-  const loadedNote = restored === void 0 && write ? hostLoadedNote(input, cfg) : void 0;
+  const loadedNote = write ? hostLoadedNote(input, cfg, restored) : void 0;
   if (loadedNote) result = addSystemMessage(result, loadedNote);
   return addSystemMessage(
     result,
@@ -23386,6 +23758,7 @@ async function handleCodex(event, rawStdin) {
       output.hookSpecificOutput.permissionDecision = "allow";
       return { ...r, stdout: JSON.stringify(output) };
     }
+    if (output.hookSpecificOutput?.permissionDecision === "deny") return { ...r, stdout: JSON.stringify(output) };
     return { stdout: r.notice ? JSON.stringify({ systemMessage: r.notice }) : "", exit: r.exit };
   }
   if (event === "post-tool-use") {
@@ -23496,7 +23869,7 @@ function placeOurGroup(groups, ours3, group) {
 
 // src/install/hook-marker.ts
 import { existsSync as existsSync13, readFileSync as readFileSync17 } from "fs";
-import { dirname as dirname13, join as join22, resolve as resolve15 } from "path";
+import { dirname as dirname13, join as join22, resolve as resolve16 } from "path";
 var EVENTS = /* @__PURE__ */ new Set(["user-prompt-submit", "pre-tool-use", "post-tool-use", "post-tool-batch", "pre-skill-shell-command", "stop"]);
 var PROGRAM = /^secretgate(?:\.(?:mjs|cjs|js|exe))?$/i;
 var RUNTIME = /^(?:node|nodejs|bun|tsx)(?:\.exe)?$/i;
@@ -23505,7 +23878,7 @@ var words2 = (s) => [...s.matchAll(/(?:"[^"]*"|'[^']*'|[^\s"']+)+/g)].map((m) =>
 var base = (p) => p.split(/[\\/]/).pop() ?? p;
 var CHECKOUT_ENTRY = /(?:^|[\\/])src[\\/](?:main|cli)\.ts$/;
 function ourCheckout(entry) {
-  const file = resolve15(entry);
+  const file = resolve16(entry);
   if (!existsSync13(file)) return /secretgate/i.test(entry);
   try {
     const pkg = JSON.parse(readFileSync17(join22(dirname13(dirname13(file)), "package.json"), "utf8"));
@@ -23810,7 +24183,7 @@ init_fs_atomic();
 import { createHash as createHash10 } from "crypto";
 import { copyFileSync as copyFileSync3, existsSync as existsSync16, mkdirSync as mkdirSync13, readFileSync as readFileSync20, realpathSync as realpathSync6 } from "fs";
 import { homedir as homedir11 } from "os";
-import { dirname as dirname16, join as join24, resolve as resolve16 } from "path";
+import { dirname as dirname16, join as join24, resolve as resolve17 } from "path";
 
 // node_modules/.pnpm/smol-toml@1.9.1/node_modules/smol-toml/dist/error.js
 function getLineColFromPtr(string, ptr) {
@@ -25359,7 +25732,7 @@ function codexWiringStatus(codexDir) {
   }
 }
 function codexTree(codexDir) {
-  const within = [homedir11(), dirname16(resolve16(codexDir))];
+  const within = [homedir11(), dirname16(resolve17(codexDir))];
   assertWithin(join24(codexDir, "hooks.json"), within);
   assertWithin(join24(codexDir, "config.toml"), within);
   return within;
@@ -25420,7 +25793,7 @@ function installCodex({ codexDir, command }) {
   const configPath2 = join24(codexDir, "config.toml");
   const current = existsSync16(configPath2) ? readFileSync20(configPath2, "utf8") : "";
   const featureEdit = enableHooksFeature(current);
-  const legacyPath = resolve16(codexDir, "hooks.json");
+  const legacyPath = resolve17(codexDir, "hooks.json");
   const legacyKeys = legacyPath === hooksPath ? [] : mine.map((entry) => entry.key.replace(hooksPath, legacyPath));
   const migrated = removeHookTrust(featureEdit.content, legacyKeys);
   const moves = trustMoves(moved, [hooksPath, legacyPath]);
@@ -25458,7 +25831,7 @@ function hasHandlers(hooks) {
 }
 function uninstallCodex({ codexDir, dryRun = false }) {
   const within = codexTree(codexDir);
-  const hooksPath = existsSync16(codexDir) ? join24(realpathSync6(codexDir), "hooks.json") : resolve16(codexDir, "hooks.json");
+  const hooksPath = existsSync16(codexDir) ? join24(realpathSync6(codexDir), "hooks.json") : resolve17(codexDir, "hooks.json");
   const hooksExist = existsSync16(hooksPath);
   const mine = hooksExist ? ourHookTrustEntries(hooksPath) : [];
   let moved = [];
@@ -25482,7 +25855,7 @@ function uninstallCodex({ codexDir, dryRun = false }) {
   if (current !== void 0) {
     const trustKeys = mine.map((entry) => entry.key);
     const removed = removeHookTrust(current, trustKeys);
-    const moves = trustMoves(moved, [hooksPath, resolve16(codexDir, "hooks.json")]);
+    const moves = trustMoves(moved, [hooksPath, resolve17(codexDir, "hooks.json")]);
     const carried = moveHookTrust(removed.content, moves);
     const stale = staleTrust(carried.content, hooksPath, mine, []);
     const pruned = removeHookTrust(carried.content, stale);
@@ -25610,7 +25983,7 @@ import {
   writeSync as writeSync6
 } from "fs";
 import { homedir as homedir13, hostname as hostname2, tmpdir as tmpdir4 } from "os";
-import { basename as basename16, dirname as dirname18, isAbsolute as isAbsolute10, join as join26, parse as parsePath, relative as relative7, resolve as resolve17, sep as sep6 } from "path";
+import { basename as basename16, dirname as dirname18, isAbsolute as isAbsolute10, join as join26, parse as parsePath, relative as relative7, resolve as resolve18, sep as sep6 } from "path";
 import { createInterface } from "readline/promises";
 init_paths();
 init_self();
@@ -25715,6 +26088,7 @@ var HOME_ENTRIES = /* @__PURE__ */ new Set([
   "config.json",
   "decisions",
   "disabled.json",
+  "opencode-calls.jsonl",
   "pending",
   "run",
   "salt",
@@ -25733,7 +26107,7 @@ var HOME_ENTRIES = /* @__PURE__ */ new Set([
 var OUR_SUFFIX = /^\.(?:lock|\d+\.[0-9a-f]{8}\.tmp|corrupt-[\w-]+)$/;
 var ourHomeEntry = (name) => HOME_ENTRIES.has(name) || [...HOME_ENTRIES].some((known) => name.startsWith(`${known}.`) && OUR_SUFFIX.test(name.slice(known.length)));
 var HOME_MARKERS = ["vault.json", "vault.key", "salt", join26("bin", "secretgate"), join26("bin", "secretgate.mjs")];
-var markedHome = (home) => resolve17(home) === resolve17(homedir13(), ".secretgate") || HOME_MARKERS.some((m) => lstatSync10(join26(home, m), { throwIfNoEntry: false })?.isFile());
+var markedHome = (home) => resolve18(home) === resolve18(homedir13(), ".secretgate") || HOME_MARKERS.some((m) => lstatSync10(join26(home, m), { throwIfNoEntry: false })?.isFile());
 var OS_LITTER = /* @__PURE__ */ new Set([".DS_Store", "Thumbs.db", "desktop.ini", "._.DS_Store"]);
 var BACKUP = /\.secretgate-backup-\d{4}-\d{2}-\d{2}T[\d-]+Z$/;
 var env = (name) => {
@@ -25745,8 +26119,8 @@ function inside2(place) {
   return outsideReason(place) === void 0;
 }
 function outsideReason(place) {
-  const root = resolve17(place.root);
-  const path = resolve17(place.path);
+  const root = resolve18(place.root);
+  const path = resolve18(place.path);
   const rel = relative7(root, path);
   if (!rel || rel.startsWith("..") || isAbsolute10(rel)) return `it is outside ${place.root}`;
   for (let dir = dirname18(path); dir !== root && dir.startsWith(root + sep6); dir = dirname18(dir)) {
@@ -25811,7 +26185,7 @@ function places(opts, home, cwd) {
     claudeSettings: uniquePlaces(claudeSettings),
     codexDir,
     opencodeDir,
-    rcs: unique(rcs.map((rc) => resolve17(rc))),
+    rcs: unique(rcs.map((rc) => resolve18(rc))),
     skills: uniquePlaces(skills),
     skillLocks,
     edited: uniquePlaces(edited)
@@ -25821,7 +26195,7 @@ var unique = (paths) => [...new Set(paths)];
 function uniquePlaces(list) {
   const seen = /* @__PURE__ */ new Set();
   return list.filter((p) => {
-    const key = resolve17(p.path);
+    const key = resolve18(p.path);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -25918,7 +26292,7 @@ var tempRoots2 = () => {
     roots.push(realpathSync7(tmpdir4()));
   } catch {
   }
-  return roots.map((r) => resolve17(r));
+  return roots.map((r) => resolve18(r));
 };
 function certainlyGone(path) {
   try {
@@ -25930,7 +26304,7 @@ function certainlyGone(path) {
 }
 function goneProject(path) {
   if (!isAbsolute10(path)) return false;
-  const abs = resolve17(path);
+  const abs = resolve18(path);
   const root = tempRoots2().find((r) => abs.startsWith(r + sep6));
   if (!root) return false;
   if (!abs.slice(root.length + 1).split(sep6).some((part) => SCRATCH.test(part)))
@@ -26157,15 +26531,15 @@ async function confirmOnTerminal(prompt, io = {}) {
 }
 function homeRefusal(home, cwd) {
   if (!isAbsolute10(home)) return "it is not an absolute path";
-  if (parsePath(resolve17(home)).root === resolve17(home)) return "it is a filesystem root";
+  if (parsePath(resolve18(home)).root === resolve18(home)) return "it is a filesystem root";
   if (covers(home, homedir13())) return "it holds your home directory";
   if (covers(home, cwd)) return "it is the current directory or holds it";
   return void 0;
 }
 async function purge(opts) {
   const given = opts.home ?? defaultVaultHome();
-  const home = resolve17(given);
-  const cwd = resolve17(opts.cwd ?? process.cwd());
+  const home = resolve18(given);
+  const cwd = resolve18(opts.cwd ?? process.cwd());
   const refusal = homeRefusal(given, cwd);
   const dryRun = opts.dryRun === true;
   const graceMs = opts.graceMs ?? 2e3;
@@ -26262,7 +26636,7 @@ Type "purge" to finish it now, before the vault goes (it can take a while); anyt
     const config = join26(p.codexDir, "config.toml");
     if (lstatSync10(config, { throwIfNoEntry: false })) {
       attempt(`codex ${config}`, () => {
-        assertWithin(config, [homedir13(), dirname18(resolve17(p.codexDir))]);
+        assertWithin(config, [homedir13(), dirname18(resolve18(p.codexDir))]);
         const current = dryRun && codexConfig !== void 0 ? codexConfig : readFileSync22(config, "utf8");
         const edit = removeProjectTables(current, goneProject);
         const unmarked = codexDone ? unmarkHooksFeature(edit.content) : { content: edit.content, changed: false, enabled: false };
@@ -26671,12 +27045,12 @@ function spawnFailure(err, io) {
   return code === "ENOENT" ? 127 : 1;
 }
 function plain2(cmd, args, io, env2, input) {
-  return new Promise((resolve20) => {
+  return new Promise((resolve21) => {
     let child;
     try {
       child = spawn4(cmd, args, { env: env2, stdio: [input === void 0 ? "inherit" : "pipe", "inherit", "inherit"] });
     } catch (err) {
-      resolve20(spawnFailure(err, io));
+      resolve21(spawnFailure(err, io));
       return;
     }
     const signals = ["SIGTERM", "SIGHUP", ...!process.stdin.isTTY ? ["SIGINT"] : []];
@@ -26697,11 +27071,11 @@ function plain2(cmd, args, io, env2, input) {
     };
     child.on("error", (err) => {
       cleanup();
-      resolve20(spawnFailure(err, io));
+      resolve21(spawnFailure(err, io));
     });
     child.on("close", (code, signal) => {
       cleanup();
-      resolve20(exitStatus(code, signal));
+      resolve21(exitStatus(code, signal));
     });
     if (typeof input === "string") {
       child.stdin?.on("error", () => {
@@ -26881,8 +27255,8 @@ async function runPty(argv, cwd, env2, redact) {
   const resize = () => guard(() => terminal.resize(stdout.columns || 80, stdout.rows || 24));
   let shutdown;
   let disconnected;
-  const closed = new Promise((resolve20) => {
-    disconnected = () => resolve20(137);
+  const closed = new Promise((resolve21) => {
+    disconnected = () => resolve21(137);
   });
   const stop = (signal) => {
     if (shutdown) return;
@@ -27099,7 +27473,7 @@ init_fs_read();
 init_paths();
 import { existsSync as existsSync19, opendirSync as opendirSync2, realpathSync as realpathSync8 } from "fs";
 import { homedir as homedir14 } from "os";
-import { dirname as dirname19, join as join27, relative as relative8, resolve as resolve18 } from "path";
+import { dirname as dirname19, join as join27, relative as relative8, resolve as resolve19 } from "path";
 var FILES_MAX = 500;
 var BYTES_MAX = 1024 * 1024;
 var ENTRIES_MAX = 1e4;
@@ -27113,7 +27487,7 @@ function skillFiles(cwd) {
   const files = [];
   const dirs = [];
   let repository;
-  for (let dir = resolve18(cwd); dir !== resolve18(homedir14()); dir = dirname19(dir)) {
+  for (let dir = resolve19(cwd); dir !== resolve19(homedir14()); dir = dirname19(dir)) {
     dirs.push(dir);
     if (existsSync19(join27(dir, ".git"))) repository = dir;
     if (repository !== void 0 || dirname19(dir) === dir) break;
@@ -27169,7 +27543,7 @@ function leakingSkills(cwd, cfg) {
     try {
       const text = readRegularFile(real, BYTES_MAX)?.toString("utf8");
       if (text === void 0) continue;
-      const vars = { CLAUDE_SKILL_DIR: dirname19(file), CLAUDE_PROJECT_DIR: resolve18(cwd) };
+      const vars = { CLAUDE_SKILL_DIR: dirname19(file), CLAUDE_PROJECT_DIR: resolve19(cwd) };
       const shell = /^---\n(?:.*\n)*?shell:\s*["']?powershell/i.test(text) ? "powershell" : "bash";
       const commands2 = injectedCommands(text).map((c) => c.replace(/\$\{(CLAUDE_(?:SKILL|PROJECT)_DIR)\}/g, (_, name) => vars[name]));
       const count = commands2.filter((c) => printsGuarded(c, { ...cfg, error: void 0 }, cwd, false, shell)).length;
@@ -27187,14 +27561,14 @@ init_redact();
 function readHiddenLine(prompt, input, write) {
   if (!input.isTTY || typeof input.setRawMode !== "function") return Promise.resolve(void 0);
   const setRawMode = input.setRawMode.bind(input);
-  return new Promise((resolve20) => {
+  return new Promise((resolve21) => {
     let value = "";
     const finish2 = (result) => {
       input.off("data", onData);
       setRawMode(false);
       input.pause();
       write("\n");
-      resolve20(result);
+      resolve21(result);
     };
     const onData = (chunk) => {
       for (const ch of String(chunk)) {
@@ -27409,7 +27783,7 @@ async function cmdScan(args, io) {
   if (target === "-") {
     scanText(await readIoStdin(io), void 0, "stdin");
   } else {
-    const root = resolve19(target);
+    const root = resolve20(target);
     const stats = statSync14(root, { throwIfNoEntry: false });
     if (!stats) {
       io.stderr(`scan: no such file or directory: ${target}
@@ -27924,7 +28298,7 @@ function wireShell(flags, io) {
     if (shell === "bash") {
       const profile = [".bash_profile", ".bash_login", ".profile"].map((name) => join30(homedir15(), name)).find(existsSync20);
       if (!profile || !bashSourcesRc(profile, path)) {
-        const source = flags.rc ? resolve19(path) : "~/.bashrc";
+        const source = flags.rc ? resolve20(path) : "~/.bashrc";
         const hint = flags.rc ? "Source the installed rc from your effective Bash login file." : "Add: [ -f ~/.bashrc ] && . ~/.bashrc";
         io.stderr(
           `secretgate: ${profile ?? "No Bash login startup file"} does not source ${source}; the paste firewall is not active for login shells. ${hint}
@@ -27973,14 +28347,14 @@ function projectSettingsAliasesGlobal() {
     try {
       return realpathSync9(p);
     } catch {
-      return resolve19(p);
+      return resolve20(p);
     }
   };
   return canon(process.cwd()) === canon(homedir15());
 }
 function claudeCodeVersion() {
-  const named = process.env.SECRETGATE_CLAUDE_CODE_VERSION?.trim();
-  if (named) return named;
+  const named2 = process.env.SECRETGATE_CLAUDE_CODE_VERSION?.trim();
+  if (named2) return named2;
   const name = process.platform === "win32" ? "claude.exe" : "claude";
   for (const dir of (process.env.PATH ?? "").split(delimiter3)) {
     if (!isAbsolute11(dir)) continue;
@@ -28444,7 +28818,7 @@ function opencodeDrains() {
 }
 async function verifyOpencodePlugin(file, project, io) {
   try {
-    const plugin = (await import(pathToFileURL2(resolve19(file)).href)).default;
+    const plugin = (await import(pathToFileURL2(resolve20(file)).href)).default;
     if (typeof plugin?.setup !== "function" || typeof plugin?.id !== "string") {
       throw new Error("plugin does not export an { id, setup } definition");
     }

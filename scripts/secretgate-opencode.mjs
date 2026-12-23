@@ -2,8 +2,8 @@
 
 // src/adapters/opencode-plugin.ts
 import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync7, readFileSync as readFileSync10, statSync as statSync12 } from "fs";
-import { isAbsolute as isAbsolute9, resolve as resolve11 } from "path";
+import { existsSync as existsSync7, readFileSync as readFileSync10, statSync as statSync13 } from "fs";
+import { isAbsolute as isAbsolute9 } from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // src/config.ts
@@ -2120,12 +2120,12 @@ function analyzeCommand(sc, cwds, ctx, depth) {
     return void 0;
   }
   const spec = COMMAND_SPECS[cmd] ?? {};
-  const parsed = parseArgs(sc.words, k + 1, spec);
-  const { pos, flags } = parsed;
+  const parsed2 = parseArgs(sc.words, k + 1, spec);
+  const { pos, flags } = parsed2;
   const known = new Set(spec.valued ?? []);
   const paths = new Set(spec.paths ?? []);
   const namesOnly = LIST_ARGS.has(cmd) || WRITE_ARGS.has(cmd);
-  for (const { flag, word } of parsed.values) if (paths.has(flag) || !known.has(flag) && !namesOnly) push(word, "read", { fromOption: true });
+  for (const { flag, word } of parsed2.values) if (paths.has(flag) || !known.has(flag) && !namesOnly) push(word, "read", { fromOption: true });
   if (cmd === "xargs") {
     return void 0;
   }
@@ -2134,12 +2134,12 @@ function analyzeCommand(sc, cwds, ctx, depth) {
     return void 0;
   }
   const searcher = /^(?:grep|egrep|fgrep|rg|ag|ack)$/.test(cmd);
-  const patternGiven = parsed.values.some((v) => /^(?:-e|--regexp|-f|--file)$/.test(v.flag)) || cmd === "rg" && flags.includes("--files");
+  const patternGiven = parsed2.values.some((v) => /^(?:-e|--regexp|-f|--file)$/.test(v.flag)) || cmd === "rg" && flags.includes("--files");
   const targets = searcher && !patternGiven ? pos.slice(1) : pos;
   const recursive = cmd === "rg" || cmd === "ag" || cmd === "ack" || cmd === "fd" || cmd === "fdfind" || cmd === "tree" || cmd === "du" || (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") && hasFlag(flags, ["r", "R"], ["--recursive", "--dereference-recursive"]) || cmd === "ls" && hasFlag(flags, ["R"], ["--recursive"]) || (cmd === "zip" || cmd === "rsync" || cmd === "scp" || cmd === "cp") && hasFlag(flags, ["r", "R", "a"], ["--recursive", "--archive"]) || cmd === "tar" && (hasFlag(flags, ["c"], ["--create"]) || /^c/.test(pos[0]?.text ?? ""));
   if (recursive) {
-    const walk = contentWalk(cmd, flags, parsed);
-    const from = cmd === "tar" ? cwdsAfter(optionValues(parsed, "-C", "--directory")[0], cwds, out) : cwds;
+    const walk = contentWalk(cmd, flags, parsed2);
+    const from = cmd === "tar" ? cwdsAfter(optionValues(parsed2, "-C", "--directory")[0], cwds, out) : cwds;
     const pushHere = from === cwds ? push : pushFrom(from);
     if (targets.length === 0) {
       for (const cwd of from) {
@@ -2165,12 +2165,12 @@ function analyzeCommand(sc, cwds, ctx, depth) {
     return void 0;
   }
   if (cmd === "cp" || cmd === "mv" || cmd === "ln" || cmd === "install") {
-    analyzeAlias(cmd, targets, flags, cwds, ctx, push, optionValues(parsed, "-t", "--target-directory")[0]);
+    analyzeAlias(cmd, targets, flags, cwds, ctx, push, optionValues(parsed2, "-t", "--target-directory")[0]);
     return void 0;
   }
   if (cmd === "sed") {
     const inPlace = flags.some((f) => /^-[a-zA-Z]*[iI]/.test(f) || f.startsWith("--in-place"));
-    const scriptGiven = parsed.values.some((v) => /^(?:-e|--expression|-f|--file)$/.test(v.flag));
+    const scriptGiven = parsed2.values.some((v) => /^(?:-e|--expression|-f|--file)$/.test(v.flag));
     for (const w of scriptGiven ? targets : targets.slice(1)) push(w, inPlace ? "write" : "read");
     return void 0;
   }
@@ -2183,7 +2183,7 @@ function analyzeCommand(sc, cwds, ctx, depth) {
   }
   if (cmd === "awk" || cmd === "gawk") {
     const inPlace = sc.words.some((w) => w.text.includes("inplace"));
-    const programFile = parsed.values.some((v) => v.flag === "-f" || v.flag === "--file");
+    const programFile = parsed2.values.some((v) => v.flag === "-f" || v.flag === "--file");
     for (const w of programFile ? targets : targets.slice(1)) if (!/^inplace(?:\.awk)?$/.test(w.text)) push(w, inPlace ? "write" : "read");
     return void 0;
   }
@@ -2196,9 +2196,9 @@ function analyzeCommand(sc, cwds, ctx, depth) {
   for (const w of targets) push(w, "read");
   return void 0;
 }
-function contentWalk(cmd, flags, parsed) {
+function contentWalk(cmd, flags, parsed2) {
   const base = { hidden: true, ignore: false, include: [], exclude: [], excludeDir: [] };
-  const texts = (...f) => optionValues(parsed, ...f).map((w) => w.text);
+  const texts = (...f) => optionValues(parsed2, ...f).map((w) => w.text);
   if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
     if (hasFlag(flags, ["l", "L", "c", "q"], ["--files-with-matches", "--files-without-match", "--count", "--quiet", "--silent"])) return void 0;
     return { ...base, include: texts("--include"), exclude: texts("--exclude"), excludeDir: texts("--exclude-dir") };
@@ -2257,9 +2257,9 @@ function analyzeFind(words, k, cwds, ctx, depth, push) {
         readsContent2 = true;
       else if (exec === "mv" || exec === "ln") {
         const all = words.slice(start, j);
-        const parsed = parseArgs(all, 1, COMMAND_SPECS[exec]);
-        const dest = optionValues(parsed, "-t", "--target-directory")[0] ?? parsed.pos[parsed.pos.length - 1];
-        const into = optionValues(parsed, "-t", "--target-directory").length > 0;
+        const parsed2 = parseArgs(all, 1, COMMAND_SPECS[exec]);
+        const dest = optionValues(parsed2, "-t", "--target-directory")[0] ?? parsed2.pos[parsed2.pos.length - 1];
+        const into = optionValues(parsed2, "-t", "--target-directory").length > 0;
         if (dest !== void 0 && dest.text !== "{}") {
           const perFileDir = t === "-execdir" || t === "-okdir";
           const text = into && !dest.text.endsWith("/") ? `${dest.text}/` : dest.text;
@@ -2311,9 +2311,9 @@ function analyzeAlias(cmd, targets, flags, cwds, ctx, push, into) {
   push(destWord, "write");
 }
 function analyzeShellCommand(sc, k, cmd, cwds, ctx, depth, push) {
-  const parsed = parseArgs(sc.words, k + 1, { valued: ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"], stopAtPositional: true });
-  const inline = parsed.flags.some((f) => /^-[A-Za-z]*c[A-Za-z]*$/.test(f));
-  const rest = sc.words.slice(parsed.next);
+  const parsed2 = parseArgs(sc.words, k + 1, { valued: ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"], stopAtPositional: true });
+  const inline = parsed2.flags.some((f) => /^-[A-Za-z]*c[A-Za-z]*$/.test(f));
+  const rest = sc.words.slice(parsed2.next);
   if (inline) {
     const script = rest[0];
     if (!script || script.text.includes(DYN)) {
@@ -2419,10 +2419,10 @@ function analyzeGit(words, k, cwds, ctx) {
   }
   const sub = words[j]?.text ?? "";
   const command = `git ${sub}`;
-  const parsed = parseArgs(words, j + 1, {
+  const parsed2 = parseArgs(words, j + 1, {
     valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"]
   });
-  const { pos, dashAt, flags } = parsed;
+  const { pos, dashAt, flags } = parsed2;
   const push = (w, kind, from, force = false, walk) => {
     for (const cwd of from)
       for (const r of resolveWord(w, cwd, out)) {
@@ -3018,24 +3018,24 @@ var Vault = class _Vault {
       if (err.code !== "ENOENT") throw err;
       return { file: { version: 1, entries: {} }, corrupt: false };
     }
-    let parsed;
+    let parsed2;
     try {
-      parsed = JSON.parse(raw);
+      parsed2 = JSON.parse(raw);
     } catch {
       return { file: { version: 1, entries: {} }, corrupt: true };
     }
-    if (parsed && typeof parsed === "object" && "version" in parsed && parsed.version === 2 && "ciphertext" in parsed) {
-      if (typeof parsed.ciphertext !== "string") throw new Error("invalid encrypted vault");
+    if (parsed2 && typeof parsed2 === "object" && "version" in parsed2 && parsed2.version === 2 && "ciphertext" in parsed2) {
+      if (typeof parsed2.ciphertext !== "string") throw new Error("invalid encrypted vault");
       const key = this.key(false);
       try {
-        const decoded = JSON.parse(new TextDecoder().decode(decrypt2(key, Buffer.from(parsed.ciphertext, "base64"), { aad: VAULT_AAD })));
+        const decoded = JSON.parse(new TextDecoder().decode(decrypt2(key, Buffer.from(parsed2.ciphertext, "base64"), { aad: VAULT_AAD })));
         if (decoded.version !== 1 || !decoded.entries || typeof decoded.entries !== "object") throw new Error("invalid encrypted vault");
         return { file: decoded, corrupt: false };
       } finally {
         key.fill(0);
       }
     }
-    const legacy = parsed;
+    const legacy = parsed2;
     if (legacy?.version === 1 && legacy.entries && typeof legacy.entries === "object") return { file: legacy, corrupt: false, legacy: true };
     return { file: { version: 1, entries: {} }, corrupt: true };
   }
@@ -3257,6 +3257,7 @@ function canonical(p) {
   const abs = resolve2(expandHome(p));
   const memo = pathMemo?.get(abs);
   if (memo !== void 0) return memo;
+  inTime();
   let head = abs;
   const tail = [];
   let out;
@@ -3278,13 +3279,24 @@ function canonical(p) {
   return out;
 }
 var pathMemo;
-function withPathCache(fn) {
+var matchMemo;
+var pathDeadline = Number.POSITIVE_INFINITY;
+var CheckLateError = class extends Error {
+};
+function inTime() {
+  if (pathDeadline !== Number.POSITIVE_INFINITY && performance.now() > pathDeadline) throw new CheckLateError("not checked in time");
+}
+function withPathCache(fn, deadline = Number.POSITIVE_INFINITY) {
   if (pathMemo) return fn();
   pathMemo = /* @__PURE__ */ new Map();
+  matchMemo = /* @__PURE__ */ new Map();
+  pathDeadline = deadline;
   try {
     return fn();
   } finally {
     pathMemo = void 0;
+    matchMemo = void 0;
+    pathDeadline = Number.POSITIVE_INFINITY;
   }
 }
 function fold(p) {
@@ -3312,6 +3324,15 @@ function hostLoadedFile(path, cwd = process.cwd()) {
   return roots.some((r) => r && covers(resolve2(r), abs));
 }
 function sensitivePathMatch(path, allowlist, cwd = process.cwd(), opts = {}) {
+  if (!matchMemo) return matchSensitivePath(path, allowlist, cwd, opts);
+  const key = JSON.stringify([path, cwd, opts.asIfPresent === true, allowlist?.paths]);
+  if (matchMemo.has(key)) return matchMemo.get(key);
+  inTime();
+  const hit = matchSensitivePath(path, allowlist, cwd, opts);
+  matchMemo.set(key, hit);
+  return hit;
+}
+function matchSensitivePath(path, allowlist, cwd, opts) {
   const normalized = expandHome(path.replaceAll("\\", "/"));
   const absolute2 = resolve2(cwd, normalized).replaceAll("\\", "/");
   const real = canonical(absolute2).replaceAll("\\", "/");
@@ -3757,12 +3778,12 @@ function emptyDisableFile() {
   return { version: 1, sessions: {}, paths: {} };
 }
 function readDisableFile() {
-  const parsed = readJson(disablePath());
-  if (parsed?.version !== 1) return emptyDisableFile();
+  const parsed2 = readJson(disablePath());
+  if (parsed2?.version !== 1) return emptyDisableFile();
   return {
     version: 1,
-    sessions: isRecord(parsed.sessions) ? parsed.sessions : {},
-    paths: isRecord(parsed.paths) ? parsed.paths : {}
+    sessions: isRecord(parsed2.sessions) ? parsed2.sessions : {},
+    paths: isRecord(parsed2.paths) ? parsed2.paths : {}
   };
 }
 function isRecord(v) {
@@ -3839,9 +3860,9 @@ function removePause(scope, target) {
   return keys;
 }
 function readSessionIndex() {
-  const parsed = readJson(sessionIndexPath());
-  if (parsed?.version !== 1 || !isRecord(parsed.sessions)) return {};
-  return parsed.sessions;
+  const parsed2 = readJson(sessionIndexPath());
+  if (parsed2?.version !== 1 || !isRecord(parsed2.sessions)) return {};
+  return parsed2.sessions;
 }
 var bySeqDesc = (a, b) => (b[1]?.seq ?? 0) - (a[1]?.seq ?? 0);
 function recordSession(sessionId, cwd) {
@@ -8606,9 +8627,9 @@ function withAwsSecretKeys(findings, text, starts, pragmaLines, cfg) {
 }
 var specificity = (ruleId) => ruleId === "generic-api-key" ? 0 : ruleId === "password-assignment" ? 1 : 2;
 function dedupe(findings, text) {
-  const sorted = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
+  const sorted2 = [...findings].sort((a, b) => a.start - b.start || b.end - a.end);
   const kept = [];
-  for (const f of sorted) {
+  for (const f of sorted2) {
     const other = kept[kept.length - 1];
     if (other === void 0 || f.start >= other.end) {
       kept.push(f);
@@ -8620,9 +8641,9 @@ function dedupe(findings, text) {
       if (preferF && !hasMaterial(around)) kept[kept.length - 1] = f;
       continue;
     }
-    const named = preferF ? f : other;
+    const named2 = preferF ? f : other;
     const secret = text.slice(other.start, f.end);
-    const merged = { ...named, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy(secret), line: other.line };
+    const merged = { ...named2, match: secret, secret, start: other.start, end: f.end, entropy: shannonEntropy(secret), line: other.line };
     delete merged.encoding;
     kept[kept.length - 1] = merged;
   }
@@ -8982,14 +9003,39 @@ function redactReason(prompt, reason, vault, deadlineMs) {
   return rendered;
 }
 var MAX_NESTING = 4;
-function restorePlaceholders(text, vault, used, place = (_text, _at, value) => value) {
+function restorePlaceholders(text, vault, used, place = (_text, _at, value) => value, kept = [], spans) {
   if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
+  if (kept.length > 0) {
+    let restored2 = 0;
+    let done = 0;
+    let length = 0;
+    const parts = [];
+    const add = (part) => {
+      parts.push(part);
+      length += part.length;
+    };
+    const restore = (to) => {
+      const found = spans && [];
+      const part = restorePlaceholders(text.slice(done, to), vault, used, place, [], found);
+      restored2 += part.restored;
+      for (const s of found ?? []) spans.push({ ...s, start: s.start + length, end: s.end + length });
+      add(part.text);
+    };
+    for (const [start, end] of kept) {
+      restore(start);
+      add(text.slice(start, end));
+      done = end;
+    }
+    restore(text.length);
+    return { text: parts.join(""), restored: restored2 };
+  }
   const lookup = vault.lookup();
   let restored = 0;
   let out = text;
   for (let depth = 0; depth < MAX_NESTING; depth++) {
     const before = restored;
     const from = out;
+    const edits = [];
     out = out.replace(PLACEHOLDER_RE, (match, at) => {
       const hex = match.slice(PLACEHOLDER_PREFIX.length);
       for (const len of PLACEHOLDER_LENGTHS) {
@@ -8999,13 +9045,37 @@ function restorePlaceholders(text, vault, used, place = (_text, _at, value) => v
         if (secret === void 0) continue;
         restored++;
         used?.add(placeholder);
-        return place(from, at, secret) + hex.slice(len);
+        const value = place(from, at, secret);
+        if (spans) edits.push({ start: at, end: at + placeholder.length, placeholder, size: value.length });
+        return value + hex.slice(len);
       }
       return match;
     });
+    if (spans) follow(spans, edits);
     if (restored === before || !out.includes(PLACEHOLDER_PREFIX)) break;
   }
   return { text: out, restored };
+}
+function follow(spans, edits) {
+  let shift = 0;
+  let n = 0;
+  const out = [];
+  const pass = (to) => {
+    for (; n < edits.length && edits[n].start < to; n++) {
+      const { start, end, placeholder, size } = edits[n];
+      out.push({ start: start + shift, end: start + shift + size, placeholder });
+      shift += size - (end - start);
+    }
+  };
+  for (const s of spans) {
+    pass(s.start);
+    const start = s.start + shift;
+    for (; n < edits.length && edits[n].start < s.end; n++) shift += edits[n].size - (edits[n].end - edits[n].start);
+    out.push({ ...s, start, end: s.end + shift });
+  }
+  pass(Number.POSITIVE_INFINITY);
+  spans.length = 0;
+  for (const s of out) spans.push(s);
 }
 var WINDOW_CHARS = 64 * 1024;
 var WINDOW_OVERLAP = 4 * 1024;
@@ -9542,13 +9612,6 @@ var LOADED_PLAIN = /* @__PURE__ */ new Set([
   "production",
   "staging"
 ]);
-function restoredNumbers(vault) {
-  try {
-    return vault.entries().filter((e) => e.restored && /^\d{6,64}$/.test(e.secret)).map(({ secret, placeholder }) => ({ secret, placeholder })).sort((a, b) => b.secret.length - a.secret.length).slice(0, KNOWN_VALUES_MAX);
-  } catch {
-    return [];
-  }
-}
 function loadedValues(vault, placeholders) {
   let lookup;
   try {
@@ -9630,10 +9693,10 @@ function scrubStatePath() {
 }
 function readScrubState(path = scrubStatePath()) {
   try {
-    const parsed = JSON.parse(readFileSync6(path, "utf8"));
-    if (parsed?.version === 3 && parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files)) return parsed;
-    if (parsed && typeof parsed === "object")
-      return { version: 3, files: {}, ...parsed.last ? { last: parsed.last } : {}, ...parsed.total !== void 0 ? { total: parsed.total } : {} };
+    const parsed2 = JSON.parse(readFileSync6(path, "utf8"));
+    if (parsed2?.version === 3 && parsed2.files && typeof parsed2.files === "object" && !Array.isArray(parsed2.files)) return parsed2;
+    if (parsed2 && typeof parsed2 === "object")
+      return { version: 3, files: {}, ...parsed2.last ? { last: parsed2.last } : {}, ...parsed2.total !== void 0 ? { total: parsed2.total } : {} };
   } catch {
   }
   return { version: 3, files: {} };
@@ -9746,14 +9809,14 @@ function joinedValue(v) {
 }
 function* detectLine(line, detect) {
   if (!line.trim()) return;
-  let parsed;
+  let parsed2;
   try {
-    parsed = JSON.parse(line);
+    parsed2 = JSON.parse(line);
   } catch {
     detect(line);
     return;
   }
-  const strings2 = stringsOf(parsed).filter(([, v]) => v.trim() !== "");
+  const strings2 = stringsOf(parsed2).filter(([, v]) => v.trim() !== "");
   const scanned = /* @__PURE__ */ new Set();
   for (const [, v] of strings2) {
     if (v.length < MIN_VALUE_BYTES || scanned.has(v)) continue;
@@ -10144,12 +10207,12 @@ var Decoded = class {
     return pos <= this.dEnd[k] ? this.rEnd[k] : this.rEnd[k] + (pos - this.dEnd[k]);
   }
 };
-function lowerBound(sorted, x) {
+function lowerBound(sorted2, x) {
   let lo = 0;
-  let hi = sorted.length;
+  let hi = sorted2.length;
   while (lo < hi) {
     const mid = lo + hi >> 1;
-    if (sorted[mid] < x) lo = mid + 1;
+    if (sorted2[mid] < x) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -10529,7 +10592,7 @@ function* maskRegion(file, lines, from, values, opts, deadline) {
 function assigned(buf, line, start, end) {
   const [from, to] = literalAt(line, start, end) ?? [line.start, line.end];
   const lead = buf.toString("latin1", Math.max(from, start - ASSIGN_REACH), start);
-  return /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) && (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)));
+  return /(?:[=:](?:[ \t]|\\t)*|(?:^|\s|\\[nt]|\d[:-]|(?:^|\\n)[+-])(?:login|password|passwd|account)(?:[ \t]|\\t)+)(?:\\*["'`])?$/.test(lead) && (end >= to || /^[\\\s"'`,;&#)}\]<]/.test(buf.toString("latin1", end, end + 1)));
 }
 var ASSIGN_REACH = 16;
 var TEXT_KEYS = new Set("content text stdout stderr output aggregated_output formatted_output result prompt display input message lastPrompt".split(" "));
@@ -10551,8 +10614,18 @@ function standsAlone(buf, line, start, end, scope) {
   if (scope === "text") return /(?:^|[^A-Za-z0-9_]|\\[nrtbf])$/.test(before) && !/^[A-Za-z0-9_]/.test(after);
   const nl = literal ? before.lastIndexOf("\\n") : -1;
   if (nl === -1 && lead > from) return false;
-  return LINE_PREFIX.test(nl === -1 ? before : before.slice(nl + 2)) && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
+  const prefix = nl === -1 ? before : before.slice(nl + 2);
+  return (LINE_PREFIX.test(prefix) || afterContext(prefix, false) === "") && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
 }
+function afterContext(prefix, quoted) {
+  const numbered = /^(?:([^\s:"]{1,200})-)?\d{1,7}-/.exec(prefix);
+  if (numbered && (quoted || numbered[1] === void 0 || FILE_LIKE.test(numbered[1]))) return prefix.slice(numbered[0].length);
+  if (!quoted) return prefix;
+  const named2 = /^([^\s:"]{1,200})-/.exec(prefix);
+  if (named2 && FILE_LIKE.test(named2[1])) return prefix.slice(named2[0].length);
+  return prefix.replace(/^[+-](?! \\*"$)/, "");
+}
+var FILE_LIKE = /\/|\.[A-Za-z]\w{0,15}$/;
 function listedIn(buf, line, start, end) {
   const literal = literalAt(line, start, end);
   const [from, to] = literal ?? [line.start, line.end];
@@ -10564,10 +10637,13 @@ function listedIn(buf, line, start, end) {
   const before = `${lead > from ? "\0" : ""}${buf.toString("utf8", lead, start)}`;
   const tail = Math.min(to, end + PREFIX_REACH);
   const after = `${buf.toString("utf8", end, tail)}${tail < to ? "\0" : ""}`;
-  return LISTED_BEFORE.test(before) && LISTED_AFTER.test(after);
+  if (!LISTED_AFTER.test(after)) return false;
+  if (LISTED_BEFORE.test(before)) return true;
+  const last = before.split(/\n|\\n/).at(-1);
+  return !last.startsWith("\0") && LISTED_BEFORE.test(afterContext(last, true));
 }
 var LISTED_BEFORE = /(?:^|[[,\n]|\\n)(?:[ \t\r]|\\[rt])*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|))?(?:[ \t]|\\t)*\\*"$/;
-var LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
+var LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:[ \t\r]|\\[rt])*(?:\n|\\n)|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
 function isKey(buf, close, lineEnd) {
   let k = close + 1;
   while (k < lineEnd && isSpace(buf[k])) k++;
@@ -11330,9 +11406,8 @@ function* scrubTargetsSteps(targets, opts, sliced) {
 var AUTO_PASS_FLAG = "--background";
 var OPENCODE_LOG_SETTLE_FLAG = "--settle-opencode-log";
 
-// src/hooks/patch.ts
-import { accessSync as accessSync2, constants as constants3, statSync as statSync9 } from "fs";
-import { basename as basename5, dirname as dirname7, resolve as resolve6 } from "path";
+// src/hooks/host-loaded.ts
+import { resolve as resolve6 } from "path";
 
 // src/hooks/codex-patch.ts
 var white = (c) => c >= 9 && c <= 13 || c === 32 || c === 133 || c === 160 || c === 5760 || c >= 8192 && c <= 8202 || c === 8232 || c === 8233 || c === 8239 || c === 8287 || c === 12288;
@@ -11355,9 +11430,11 @@ var withoutReturn = (line) => line.endsWith("\r") ? line.slice(0, -1) : line;
 var bounded = (lines) => lines.length > 0 && trim(lines[0]) === BEGIN && trim(lines.at(-1)) === END;
 function parsePatch(patch) {
   let lines = trim(patch).split("\n").map(withoutReturn);
+  let first = patch.slice(0, patch.indexOf(trim(patch))).split("\n").length - 1;
   if (!bounded(lines)) {
     if (!/^<<(?:EOF|'EOF'|"EOF")$/.test(lines[0]) || !lines.at(-1).endsWith("EOF") || lines.length < 4) return void 0;
     lines = lines.slice(1, -1);
+    first++;
     if (!bounded(lines)) return void 0;
   }
   const files = [];
@@ -11367,7 +11444,7 @@ function parsePatch(patch) {
     const file = files.at(-1);
     return file?.kind === "Update" && (file.chunks.length === 0 || emptyChunk(file.chunks.at(-1)));
   };
-  const header = (line) => {
+  const header = (line, at) => {
     if (mode === "start" && line.startsWith(ENVIRONMENT)) {
       const id = trim(line.slice(ENVIRONMENT.length));
       if (environment !== void 0 || id === "") return void 0;
@@ -11380,23 +11457,23 @@ function parsePatch(patch) {
     if (kind === "End") mode = "ended";
     else {
       mode = kind;
-      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), chunks: [] });
+      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), line: first + at, chunks: [] });
     }
     return true;
   };
-  for (const l of lines.slice(1, -1)) {
+  for (const [i, l] of lines.slice(1, -1).entries()) {
     const line = withoutReturn(l);
     if (mode === "ended") {
       if (trim(line) !== "") return void 0;
       continue;
     }
     if (mode !== "Update") {
-      const taken2 = header(trim(line));
+      const taken2 = header(trim(line), i + 1);
       if (taken2 === void 0 || !taken2 && !(mode === "Add" && line.startsWith("+"))) return void 0;
       continue;
     }
     const text = trimEnd(line);
-    const taken = header(text);
+    const taken = header(text, i + 1);
     if (taken === void 0) return void 0;
     if (taken) continue;
     if (!updateLine(files.at(-1), line, text)) return void 0;
@@ -11435,7 +11512,199 @@ function updateLine(file, line, text) {
   return true;
 }
 
+// src/hooks/tool-call.ts
+var SHELL = /* @__PURE__ */ new Set(["bash", "shell", "exec", "exec_command", "local_shell", "localshell", "run_command", "container.exec", "unified_exec", "monitor"]);
+var READ = /* @__PURE__ */ new Set(["read", "read_file", "view", "open_file", "notebookread", "cat"]);
+var WRITE = /* @__PURE__ */ new Set(["write", "write_file", "create_file", "edit", "multiedit", "notebookedit", "str_replace", "str_replace_editor", "edit_file"]);
+var PATCH = /* @__PURE__ */ new Set(["apply_patch", "patch"]);
+var LIST = /* @__PURE__ */ new Set(["ls", "list", "list_dir", "list_directory"]);
+var SEARCH_GLOB = /* @__PURE__ */ new Set(["glob", "find_files", "file_search"]);
+var SEARCH_GREP = /* @__PURE__ */ new Set(["grep", "search", "search_files", "codesearch"]);
+var str = (v) => typeof v === "string" && v.length > 0 ? v : void 0;
+function patchPaths(patch) {
+  const files = parsePatch(patch)?.files;
+  const named2 = files ? files.flatMap((f) => [f.path, ...f.moveTo === void 0 ? [] : [f.moveTo]]) : patch.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []);
+  return [...new Set(named2.flatMap((path) => files ? [path, trim(path.trim())] : [trim(path.trim())]))].filter((path) => path !== "");
+}
+function filePaths(input) {
+  const out = [];
+  for (const key of [
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "notebookPath",
+    "target_file",
+    "file",
+    "source",
+    "destination",
+    "src",
+    "dest",
+    "from",
+    "to",
+    "sourcePath",
+    "destinationPath",
+    "old_path",
+    "new_path"
+  ]) {
+    const v = str(input[key]);
+    if (v) out.push(v);
+  }
+  for (const key of ["paths", "file_paths", "filePaths"]) {
+    if (Array.isArray(input[key])) {
+      for (const v of input[key]) if (str(v)) out.push(v);
+    }
+  }
+  if (Array.isArray(input.edits)) {
+    for (const e of input.edits) if (e && typeof e === "object" && str(e.file_path ?? e.filePath)) out.push(e.file_path ?? e.filePath);
+  }
+  return [...new Set(out)];
+}
+var patchTexts = (input) => ["patchText", "patch", "input", "command", "diff"].map((key) => input[key]).filter((v) => typeof v === "string" && v.includes("*** "));
+function extractToolCall(toolName, toolInput) {
+  const name = toolName.toLowerCase().replace(/^functions\./, "").replace(/^mcp__.*__/, "");
+  if (typeof toolInput === "string") {
+    if (PATCH.has(name) || toolInput.startsWith("*** Begin Patch")) return { kind: "patch", paths: patchPaths(toolInput) };
+    if (SHELL.has(name)) return { kind: "shell", paths: [], command: toolInput };
+    return { kind: "other", paths: [] };
+  }
+  const input = toolInput && typeof toolInput === "object" ? toolInput : {};
+  if (PATCH.has(name)) {
+    const patches = patchTexts(input);
+    return { kind: "patch", paths: patches.length > 0 ? patches.flatMap(patchPaths) : filePaths(input) };
+  }
+  if (SHELL.has(name)) {
+    const cmd = input.cmd ?? input.command;
+    if (typeof cmd === "string" && /^\s*apply_patch\b/.test(cmd)) return { kind: "patch", paths: patchPaths(cmd) };
+    if (Array.isArray(cmd) && cmd[0] === "apply_patch" && typeof cmd[1] === "string") return { kind: "patch", paths: patchPaths(cmd[1]) };
+    const command = typeof cmd === "string" ? cmd : Array.isArray(cmd) ? cmd.map(String) : void 0;
+    return { kind: "shell", paths: [], command, workdir: str(input.workdir) ?? str(input.cwd) };
+  }
+  if (READ.has(name)) return { kind: "read", paths: filePaths(input) };
+  if (WRITE.has(name)) return { kind: "write", paths: filePaths(input) };
+  if (LIST.has(name)) return { kind: "list", paths: filePaths(input) };
+  if (SEARCH_GLOB.has(name) || SEARCH_GREP.has(name)) {
+    const root = str(input.path) ?? str(input.directory) ?? str(input.dir);
+    const pattern = SEARCH_GLOB.has(name) ? str(input.pattern) ?? str(input.glob) : str(input.glob) ?? str(input.include);
+    return { kind: "search", paths: root ? [root] : [], searchRoot: root, pattern, content: SEARCH_GREP.has(name) };
+  }
+  return { kind: "other", paths: filePaths(input) };
+}
+
+// src/hooks/host-loaded.ts
+var MixedDestinationsError = class extends Error {
+  constructor(file) {
+    super(
+      `secretgate refused this call: it writes SECRETGATE_ placeholders both to '${file}', which is sent to the model on every session and must keep them, and to other files, which need the real values, and secretgate cannot tell which goes where. Nothing was written. Write '${file}' in a call of its own.`
+    );
+  }
+};
+var sorted = (paths, cwd) => {
+  const all = [...new Set(paths)];
+  const loaded = all.filter((p) => hostLoadedFile(p, cwd));
+  return { loaded, others: all.filter((p) => !loaded.includes(p)) };
+};
+var commandOf = ({ input }) => {
+  const command = typeof input === "string" ? input : input.command ?? input.cmd;
+  return typeof command === "string" ? command : Array.isArray(command) ? command.map(String) : void 0;
+};
+var withWorkdir = ({ input, cwd }) => typeof input !== "string" && typeof input.workdir === "string" ? resolve6(cwd, input.workdir) : cwd;
+function shellWrites(call2) {
+  const command = commandOf(call2);
+  if (command === void 0) return { loaded: [], others: [] };
+  const cwd = withWorkdir(call2);
+  const { refs } = analyzeShell(command, { cwd });
+  return sorted(
+    refs.filter((r) => r.kind === "write" && !r.path.startsWith("/dev/")).map((r) => r.path),
+    cwd
+  );
+}
+var PATCHES = /\bapply_?patch\b/;
+var isPatch = (call2) => !call2.shell && extractToolCall(call2.tool, call2.input).kind === "patch";
+function keptIn(text, call2, vault) {
+  try {
+    return keptRanges(text, call2);
+  } catch (error) {
+    if (!(error instanceof MixedDestinationsError) || restorePlaceholders(text, vault).restored > 0) throw error;
+    return [];
+  }
+}
+function keptRanges(text, call2) {
+  if (!text.includes(PLACEHOLDER_PREFIX)) return [];
+  const cwd = withWorkdir(call2);
+  const kept = [];
+  const whole = ({ loaded, others }, from, to) => {
+    if (loaded.length === 0 || !text.slice(from, to).includes(PLACEHOLDER_PREFIX)) return;
+    if (others.length > 0) throw new MixedDestinationsError(loaded[0]);
+    kept.push([from, to]);
+  };
+  if (!call2.shell && !isPatch(call2)) {
+    whole(sorted(extractToolCall(call2.tool, call2.input).paths, cwd), 0, text.length);
+    return kept;
+  }
+  const command = call2.shell ? commandOf(call2) : void 0;
+  const blocks = call2.shell && !(Array.isArray(command) ? command : [command ?? ""]).some((c) => PATCHES.test(c)) ? [] : patchBlocks(text, !call2.shell);
+  const outside = call2.shell ? shellWrites(call2) : { loaded: [], others: [] };
+  let done = 0;
+  for (const block of blocks) {
+    whole(outside, done, block.at);
+    const ranges = splitPatch(block.text, cwd);
+    if (ranges) for (const [from, to] of ranges) kept.push([block.at + from, block.at + to]);
+    else whole(sorted(blockWrites(block.text, cwd), cwd), block.at, block.at + block.text.length);
+    done = block.at + block.text.length;
+  }
+  whole(outside, done, text.length);
+  return kept;
+}
+function patchBlocks(text, all) {
+  if (all) return text.includes("*** ") ? [{ text, at: 0 }] : [];
+  const blocks = [];
+  let open2;
+  let at = 0;
+  for (const line of text.split("\n")) {
+    if (open2 === void 0 && trim(line) === "*** Begin Patch") open2 = at;
+    at += line.length + 1;
+    if (open2 === void 0 || line.trimEnd() !== "*** End Patch") continue;
+    blocks.push({ text: text.slice(open2, at - 1), at: open2 });
+    open2 = void 0;
+  }
+  if (open2 !== void 0) blocks.push({ text: text.slice(open2), at: open2 });
+  return blocks;
+}
+function named(path, cwd) {
+  const bare = trim(path.trim());
+  return !hostLoadedFile(bare, cwd) && hostLoadedFile(path, cwd) ? path : bare;
+}
+function blockWrites(text, cwd) {
+  const files = parsePatch(text)?.files;
+  if (files) return files.filter((f) => f.kind !== "Delete").map((f) => named(f.moveTo ?? f.path, cwd));
+  return text.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []).map((path) => named(path, cwd)).filter((path) => path !== "");
+}
+function splitPatch(text, cwd) {
+  const files = parsePatch(text)?.files;
+  if (!files) return void 0;
+  const known = /* @__PURE__ */ new Map();
+  const loaded = (path) => {
+    const is = known.get(path) ?? hostLoadedFile(named(path, cwd), cwd);
+    known.set(path, is);
+    return is;
+  };
+  const kept = [];
+  let at = 0;
+  let n = -1;
+  for (const [i, line] of text.split("\n").entries()) {
+    while (n + 1 < files.length && files[n + 1].line <= i) n++;
+    const file = files[n];
+    const goes = line.startsWith("+") || /^\*\*\* Move to: /.test(line);
+    if (file && line.includes(PLACEHOLDER_PREFIX) && loaded(goes ? file.moveTo ?? file.path : file.path)) kept.push([at, at + line.length]);
+    at += line.length + 1;
+  }
+  return kept;
+}
+
 // src/hooks/patch.ts
+import { accessSync as accessSync2, constants as constants3, statSync as statSync9 } from "fs";
+import { basename as basename5, dirname as dirname7, resolve as resolve7 } from "path";
 var isPatchTool = (name) => /^(?:apply_)?patch$/i.test(name);
 function patchLines(text, at, value) {
   const marker = text[text.lastIndexOf("\n", at - 1) + 1];
@@ -11446,13 +11715,13 @@ var FILE_MAX = 8 * 1024 * 1024;
 
 // src/hooks/policy.ts
 import { readFileSync as readFileSync9, statSync as statSync11 } from "fs";
-import { basename as basename9, isAbsolute as isAbsolute8, join as join12, relative as relative5, resolve as resolve10 } from "path";
+import { basename as basename9, isAbsolute as isAbsolute8, join as join12, relative as relative5, resolve as resolve11 } from "path";
 
 // src/install/shell.ts
 import { spawnSync } from "child_process";
 import { closeSync as closeSync6, existsSync as existsSync5, fstatSync as fstatSync4, lstatSync as lstatSync5, mkdirSync as mkdirSync7, openSync as openSync6, readFileSync as readFileSync7 } from "fs";
 import { homedir as homedir7 } from "os";
-import { basename as basename6, isAbsolute as isAbsolute5, join as join9, resolve as resolve7 } from "path";
+import { basename as basename6, isAbsolute as isAbsolute5, join as join9, resolve as resolve8 } from "path";
 var rcState = () => join9(defaultVaultHome(), "shell-rc.json");
 function installedRcPaths() {
   try {
@@ -11465,19 +11734,19 @@ function installedRcPaths() {
 
 // src/scope.ts
 import { homedir as homedir8, tmpdir } from "os";
-import { basename as basename7, dirname as dirname8, isAbsolute as isAbsolute6, join as join10, relative as relative4, resolve as resolve8, sep as sep4 } from "path";
+import { basename as basename7, dirname as dirname8, isAbsolute as isAbsolute6, join as join10, relative as relative4, resolve as resolve9, sep as sep4 } from "path";
 var isOutside = (rel) => rel === ".." || rel.startsWith(`..${sep4}`) || rel.startsWith("../") || isAbsolute6(rel);
 var toPosix = (p) => p.replaceAll("\\", "/");
 function absolute(path, cwd) {
-  return canonical(resolve8(cwd, expandHome(path)));
+  return canonical(resolve9(cwd, expandHome(path)));
 }
 function relToRoot(scope, abs) {
   const rel = relative4(scope.root, abs);
   if (rel === "") return "";
   if (!isOutside(rel)) return toPosix(rel);
   if (!CASE_INSENSITIVE_FS) return void 0;
-  const root = resolve8(scope.root).split(sep4).filter(Boolean);
-  const parts = resolve8(abs).split(sep4).filter(Boolean);
+  const root = resolve9(scope.root).split(sep4).filter(Boolean);
+  const parts = resolve9(abs).split(sep4).filter(Boolean);
   if (parts.length < root.length || !root.every((seg, i) => fold(seg) === fold(parts[i]))) return void 0;
   return parts.slice(root.length).join("/");
 }
@@ -11609,6 +11878,7 @@ var STATE_ENTRIES = [
   "bin",
   "decisions",
   "sensitive-copies",
+  "opencode-calls.jsonl",
   "shell-rc.json",
   "pending",
   "run",
@@ -11684,7 +11954,7 @@ function searchAdvice(scope, refused) {
   return " \u2014 narrow it to files or subdirectories that are entirely in scope";
 }
 function shellViolation(scope, cwd, workdir, analysis) {
-  const base = workdir ? resolve8(cwd, expandHome(workdir)) : cwd;
+  const base = workdir ? resolve9(cwd, expandHome(workdir)) : cwd;
   if (workdir) {
     const v = accessViolation(scope, base, cwd, "list");
     if (v) return `working directory ${v}`;
@@ -11722,14 +11992,14 @@ function refViolation(scope, ref, cwd) {
   return v;
 }
 function searchRootOf(call2, cwd) {
-  const root = resolve8(cwd, expandHome(call2.searchRoot ?? "."));
+  const root = resolve9(cwd, expandHome(call2.searchRoot ?? "."));
   const pattern = call2.pattern ? expandHome(call2.pattern) : "";
   if (!/[*?[{]/.test(pattern) || !pattern.slice(0, pattern.search(/[*?[{]/)).includes("/")) return root;
-  return resolve8(root, globStaticDir(pattern) || "/");
+  return resolve9(root, globStaticDir(pattern) || "/");
 }
 function toolCallScopeViolation(scopes, call2, cwd, analysis) {
   if (scopes.length === 0) return void 0;
-  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve8(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
+  const shell = call2.kind === "shell" && call2.command !== void 0 ? analysis ?? analyzeShell(call2.command, { cwd: call2.workdir ? resolve9(cwd, expandHome(call2.workdir)) : cwd }) : void 0;
   for (const scope of scopes) {
     const v = oneScope(scope, call2, cwd, shell);
     if (v) return `secretgate scope (${scope.file}): ${v}.`;
@@ -11765,7 +12035,7 @@ function oneScope(scope, call2, cwd, shell) {
       return call2.command === void 0 || !shell ? void 0 : shellViolation(scope, cwd, call2.workdir, shell);
     default:
       for (const p of call2.paths) {
-        const abs = resolve8(cwd, expandHome(p));
+        const abs = resolve9(cwd, expandHome(p));
         if (!exists(abs)) continue;
         const v = accessViolation(scope, p, cwd, isDirectory(abs) ? "list" : "read");
         if (v) return v;
@@ -11796,7 +12066,7 @@ function findPathOfLine(line, cwd) {
   for (const cut of cuts.sort((a, b) => b - a)) {
     const candidate = trimmed.slice(0, cut).trim();
     if (!candidate) continue;
-    const abs = resolve8(cwd, expandHome(candidate));
+    const abs = resolve9(cwd, expandHome(candidate));
     if (exists(abs)) return abs;
   }
   return void 0;
@@ -11897,7 +12167,7 @@ function filterValue(scopes, value, cwd) {
     let changed = false;
     const next = [];
     for (const item of value) {
-      const whole = typeof item === "string" ? resolve8(cwd, expandHome(item)) : void 0;
+      const whole = typeof item === "string" ? resolve9(cwd, expandHome(item)) : void 0;
       const out = whole !== void 0 && exists(whole) ? entryOutOfScope(scopes, whole, cwd) : typeof item === "string" && lineOutOfScope(scopes, item, cwd) === true;
       if (out) {
         changed = true;
@@ -11927,7 +12197,7 @@ function promptMentions(prompt, cwd) {
   for (const m of prompt.matchAll(/(?:^|[\s(])@("[^"]+"|[^\s,;)'"`]+)/g)) {
     const raw = m[1].replace(/^"|"$/g, "").replace(/[.:]+$/, "");
     const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
-    const abs = resolve8(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
+    const abs = resolve9(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
     if (!explicit && !exists(abs)) continue;
     if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
     out.push({ raw, abs });
@@ -11952,7 +12222,7 @@ function promptScopeViolations(scopes, prompt, cwd) {
 // src/hooks/tool-decisions.ts
 import { createHash as createHash5, randomUUID } from "crypto";
 import { existsSync as existsSync6, mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync8, renameSync as renameSync5, rmSync as rmSync3, statSync as statSync10, unlinkSync as unlinkSync3, writeFileSync } from "fs";
-import { basename as basename8, isAbsolute as isAbsolute7, join as join11, resolve as resolve9 } from "path";
+import { basename as basename8, isAbsolute as isAbsolute7, join as join11, resolve as resolve10 } from "path";
 
 // src/hooks/walk.ts
 function mapStrings(value, fn, skip, fnKey = fn) {
@@ -12118,7 +12388,7 @@ function sensitiveWriteTargets(toolInput, paths, cwd) {
       return text;
     });
     if (values.size === 0) return none2;
-    const targets = paths.map((p) => canonical(resolve9(cwd, expandHome(p))));
+    const targets = paths.map((p) => canonical(resolve10(cwd, expandHome(p))));
     return reproduces ? { copies: targets, values: [] } : { copies: [], values: [...values] };
   } catch {
     return none2;
@@ -12128,9 +12398,9 @@ var EDIT_TOOLS = /^(?:edit|multiedit|notebookedit|str_replace|str_replace_editor
 var REPLACERS = /* @__PURE__ */ new Set(["cp", "mv", "ln", "install", "rsync", "scp", "ditto", "dd", "curl", "wget"]);
 function editedCopies(toolName, call2, cwd) {
   let paths = [];
-  if (call2.kind === "patch" || EDIT_TOOLS.test(toolName)) paths = call2.paths.map((p) => resolve9(cwd, expandHome(p)));
+  if (call2.kind === "patch" || EDIT_TOOLS.test(toolName)) paths = call2.paths.map((p) => resolve10(cwd, expandHome(p)));
   else if (call2.kind === "shell" && call2.command !== void 0) {
-    const base = call2.workdir ? resolve9(cwd, expandHome(call2.workdir)) : cwd;
+    const base = call2.workdir ? resolve10(cwd, expandHome(call2.workdir)) : cwd;
     const analysis = analyzeShell(call2.command, { cwd: base });
     paths = analysis.refs.filter((r) => r.kind === "write" && isAbsolute7(r.path) && !r.truncate && !REPLACERS.has(r.command)).filter((r) => r.command !== "tee" || analysis.commands.some((a) => basename8(a[0] ?? "") === "tee" && a.some((w) => w === "-a" || w === "--append"))).map((r) => r.path);
   }
@@ -12146,10 +12416,10 @@ function trackSensitiveCopies(decision, call2, toolInput, cwd, writes, toolName 
     if (decision?.values?.length) {
       for (const path of new Set(decision.carries ?? [])) if (!copies.includes(path)) recordRestoredValues(path, decision.values);
     }
-    for (const path of /* @__PURE__ */ new Set([...written.values.length > 0 ? call2.paths.map((p) => canonical(resolve9(cwd, expandHome(p)))) : [], ...edited])) {
+    for (const path of /* @__PURE__ */ new Set([...written.values.length > 0 ? call2.paths.map((p) => canonical(resolve10(cwd, expandHome(p)))) : [], ...edited])) {
       if (copies.includes(path)) continue;
       const held = restoredValuesIn(path) ?? [];
-      const added = written.values.length > 0 && call2.paths.some((p) => canonical(resolve9(cwd, expandHome(p))) === path) ? written.values : [];
+      const added = written.values.length > 0 && call2.paths.some((p) => canonical(resolve10(cwd, expandHome(p))) === path) ? written.values : [];
       if (held.length > 0 || added.length > 0) recordRestoredValues(path, [...held, ...added]);
     }
   } catch {
@@ -12167,7 +12437,7 @@ function strongest(decisions) {
 }
 function touchesOnly(call2, file, cwd) {
   if (call2.kind !== "read" && call2.kind !== "write" && call2.kind !== "patch") return false;
-  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve10(cwd, expandHome(p))) === canonical(file));
+  return call2.paths.length > 0 && call2.paths.every((p) => canonical(resolve11(cwd, expandHome(p))) === canonical(file));
 }
 var GUARDED = /* @__PURE__ */ new Set(["disable", "allow", "uninstall", "trust", "vault clear", "verifier on", "verifier off", "verifier fetch"]);
 function tamperReason(call2, cwd, analysis) {
@@ -12186,14 +12456,14 @@ function tamperReason(call2, cwd, analysis) {
   }
   if (call2.kind === "write" || call2.kind === "patch") {
     for (const p of call2.paths)
-      if (isPolicyFile(canonical(resolve10(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
+      if (isPolicyFile(canonical(resolve11(cwd, expandHome(p))), cwd)) return `this edits '${p}', which configures secretgate or its hooks`;
   }
   return void 0;
 }
 function patternLooksSensitive(pattern, root, allowlist, cwd) {
   const name = basename9(pattern);
   for (const probe of [name.replace(/[*?]/g, ""), name.replace(/[*?]/g, "x")]) {
-    if (probe && sensitivePathMatch(resolve10(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
+    if (probe && sensitivePathMatch(resolve11(cwd, expandHome(root), probe), allowlist, cwd)) return pattern;
   }
   return void 0;
 }
@@ -12204,7 +12474,7 @@ function sensitiveDecision(call2, cfg, cwd, analysis) {
     action: "mask-output",
     reason: `secretgate: '${target}' holds a copy of a sensitive file; every value in its output is masked before it reaches the model.`
   });
-  const copyOf = (p) => isSensitiveCopy(canonical(resolve10(cwd, expandHome(p))));
+  const copyOf = (p) => isSensitiveCopy(canonical(resolve11(cwd, expandHome(p))));
   const deny = (target, hit) => hit === VAULT_HIT ? { action: "withhold-output", reason: `secretgate: '${target}' is secretgate's vault; its content is withheld from the model.` } : {
     action: "mask-output",
     reason: `secretgate: '${target}' looks sensitive (${hit}); every value in its output is masked before it reaches the model. If the agent needs a value from it, reference it as an env var instead \u2014 or allow the file with \`secretgate allow --path '${target}'\`.`
@@ -12219,7 +12489,7 @@ function sensitiveDecision(call2, cfg, cwd, analysis) {
       }
       for (const p of call2.paths) if (copyOf(p)) return copied(p);
       for (const p of call2.paths) {
-        const values = restoredValuesIn(canonical(resolve10(cwd, expandHome(p))));
+        const values = restoredValuesIn(canonical(resolve11(cwd, expandHome(p))));
         if (values) return restoredInto(p, values);
       }
       return void 0;
@@ -12234,7 +12504,7 @@ function sensitiveDecision(call2, cfg, cwd, analysis) {
       const name = call2.pattern && !/[/\\]/.test(call2.pattern) ? call2.pattern : void 0;
       const walk = name ? { ...GREP_WALK, include: [name] } : GREP_WALK;
       for (const p of call2.paths.length > 0 ? call2.paths : [call2.searchRoot ?? "."]) {
-        const abs = canonical(resolve10(cwd, expandHome(p)));
+        const abs = canonical(resolve11(cwd, expandHome(p)));
         if (isSensitiveCopy(abs)) return copied(p);
         if (!isDirectory(abs)) continue;
         const original = sensitiveFileBelow(abs, walk, cfg.allowlist, cwd);
@@ -12264,7 +12534,7 @@ function sensitiveDecision(call2, cfg, cwd, analysis) {
         return sensitivePathMatch(hit.below, cfg.allowlist, base) === VAULT_HIT ? deny(hit.raw, VAULT_HIT) : masked(
           `secretgate: this command reads everything under '${hit.raw}', including '${relative5(base, hit.below) || hit.below}', which looks sensitive, so every value in its output is masked \u2014 narrow the command, or exclude that file.`
         );
-      if (sensitivePathMatch(resolve10(base, expandHome(hit.raw)), cfg.allowlist, base) === VAULT_HIT) return deny(hit.raw, VAULT_HIT);
+      if (sensitivePathMatch(resolve11(base, expandHome(hit.raw)), cfg.allowlist, base) === VAULT_HIT) return deny(hit.raw, VAULT_HIT);
       const sender = analysis.commands.map((argv) => basename9(argv[0] ?? "")).find((c) => NETWORK_SENDERS.has(c));
       return masked(
         `secretgate: this command reads '${hit.raw}', which looks sensitive, so every value in its output is masked.${sender ? ` It may also send that file off this machine (${sender}): secretgate masks what comes back, and cannot stop what goes.` : ""}`
@@ -12300,17 +12570,23 @@ var restoredInto = (target, values) => ({
 });
 function copiedShellRead(analysis, base) {
   const restored = [];
-  for (const ref of analysis.refs) {
-    if (!readsContent(ref)) continue;
-    const values = restoredValuesIn(canonical(resolve10(base, ref.path)));
+  for (const [path, ref] of eachPath(analysis.refs.filter(readsContent), base)) {
+    const values = restoredValuesIn(path);
     if (values) restored.push(restoredInto(ref.raw, values));
   }
   return copiedRead(analysis, base) ?? strongest(restored);
 }
+function eachPath(refs, base) {
+  const seen = /* @__PURE__ */ new Set();
+  return refs.flatMap((ref) => {
+    const path = canonical(resolve11(base, ref.path));
+    if (!ref.walk && seen.has(path)) return [];
+    if (!ref.walk) seen.add(path);
+    return [[path, ref]];
+  });
+}
 function copiedRead(analysis, base) {
-  for (const ref of analysis.refs) {
-    if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec") continue;
-    const abs = canonical(resolve10(base, ref.path));
+  for (const [abs, ref] of eachPath(analysis.refs.filter(readsContent), base)) {
     const walk = ref.walk;
     const below = walk && isDirectory(abs) ? sensitiveCopyBelow(abs, (copy) => walkReaches(abs, copy, walk)) : void 0;
     if (isSensitiveCopy(abs) || below)
@@ -12394,22 +12670,30 @@ var readsContent = (r) => r.kind !== "write" && r.kind !== "list" && r.kind !== 
 function carryingGroups(analysis, allowlist, base) {
   const loads = [];
   if (analysis.commands.some((argv) => COMPOUND.has(argv[0] ?? ""))) return { loads };
-  const at = (r) => canonical(resolve10(base, r.path));
-  const sensitive = (r) => Boolean(sensitivePathMatch(resolve10(base, r.path), allowlist, base)) || isSensitiveCopy(at(r)) || restoredValuesIn(at(r)) !== void 0 || r.walk !== void 0;
-  const last = Math.max(0, ...analysis.commandGroups, ...analysis.refs.map((r) => r.group ?? 0));
+  const at = (r) => canonical(resolve11(base, r.path));
+  const sensitive = (r) => Boolean(sensitivePathMatch(resolve11(base, r.path), allowlist, base)) || isSensitiveCopy(at(r)) || restoredValuesIn(at(r)) !== void 0 || r.walk !== void 0;
+  const refsOf = /* @__PURE__ */ new Map();
+  const argvsOf = /* @__PURE__ */ new Map();
+  const put = (map, group, item) => {
+    const items = map.get(group);
+    if (items) items.push(item);
+    else map.set(group, [item]);
+  };
+  for (const r of analysis.refs) if (r.group !== void 0) put(refsOf, r.group, r);
+  for (const [i, argv] of analysis.commands.entries()) put(argvsOf, analysis.commandGroups[i] ?? 0, argv);
   const groups = /* @__PURE__ */ new Set();
   const written = /* @__PURE__ */ new Set();
   let reads = false;
   let loaded = false;
   let tainted = false;
-  for (let g = 0; g <= last; g++) {
-    const refs = analysis.refs.filter((r) => r.group === g);
-    const argvs = analysis.commands.filter((_, i) => analysis.commandGroups[i] === g);
+  for (const g of [.../* @__PURE__ */ new Set([...refsOf.keys(), ...argvsOf.keys()])].sort((a, b) => a - b)) {
+    const refs = refsOf.get(g) ?? [];
+    const argvs = argvsOf.get(g) ?? [];
     const dataRead = refs.some((r) => readsContent(r) && (LOADERS.has(r.command) ? false : sensitive(r) || written.has(at(r))));
     for (const r of refs)
       if (readsContent(r) && LOADERS.has(r.command) && !r.walk && sensitive(r)) {
         loaded = true;
-        loads.push(resolve10(base, r.path));
+        loads.push(resolve11(base, r.path));
       }
     const dumpsEnv = loaded && argvs.some((a) => {
       const cmd = basename9(a[0] ?? "");
@@ -12419,13 +12703,13 @@ function carryingGroups(analysis, allowlist, base) {
     reads ||= dataRead;
     groups.add(g);
     if (argvs.some((a) => a.some((w) => ASSIGNS.test(w)) || SETS_VARIABLES.test(basename9(a[0] ?? "")))) tainted = true;
-    for (const r of refs) if (r.kind === "write" || r.aliasTo !== void 0) written.add(canonical(resolve10(base, r.aliasTo ?? r.path)));
+    for (const r of refs) if (r.kind === "write" || r.aliasTo !== void 0) written.add(canonical(resolve11(base, r.aliasTo ?? r.path)));
   }
   return reads || loaded ? { groups, loads } : { loads };
 }
 function readsSensitiveData(analysis, allowlist, base) {
   return analysis.refs.some(
-    (r) => readsContent(r) && !LOADERS.has(r.command) && (r.walk !== void 0 || Boolean(sensitivePathMatch(resolve10(base, r.path), allowlist, base)) || isSensitiveCopy(canonical(resolve10(base, r.path))))
+    (r) => readsContent(r) && !LOADERS.has(r.command) && (r.walk !== void 0 || Boolean(sensitivePathMatch(resolve11(base, r.path), allowlist, base)) || isSensitiveCopy(canonical(resolve11(base, r.path))))
   );
 }
 var LOAD_CAP = 256 * 1024;
@@ -12463,7 +12747,7 @@ function shellDestinations(analysis, base, groups) {
       unresolved = true;
       continue;
     }
-    const abs = canonical(resolve10(base, target));
+    const abs = canonical(resolve11(base, target));
     if (abs.startsWith("/dev/") || ref.aliasTo === void 0 && isDirectory(abs)) continue;
     out.add(abs);
   }
@@ -12480,15 +12764,15 @@ function shellDestinations(analysis, base, groups) {
         unresolved = true;
         continue;
       }
-      const dest = met ? met.path : resolve10(base, expandHome(word));
+      const dest = met ? met.path : resolve11(base, expandHome(word));
       const intoDir = d.sources.length > 1 || word.endsWith("/") || isDirectory(dest);
       if (!intoDir) out.add(canonical(dest));
-      else for (const src of d.sources) if (!src.includes(DYN2) && !isDirectory(resolve10(base, expandHome(src)))) out.add(canonical(join12(dest, basename9(src))));
+      else for (const src of d.sources) if (!src.includes(DYN2) && !isDirectory(resolve11(base, expandHome(src)))) out.add(canonical(join12(dest, basename9(src))));
     }
   }
   return { paths: [...out], unresolved };
 }
-var shellCwd = (call2, cwd) => call2.workdir ? resolve10(cwd, expandHome(call2.workdir)) : cwd;
+var shellCwd = (call2, cwd) => call2.workdir ? resolve11(cwd, expandHome(call2.workdir)) : cwd;
 function preToolPolicy(call2, cfg, cwd, opts) {
   return withPathCache(() => {
     const decisions = [];
@@ -12506,10 +12790,10 @@ function preToolPolicy(call2, cfg, cwd, opts) {
     const sensitive = opts.disabled ? void 0 : sensitiveDecision(call2, cfg, cwd, analysis);
     decisions.push(sensitive);
     let decision = strongest(decisions);
-    if (decision && analysis && (scope || sensitive)) {
+    if (decision && analysis && (scope || sensitive) && !opts.classify) {
       const base = shellCwd(call2, cwd);
       const carrying = scope ? { loads: [] } : carryingGroups(analysis, cfg.allowlist, base);
-      if (!opts.classify && !scope && sensitive && decision.action === "mask-output" && carrying.groups && carrying.loads.length > 0 && !readsSensitiveData(analysis, cfg.allowlist, base)) {
+      if (!scope && sensitive && decision.action === "mask-output" && carrying.groups && carrying.loads.length > 0 && !readsSensitiveData(analysis, cfg.allowlist, base)) {
         const values = loadedValues2(carrying.loads, cfg.allowlist);
         if (values)
           decision = strongest([...decisions.filter((d) => d !== sensitive), { action: "mask-output", reason: loadReason(carrying.loads, base), values }]) ?? decision;
@@ -12630,89 +12914,6 @@ function eventRedactor(vault, source, allowlist, seen, notice = UNSCANNED_OUTPUT
   };
 }
 
-// src/hooks/tool-call.ts
-var SHELL = /* @__PURE__ */ new Set(["bash", "shell", "exec", "exec_command", "local_shell", "localshell", "run_command", "container.exec", "unified_exec", "monitor"]);
-var READ = /* @__PURE__ */ new Set(["read", "read_file", "view", "open_file", "notebookread", "cat"]);
-var WRITE = /* @__PURE__ */ new Set(["write", "write_file", "create_file", "edit", "multiedit", "notebookedit", "str_replace", "str_replace_editor", "edit_file"]);
-var PATCH = /* @__PURE__ */ new Set(["apply_patch", "patch"]);
-var LIST = /* @__PURE__ */ new Set(["ls", "list", "list_dir", "list_directory"]);
-var SEARCH_GLOB = /* @__PURE__ */ new Set(["glob", "find_files", "file_search"]);
-var SEARCH_GREP = /* @__PURE__ */ new Set(["grep", "search", "search_files", "codesearch"]);
-var str = (v) => typeof v === "string" && v.length > 0 ? v : void 0;
-function patchPaths(patch) {
-  const files = parsePatch(patch)?.files;
-  const named = files ? files.flatMap((f) => [f.path, ...f.moveTo === void 0 ? [] : [f.moveTo]]) : patch.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []);
-  return [...new Set(named.flatMap((path) => files ? [path, trim(path.trim())] : [trim(path.trim())]))].filter((path) => path !== "");
-}
-function shellPatchPaths(command) {
-  const text = typeof command === "string" ? command : command.map(String).join("\n");
-  return /\bapply_?patch\b/.test(text) ? patchPaths(text) : [];
-}
-function filePaths(input) {
-  const out = [];
-  for (const key of [
-    "file_path",
-    "filePath",
-    "path",
-    "notebook_path",
-    "notebookPath",
-    "target_file",
-    "file",
-    "source",
-    "destination",
-    "src",
-    "dest",
-    "from",
-    "to",
-    "sourcePath",
-    "destinationPath",
-    "old_path",
-    "new_path"
-  ]) {
-    const v = str(input[key]);
-    if (v) out.push(v);
-  }
-  for (const key of ["paths", "file_paths", "filePaths"]) {
-    if (Array.isArray(input[key])) {
-      for (const v of input[key]) if (str(v)) out.push(v);
-    }
-  }
-  if (Array.isArray(input.edits)) {
-    for (const e of input.edits) if (e && typeof e === "object" && str(e.file_path ?? e.filePath)) out.push(e.file_path ?? e.filePath);
-  }
-  return [...new Set(out)];
-}
-var patchTexts = (input) => ["patchText", "patch", "input", "command", "diff"].map((key) => input[key]).filter((v) => typeof v === "string" && v.includes("*** "));
-function extractToolCall(toolName, toolInput) {
-  const name = toolName.toLowerCase().replace(/^functions\./, "").replace(/^mcp__.*__/, "");
-  if (typeof toolInput === "string") {
-    if (PATCH.has(name) || toolInput.startsWith("*** Begin Patch")) return { kind: "patch", paths: patchPaths(toolInput) };
-    if (SHELL.has(name)) return { kind: "shell", paths: [], command: toolInput };
-    return { kind: "other", paths: [] };
-  }
-  const input = toolInput && typeof toolInput === "object" ? toolInput : {};
-  if (PATCH.has(name)) {
-    const patches = patchTexts(input);
-    return { kind: "patch", paths: patches.length > 0 ? patches.flatMap(patchPaths) : filePaths(input) };
-  }
-  if (SHELL.has(name)) {
-    const cmd = input.cmd ?? input.command;
-    if (typeof cmd === "string" && /^\s*apply_patch\b/.test(cmd)) return { kind: "patch", paths: patchPaths(cmd) };
-    if (Array.isArray(cmd) && cmd[0] === "apply_patch" && typeof cmd[1] === "string") return { kind: "patch", paths: patchPaths(cmd[1]) };
-    const command = typeof cmd === "string" ? cmd : Array.isArray(cmd) ? cmd.map(String) : void 0;
-    return { kind: "shell", paths: [], command, workdir: str(input.workdir) ?? str(input.cwd) };
-  }
-  if (READ.has(name)) return { kind: "read", paths: filePaths(input) };
-  if (WRITE.has(name)) return { kind: "write", paths: filePaths(input) };
-  if (LIST.has(name)) return { kind: "list", paths: filePaths(input) };
-  if (SEARCH_GLOB.has(name) || SEARCH_GREP.has(name)) {
-    const root = str(input.path) ?? str(input.directory) ?? str(input.dir);
-    const pattern = SEARCH_GLOB.has(name) ? str(input.pattern) ?? str(input.glob) : str(input.glob) ?? str(input.include);
-    return { kind: "search", paths: root ? [root] : [], searchRoot: root, pattern, content: SEARCH_GREP.has(name) };
-  }
-  return { kind: "other", paths: filePaths(input) };
-}
-
 // src/mask-stream.ts
 import { closeSync as closeSync7, constants as constants4, lstatSync as lstatSync6, openSync as openSync7, readSync as readSync4, rmdirSync, unlinkSync as unlinkSync4, writeSync as writeSync4 } from "fs";
 import { basename as basename10, join as join13 } from "path";
@@ -12775,6 +12976,154 @@ function applyPromptDirective(directive, sessionId, cwd) {
   ].join(" ");
 }
 
+// src/adapters/written-calls.ts
+import { appendFileSync, mkdirSync as mkdirSync9, statSync as statSync12 } from "fs";
+import { join as join14 } from "path";
+var CALLS_MAX = 2e4;
+var FILE_MAX2 = 4 * 1024 * 1024;
+var WRITTEN_CALLS_FILE = "opencode-calls.jsonl";
+var isObject = (value) => value !== null && typeof value === "object";
+function restoreArguments(args, vault, used, kept, place) {
+  const written = [];
+  const changes = [];
+  const seen = /* @__PURE__ */ new Set();
+  const stack = [{ holder: args, path: [] }];
+  while (stack.length > 0) {
+    const { holder, path } = stack.pop();
+    if (seen.has(holder)) continue;
+    seen.add(holder);
+    for (const name of Object.keys(holder)) {
+      const value = holder[name];
+      if (isBinaryField(name, value, holder)) continue;
+      const key = Array.isArray(holder) ? Number(name) : name;
+      if (isObject(value)) stack.push({ holder: value, path: [...path, key] });
+      if (typeof value !== "string") continue;
+      const spans = [];
+      const { text } = restorePlaceholders(value, vault, used, place, kept(value), spans);
+      if (spans.length === 0) continue;
+      changes.push(() => assign(holder, name, text));
+      written.push([[...path, key], text.length, spans.map((s) => [s.start, s.end, s.placeholder])]);
+    }
+  }
+  for (const change of changes) change();
+  return written;
+}
+function assign(holder, key, value) {
+  Object.defineProperty(holder, key, { value, enumerable: true, configurable: true, writable: true });
+}
+var isWritten = (text, value) => ["", "+", "-", " "].some((marker) => value.replaceAll("\n", `
+${marker}`) === text);
+function giveBack(args, written, lookup) {
+  for (const [path, size, spans] of written) {
+    let holder = args;
+    for (const key2 of path.slice(0, -1)) holder = isObject(holder) && Object.hasOwn(holder, key2) ? holder[key2] : void 0;
+    const key = path.at(-1);
+    if (key === void 0 || !isObject(holder) || !Object.hasOwn(holder, key)) continue;
+    const text = holder[key];
+    if (typeof text !== "string" || text.length !== size) continue;
+    const theirs = spans.every(([start, end, placeholder]) => {
+      const now = text.slice(start, end);
+      const value = lookup(placeholder);
+      if (now.startsWith(PLACEHOLDER_PREFIX)) return false;
+      return value === void 0 || value.includes(PLACEHOLDER_PREFIX) || isWritten(now, value);
+    });
+    if (!theirs) continue;
+    const pieces = [];
+    let done = 0;
+    for (const [start, end, placeholder] of spans) {
+      pieces.push(text.slice(done, start), placeholder);
+      done = end;
+    }
+    assign(holder, key, pieces.join("") + text.slice(done));
+  }
+}
+function parsed(line) {
+  try {
+    const { id, at } = JSON.parse(line);
+    if (typeof id !== "string" || !Array.isArray(at)) return void 0;
+    const spanned = (s) => Array.isArray(s) && Number.isSafeInteger(s[0]) && Number.isSafeInteger(s[1]) && typeof s[2] === "string" && PLACEHOLDER2.test(s[2]);
+    const right = at.every(
+      (w) => Array.isArray(w) && Array.isArray(w[0]) && w[0].every((k) => typeof k === "string" || typeof k === "number") && typeof w[1] === "number" && Array.isArray(w[2]) && w[2].every(spanned)
+    );
+    return right ? { id, written: at } : void 0;
+  } catch {
+    return void 0;
+  }
+}
+var PLACEHOLDER2 = new RegExp(`^${PLACEHOLDER_PREFIX}[0-9a-f]{12,16}$`);
+var WrittenCalls = class {
+  calls = /* @__PURE__ */ new Map();
+  count = 0;
+  /** The file as it was last read, or written. */
+  file;
+  remember(id, written) {
+    if (typeof id !== "string" || id === "" || written.length === 0) return;
+    this.add(id, written);
+    try {
+      this.append(`${JSON.stringify({ id, at: written })}
+`);
+    } catch {
+    }
+  }
+  add(id, written) {
+    const known = this.calls.get(id) ?? [];
+    known.push(written);
+    this.calls.delete(id);
+    this.calls.set(id, known);
+    this.count++;
+    for (const [oldest, theirs] of this.calls) {
+      if (this.count <= CALLS_MAX) break;
+      theirs.shift();
+      this.count--;
+      if (theirs.length === 0) this.calls.delete(oldest);
+    }
+  }
+  /** The placeholders of the call with this id, back in its arguments as the history holds them. */
+  giveBack(id, args, lookup) {
+    if (typeof id !== "string" || !isObject(args)) return;
+    this.load();
+    for (const written of this.calls.get(id) ?? []) giveBack(args, written, lookup);
+  }
+  append(line) {
+    const home = defaultVaultHome();
+    if (line.length > FILE_MAX2 || homeBeingRemoved(home)) return;
+    mkdirSync9(home, { recursive: true, mode: 448 });
+    const path = join14(home, WRITTEN_CALLS_FILE);
+    const before = statSync12(path, { throwIfNoEntry: false });
+    if (before && before.size + line.length > FILE_MAX2) {
+      const lines = (readRegularFile(path, 2 * FILE_MAX2)?.toString("utf8") ?? "").split("\n");
+      let size2 = 0;
+      let from = lines.length;
+      while (from > 0 && size2 + lines[from - 1].length < FILE_MAX2 / 2) size2 += lines[--from].length + 1;
+      writeFileAtomic(path, `${lines.slice(from).join("\n")}${line}`, 384);
+      return;
+    }
+    appendFileSync(path, line, { mode: 384 });
+    const { size, mtimeMs } = statSync12(path);
+    if (this.file?.path === path && this.file.size === before?.size && this.file.mtimeMs === before.mtimeMs && size === before.size + Buffer.byteLength(line))
+      this.file = { path, size, mtimeMs };
+  }
+  // What the file says, when it changed since: calls of an earlier process, or of another one.
+  load() {
+    try {
+      const path = join14(defaultVaultHome(), WRITTEN_CALLS_FILE);
+      const { size, mtimeMs } = statSync12(path);
+      if (this.file?.path === path && this.file.size === size && this.file.mtimeMs === mtimeMs) return;
+      const lines = readRegularFile(path, 2 * FILE_MAX2)?.toString("utf8").split("\n") ?? [];
+      const mine = this.calls;
+      this.calls = /* @__PURE__ */ new Map();
+      this.count = 0;
+      for (const line of lines) {
+        const call2 = parsed(line);
+        if (call2) this.add(call2.id, call2.written);
+      }
+      for (const [id, theirs] of mine) if (!this.calls.has(id)) for (const written of theirs) this.add(id, written);
+      this.file = { path, size, mtimeMs };
+    } catch {
+    }
+  }
+};
+
 // src/adapters/opencode-plugin.ts
 var ALLOW_TAG = "[allow-secret]";
 var maskingVault = () => new MarkerFallbackVault();
@@ -12804,16 +13153,6 @@ function mutateStringsInPlace(container, fn, fnValue) {
   return pending.length > 0;
 }
 var RESTORE_TOOLS = /* @__PURE__ */ new Set(["write", "edit", "patch", "apply_patch", "multiedit"]);
-function writesHostLoaded(tool, args, project) {
-  try {
-    const call2 = extractToolCall(tool, args);
-    const cwd = typeof args.workdir === "string" ? resolve11(project, args.workdir) : project;
-    const paths = call2.kind === "shell" && call2.command !== void 0 ? analyzeShell(call2.command, { cwd }).refs.filter((r) => r.kind === "write").map((r) => r.path).concat(shellPatchPaths(call2.command)) : call2.paths;
-    return paths.some((p) => hostLoadedFile(p, cwd));
-  } catch {
-    return false;
-  }
-}
 function attachedPath(part) {
   if (typeof part.url !== "string" || !part.url.startsWith("file:")) return void 0;
   try {
@@ -12824,7 +13163,7 @@ function attachedPath(part) {
 }
 function maskedAttachment(path, allowlist, budget) {
   try {
-    const st = statSync12(path);
+    const st = statSync13(path);
     if (!st.isFile() || st.size > budget.left || performance.now() >= budget.deadline) return void 0;
     budget.left -= st.size;
     return maskSensitiveText(readFileSync10(path, "utf8"), maskingVault(), "opencode:attachment", { allowlist }, budget.deadline);
@@ -12833,7 +13172,7 @@ function maskedAttachment(path, allowlist, budget) {
   }
 }
 function withholdMention(text, raw, replacement) {
-  const esc = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const esc = escapeRegExp(raw);
   const re = new RegExp(`(^|[\\s(])@(?:"${esc}"|${esc}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
   return text.replace(re, (_m, lead) => lead + replacement);
 }
@@ -12892,8 +13231,6 @@ function redactionMemo() {
     };
   };
 }
-var WRITTEN_CALLS_MAX = 4096;
-var WRITTEN_CHARS_MAX = 16 * 1024 * 1024;
 var CALL_ID_KEYS = /* @__PURE__ */ new Set(["type", "id", "name", "toolCallId", "toolName"]);
 var WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
 var HISTORY_WITHHELD = "[secretgate withheld this part of the conversation: it could not be scanned safely]";
@@ -12974,29 +13311,23 @@ var SecretgatePlugin = {
         return "unknown";
       }
     };
-    const written = /* @__PURE__ */ new Map();
-    let writtenSize = 0;
-    const rememberWritten = (id, strings2) => {
-      if (typeof id !== "string" || !id || ![...strings2].some(([now, before]) => now !== before)) return;
-      let size = 0;
-      for (const [now, before] of strings2) size += now.length + before.length;
-      writtenSize += size - (written.get(id)?.size ?? 0);
-      written.delete(id);
-      written.set(id, { strings: strings2, size });
-      for (const [oldest, { size: freed }] of written) {
-        if (written.size <= WRITTEN_CALLS_MAX && writtenSize <= WRITTEN_CHARS_MAX) break;
-        written.delete(oldest);
-        writtenSize -= freed;
-      }
-    };
+    const written = new WrittenCalls();
     const redactHistory = async (event) => {
       const messages = Array.isArray(event?.messages) ? event.messages : [];
+      let lookup;
+      const secretOf = (placeholder) => {
+        try {
+          lookup ??= new Vault().lookup();
+        } catch {
+          lookup = () => void 0;
+        }
+        return lookup(placeholder);
+      };
       for (const message of messages) {
         for (const part of Array.isArray(message?.content) ? message.content : []) {
-          const strings2 = part?.type === "tool-call" ? written.get(String(part.id ?? part.toolCallId))?.strings : void 0;
-          if (!strings2) continue;
+          if (part?.type !== "tool-call") continue;
           try {
-            mutateStringsInPlace(part, (s) => strings2.get(s) ?? s);
+            written.giveBack(part.id ?? part.toolCallId, part.input ?? part.args, secretOf);
           } catch {
           }
         }
@@ -13008,7 +13339,6 @@ var SecretgatePlugin = {
       }
       if (off) return;
       let redact;
-      let numbers = [];
       for (const message of messages) {
         for (const part of Array.isArray(message?.content) ? message.content : []) {
           const tool = part?.type === "tool-call" || part?.type === "tool-result";
@@ -13021,17 +13351,11 @@ var SecretgatePlugin = {
               const vault = maskingVault();
               const known = knownSensitiveValues(vault, allowlist);
               const until = performance.now() + SCAN_DEADLINE_MS / 4;
-              numbers = restoredNumbers(vault);
               const rules = eventRedactor(vault, "opencode:history", allowlist);
               redact = remembered(allowlist, known.length > 0 ? (s) => rules(maskKnownValues(s, known, until)) : rules);
             }
-            if (part.type === "tool-call" && numbers.length > 0)
-              mutateStringsInPlace(
-                part,
-                (s) => s,
-                (key, value) => CALL_ID_KEYS.has(key) ? value : maskKnownValues(value, numbers)
-              );
-            mutateStringsInPlace(part, redact);
+            const clean = redact;
+            mutateStringsInPlace(part, clean, tool ? (key, value) => CALL_ID_KEYS.has(key) && part[key] === value ? value : clean(value) : void 0);
           } catch {
             try {
               withholdPart(part);
@@ -13326,22 +13650,20 @@ ${notes.join("\n\n")}`;
       } catch {
         remember(event, { action: "mask-output", reason: UNCHECKED_CALL });
       }
-      if ((RESTORE_TOOLS.has(tool) || (tool === "shell" || tool === "bash") && restoreBash) && !writesHostLoaded(tool, args, cwd)) {
+      const shell = tool === "shell" || tool === "bash";
+      if (RESTORE_TOOLS.has(tool) || shell && restoreBash) {
         try {
           const vault = new Vault();
           const used = /* @__PURE__ */ new Set();
           const place = isPatchTool(tool) ? patchLines : void 0;
           const lookup = vault.lookup();
-          const strings2 = /* @__PURE__ */ new Map();
-          mutateStringsInPlace(args, (s) => {
-            const { text } = restorePlaceholders(s, vault, used, place);
-            if (text !== s || !strings2.has(text)) strings2.set(text, s);
-            return text;
-          });
+          const call2 = { tool, input: args, cwd, shell };
+          const places = restoreArguments(args, vault, used, (text) => keptIn(text, call2, vault), place);
           rememberRestored(event, lookup, used);
-          if (used.size > 0) rememberWritten(event?.id ?? event?.callID ?? event?.callId, strings2);
+          written.remember(event?.id ?? event?.callID ?? event?.callId, places);
           vault.markRestored(used);
-        } catch {
+        } catch (error) {
+          if (error instanceof MixedDestinationsError) throw error;
         }
       }
     });
@@ -13381,16 +13703,22 @@ ${notes.join("\n\n")}`;
         }
         const kind = extractToolCall(tool, event?.input).kind;
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
-        const mine = loadedValues(vault, [...restored.map((r) => r.placeholder), ...!off && decision?.values || []]);
-        const known = mergeKnown(off ? [] : knownSensitiveValues(vault, cfg.allowlist), mine);
-        if (known.length > 0) {
-          const until = performance.now() + SCAN_DEADLINE_MS / 4;
+        const known = off ? [] : mergeKnown(knownSensitiveValues(vault, cfg.allowlist), loadedValues(vault, decision?.values ?? []));
+        const until = performance.now() + SCAN_DEADLINE_MS / 4;
+        if (restored.length > 0) {
+          const mask = restoredMasker(restored, known, until);
+          mutateStringsInPlace(
+            result,
+            (k) => /^[A-Za-z_]+$/.test(k) ? k : mask(k),
+            (k, v) => STRUCTURAL_KEYS.has(k) ? v : mask(v)
+          );
+        }
+        if (known.length > 0)
           mutateStringsInPlace(
             result,
             (s) => s,
             (k, v) => STRUCTURAL_KEYS.has(k) ? v : maskKnownValues(v, known, until)
           );
-        }
         mutateStringsInPlace(result, redact);
         if (decision?.action === "mask-output" && decision.values === void 0) {
           const deadline = performance.now() + SCAN_DEADLINE_MS;
@@ -13410,11 +13738,11 @@ ${notes.join("\n\n")}`;
         const error = event.error;
         if (!error || typeof error !== "object") return;
         const { off, cfg } = stateFor(event.sessionID);
-        const rules = off ? void 0 : eventRedactor(maskingVault(), `opencode:${tool}`, cfg.allowlist);
-        const redact = (s) => {
-          const text = maskRestored(s, restored);
-          return rules ? rules(text) : text;
-        };
+        const vault = maskingVault();
+        const rules = off ? void 0 : eventRedactor(vault, `opencode:${tool}`, cfg.allowlist);
+        const known = off || restored.length === 0 ? [] : knownSensitiveValues(vault, cfg.allowlist);
+        const mask = restoredMasker(restored, known, performance.now() + SCAN_DEADLINE_MS / 4);
+        const redact = (s) => rules ? rules(mask(s)) : mask(s);
         if (typeof error.message === "string") {
           const message = redact(error.message);
           if (message !== error.message) error.message = message;
@@ -13425,16 +13753,20 @@ ${notes.join("\n\n")}`;
     };
   }
 };
-function maskRestored(text, values) {
+function restoredMasker(values, known, deadline) {
   const pieces = values.flatMap(({ secret, placeholder }) => [
     { secret, placeholder },
     ...secret.includes("\n") ? secret.split(/\r?\n/).flatMap((line) => line.trim().length >= 8 ? [{ secret: line.trim(), placeholder }] : []) : []
   ]);
-  pieces.sort((a, b) => b.secret.length - a.secret.length);
-  let out = text;
-  for (const { secret, placeholder } of pieces) if (secret.length >= 3) out = out.replaceAll(secret, () => placeholder);
-  return out;
+  const byText = /* @__PURE__ */ new Map();
+  for (const { secret, placeholder } of pieces.sort((a, b) => b.secret.length - a.secret.length))
+    if (secret.length >= 3 && !byText.has(secret)) byText.set(secret, placeholder);
+  if (byText.size === 0) return (text) => text;
+  const any = new RegExp(["SECRETGATE_[0-9a-f]{12,16}(?![0-9a-f])", ...[...byText.keys()].map(escapeRegExp)].join("|"), "g");
+  const holding = known.filter(({ secret }) => !byText.has(secret) && [...byText.keys()].some((mine) => secret.includes(mine)));
+  return (text) => maskKnownValues(text, holding, deadline).replace(any, (found) => byText.get(found) ?? found);
 }
+var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function addNote(result, note) {
   if (Array.isArray(result.content)) result.content.push({ type: "text", text: note });
   else if (typeof result.output === "string") result.output = `${result.output}
