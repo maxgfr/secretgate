@@ -79,6 +79,6 @@
     }
   },
   "dependencies": {
-    "pqbox": "1.4.0"
+    "pqbox": "1.4.2"
   }
 }
