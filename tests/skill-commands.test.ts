@@ -352,6 +352,22 @@ describe("a command a skill runs as it loads", () => {
       expect(checked).toMatchObject(denied);
       expect(time).toBeLessThan(15_000);
     });
+
+    // By the check's own clock, which moves on as it is asked, not by this machine's: how long a file system takes to answer is not the hook's to say.
+    it("a command that names more files than can be looked at in time is blocked once the time is over, a file named again costs none", async () => {
+      let clock = 0;
+      const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 5));
+      try {
+        expect(await ask(Array.from({ length: 5000 }, (_, i) => `cat notes-${i}.txt`).join("; "))).toMatchObject(denied);
+        expect(clock).toBeGreaterThan(10_000);
+        expect(clock).toBeLessThan(11_000);
+        clock = 0;
+        expect(await ask("cat notes.txt; ".repeat(5000))).toBeUndefined();
+        expect(clock).toBeLessThan(1000);
+      } finally {
+        now.mockRestore();
+      }
+    });
   });
 
   it("is what `status` and `init` tell of a repository's skills, and whether they are blocked", async () => {

@@ -237,18 +237,26 @@ const restoredInto = (target: string, values: string[]): PreDecision => ({
 // A shell read of a file a sensitive one was copied to.
 function copiedShellRead(analysis: ShellAnalysis, base: string): PreDecision | undefined {
   const restored: PreDecision[] = [];
-  for (const ref of analysis.refs) {
-    if (!readsContent(ref)) continue;
-    const values = restoredValuesIn(canonical(resolve(base, ref.path)));
+  for (const [path, ref] of eachPath(analysis.refs.filter(readsContent), base)) {
+    const values = restoredValuesIn(path);
     if (values) restored.push(restoredInto(ref.raw, values));
   }
   return copiedRead(analysis, base) ?? strongest(restored);
 }
 
+// These references, each path once (canonical), but for the walks, which differ below one directory.
+function eachPath(refs: readonly PathRef[], base: string): Array<[string, PathRef]> {
+  const seen = new Set<string>();
+  return refs.flatMap((ref): Array<[string, PathRef]> => {
+    const path = canonical(resolve(base, ref.path));
+    if (!ref.walk && seen.has(path)) return [];
+    if (!ref.walk) seen.add(path);
+    return [[path, ref]];
+  });
+}
+
 function copiedRead(analysis: ShellAnalysis, base: string): PreDecision | undefined {
-  for (const ref of analysis.refs) {
-    if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec") continue;
-    const abs = canonical(resolve(base, ref.path));
+  for (const [abs, ref] of eachPath(analysis.refs.filter(readsContent), base)) {
     const walk = ref.walk;
     const below = walk && isDirectory(abs) ? sensitiveCopyBelow(abs, (copy) => walkReaches(abs, copy, walk)) : undefined;
     if (isSensitiveCopy(abs) || below)
@@ -371,15 +379,24 @@ function carryingGroups(analysis: ShellAnalysis, allowlist: SecretgateConfig["al
     isSensitiveCopy(at(r)) ||
     restoredValuesIn(at(r)) !== undefined ||
     r.walk !== undefined;
-  const last = Math.max(0, ...analysis.commandGroups, ...analysis.refs.map((r) => r.group ?? 0));
+  // By element: a command may have thousands, each looked at once.
+  const refsOf = new Map<number, PathRef[]>();
+  const argvsOf = new Map<number, string[][]>();
+  const put = <T>(map: Map<number, T[]>, group: number, item: T): void => {
+    const items = map.get(group);
+    if (items) items.push(item);
+    else map.set(group, [item]);
+  };
+  for (const r of analysis.refs) if (r.group !== undefined) put(refsOf, r.group, r);
+  for (const [i, argv] of analysis.commands.entries()) put(argvsOf, analysis.commandGroups[i] ?? 0, argv);
   const groups = new Set<number>();
   const written = new Set<string>();
   let reads = false;
   let loaded = false;
   let tainted = false;
-  for (let g = 0; g <= last; g++) {
-    const refs = analysis.refs.filter((r) => r.group === g);
-    const argvs = analysis.commands.filter((_, i) => analysis.commandGroups[i] === g);
+  for (const g of [...new Set([...refsOf.keys(), ...argvsOf.keys()])].sort((a, b) => a - b)) {
+    const refs = refsOf.get(g) ?? [];
+    const argvs = argvsOf.get(g) ?? [];
     const dataRead = refs.some((r) => readsContent(r) && (LOADERS.has(r.command) ? false : sensitive(r) || written.has(at(r))));
     for (const r of refs)
       if (readsContent(r) && LOADERS.has(r.command) && !r.walk && sensitive(r)) {
@@ -519,13 +536,12 @@ export function preToolPolicy(
     let decision = strongest(decisions);
     // What it read goes on with what it writes, for a later read of it: from
     // the part of the command that read it (scope: every part).
-    if (decision && analysis && (scope || sensitive)) {
+    if (decision && analysis && (scope || sensitive) && !opts.classify) {
       const base = shellCwd(call, cwd);
       const carrying = scope ? { loads: [] } : carryingGroups(analysis, cfg.allowlist, base);
       // Only loaded into its environment (`source .env && npm test`): its
       // output is masked for that file's values and by the rules.
       if (
-        !opts.classify &&
         !scope &&
         sensitive &&
         decision.action === "mask-output" &&

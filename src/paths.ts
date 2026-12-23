@@ -99,6 +99,7 @@ export function canonical(p: string): string {
   const abs = resolve(expandHome(p));
   const memo = pathMemo?.get(abs);
   if (memo !== undefined) return memo;
+  inTime();
   let head = abs;
   const tail: string[] = [];
   let out: string;
@@ -125,14 +126,30 @@ export function canonical(p: string): string {
 // meaningfully within one decision, so they are remembered for its duration —
 // and only for it: the OpenCode plugin is a long-lived process.
 let pathMemo: Map<string, string> | undefined;
+let matchMemo: Map<string, string | undefined> | undefined;
+/** When one more look is too late (a performance.now() time). */
+let pathDeadline = Number.POSITIVE_INFINITY;
 
-export function withPathCache<T>(fn: () => T): T {
+/** Thrown by `inTime` once the deadline given to withPathCache is over. */
+export class CheckLateError extends Error {}
+
+/** Asked before each path is looked at, and by whatever else that caller repeats as often as a command wants. */
+export function inTime(): void {
+  if (pathDeadline !== Number.POSITIVE_INFINITY && performance.now() > pathDeadline) throw new CheckLateError("not checked in time");
+}
+
+/** `deadline`: for a caller that must answer in time, however many paths there are (see CheckLateError). */
+export function withPathCache<T>(fn: () => T, deadline = Number.POSITIVE_INFINITY): T {
   if (pathMemo) return fn();
   pathMemo = new Map();
+  matchMemo = new Map();
+  pathDeadline = deadline;
   try {
     return fn();
   } finally {
     pathMemo = undefined;
+    matchMemo = undefined;
+    pathDeadline = Number.POSITIVE_INFINITY;
   }
 }
 
@@ -179,6 +196,16 @@ export function hostLoadedFile(path: string, cwd = process.cwd()): boolean {
 // `asIfPresent` asks about a name nothing exists under yet: would the file
 // be sensitive once it is there?
 export function sensitivePathMatch(path: string, allowlist?: UserAllowlist, cwd = process.cwd(), opts: { asIfPresent?: boolean } = {}): string | undefined {
+  if (!matchMemo) return matchSensitivePath(path, allowlist, cwd, opts);
+  const key = JSON.stringify([path, cwd, opts.asIfPresent === true, allowlist?.paths]);
+  if (matchMemo.has(key)) return matchMemo.get(key);
+  inTime();
+  const hit = matchSensitivePath(path, allowlist, cwd, opts);
+  matchMemo.set(key, hit);
+  return hit;
+}
+
+function matchSensitivePath(path: string, allowlist: UserAllowlist | undefined, cwd: string, opts: { asIfPresent?: boolean }): string | undefined {
   const normalized = expandHome(path.replaceAll("\\", "/"));
   const absolute = resolve(cwd, normalized).replaceAll("\\", "/");
   const real = canonical(absolute).replaceAll("\\", "/");

@@ -2,8 +2,8 @@ import { basename, resolve } from "node:path";
 import type { SecretgateConfig } from "./config.js";
 import { namesCredential } from "./credential-names.js";
 import { classifyCall } from "./hooks/policy.js";
-import { exists, sensitivePathMatch } from "./paths.js";
-import { analyzeShell } from "./shell-paths.js";
+import { CheckLateError, exists, inTime, sensitivePathMatch, withPathCache } from "./paths.js";
+import { analyzeShell, type ShellAnalysis } from "./shell-paths.js";
 
 // Does a command a skill runs as it loads print what secretgate guards? A
 // tool call that hides what it reads (`f=.env; cat $f`) is caught again on its
@@ -25,13 +25,25 @@ export type SkillShell = "bash" | "powershell";
 /** Would secretgate have masked or withheld the output of this command, had it been a tool call; or does it print a credential no rule may know? */
 export function printsGuarded(command: string, cfg: SecretgateConfig, cwd: string, disabled = false, shell: SkillShell = "bash"): boolean {
   if (command.length > COMMAND_MAX) return true;
-  if (shell === "powershell") return powershellPrints(command, cfg, cwd, disabled);
   const until = performance.now() + CHECK_MS;
+  const check = () => (shell === "powershell" ? powershellPrints(command, cfg, cwd, disabled) : shellPrints(command, cfg, cwd, disabled));
+  try {
+    return withPathCache(check, until);
+  } catch (error) {
+    // Not told in time, on a slow machine or a slow disk: what cannot be checked is not let through.
+    if (error instanceof CheckLateError) return true;
+    throw error;
+  }
+}
+
+function shellPrints(command: string, cfg: SecretgateConfig, cwd: string, disabled: boolean): boolean {
   for (const reading of readings(command)) {
-    if (performance.now() > until) return true;
+    inTime();
     const decision = classifyCall({ kind: "shell", paths: [], command: reading }, cfg, cwd, disabled);
     if (decision !== undefined && decision.action !== "warn") return true;
-    if (!disabled && (scriptReads(reading, cfg, cwd, until) || printsEnvironment(reading, cwd))) return true;
+    if (disabled) continue;
+    const analysis = analyzeShell(reading, { cwd });
+    if (scriptReads(reading, analysis, cfg, cwd) || printsEnvironment(reading, analysis)) return true;
   }
   return false;
 }
@@ -66,7 +78,9 @@ function resolved(command: string): string[] {
   let text = command;
   for (const re of SUBSTITUTED) text = text.replace(re, (_, word: string) => unquoted(word));
   const values = new Map<string, Set<string>>();
+  const named = new Set([...text.matchAll(NAMED)].map(([, name]) => name!));
   const add = (name: string, word: string): void => {
+    if (!named.has(name)) return;
     const known = values.get(name) ?? new Set<string>();
     if (known.size < READINGS_MAX) known.add(unquoted(word));
     values.set(name, known);
@@ -76,6 +90,7 @@ function resolved(command: string): string[] {
     for (const [, name, words] of text.matchAll(re)) for (const [word] of words!.matchAll(new RegExp(LITERAL, "g"))) add(name!, word);
   let out = [text];
   for (const [name, known] of values) {
+    inTime();
     const used = new RegExp(String.raw`\$(?:${name}(?!\w)|\{${name}(?:[:%#/,^[][^}]*)?\})`, "g");
     out = out.flatMap((t) => (t.search(used) === -1 ? [t] : [...known].map((value) => t.replace(used, () => value))));
     if (out.length > READINGS_MAX) out.length = READINGS_MAX;
@@ -95,9 +110,9 @@ const ENV_DUMP =
   /(?<!\bin\s)(?:\bprocess\.env\b(?!\s*(?:\.|\[|\?\.))|\bos\.environ\b(?!\s*(?:\.\s*get\b|\[)))|%ENV\b|\bENV\.(?:to_|inspect|each|map|sort)|\bgetenv\(\s*\)/;
 const ENV_READ = /(?:\bprocess\.env(?:\?\.|\.|\[\s*\\?['"])|\bos\.environ(?:\.get\(|\[)\s*\\?['"]|\bgetenv\(\s*\\?['"]|\$?ENV[[{]\s*\\?['"]?)(\w+)/g;
 
-function scriptReads(command: string, cfg: SecretgateConfig, cwd: string, until: number): boolean {
+function scriptReads(command: string, analysis: ShellAnalysis, cfg: SecretgateConfig, cwd: string): boolean {
   if (!RUNS_TEXT.test(command)) return false;
-  if (!analyzeShell(command, { cwd }).commands.some((argv) => argv.some((word) => INTERPRETER.test(basename(word))))) return false;
+  if (!analysis.commands.some((argv) => argv.some((word) => INTERPRETER.test(basename(word))))) return false;
   if (ENV_DUMP.test(command) || [...command.matchAll(ENV_READ)].some((m) => namesCredential(m[1]!))) return true;
   // Its strings, whichever quotes the shell needed around them.
   const strings = new Set<string>();
@@ -106,7 +121,7 @@ function scriptReads(command: string, cfg: SecretgateConfig, cwd: string, until:
     if (piece.length > 0 && piece.length < 1024 && !/[\n(){};]/.test(piece) && !ASKS_ONLY.test(before)) strings.add(piece.trim());
     before = piece;
   }
-  for (const text of strings) if (performance.now() > until || sensitivePathMatch(text, cfg.allowlist, cwd)) return true;
+  for (const text of strings) if (sensitivePathMatch(text, cfg.allowlist, cwd)) return true;
   return false;
 }
 
@@ -148,8 +163,7 @@ const SHOWN =
   /(?:^|[;&|\n({`]|\b(?:then|do|else)\s|\s-[a-z]*c\s+['"])\s*(?:(?:echo|printf|print)\s|cat\s*<<<)((?:"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^;&|\n)`"'])*)(\|\s*[\w./-]+)?/g;
 const NAMED = /\$\{?([A-Za-z_]\w*)(:?\+)?/g;
 
-function printsEnvironment(command: string, cwd: string): boolean {
-  const { commands, commandGroups } = analyzeShell(command, { cwd });
+function printsEnvironment(command: string, { commands, commandGroups }: ShellAnalysis): boolean {
   for (const [i, argv] of commands.entries()) {
     const k = argv.findIndex((w) => !/^[A-Za-z_]\w*=/.test(w) && !/^(?:command|builtin|sudo|exec|time)$/.test(w));
     if (k === -1) continue;
