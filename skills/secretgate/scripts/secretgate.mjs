@@ -18208,6 +18208,7 @@ var SLICE_OVERLAP = 4 * 1024;
 var SLICED_SLICE_BYTES = 8 * 1024;
 var SLICED_OVERLAP = 2 * 1024;
 var SLICED_UNIT_MS = 10;
+var SLICED_UNIT_MAX_MS = 160;
 var READ_CHUNK = 1024 * 1024;
 var HASH_CHUNK = 1024 * 1024;
 var SCAN_CHUNK = 1024 * 1024;
@@ -18352,7 +18353,7 @@ function* detectLine(line, detect) {
   try {
     parsed = JSON.parse(line);
   } catch {
-    detect(line);
+    yield* detect(line);
     return;
   }
   const strings2 = stringsOf(parsed).filter(([, v]) => v.trim() !== "");
@@ -18360,22 +18361,22 @@ function* detectLine(line, detect) {
   for (const [, v] of strings2) {
     if (v.length < MIN_VALUE_BYTES || scanned.has(v)) continue;
     scanned.add(v);
-    detect(v);
+    yield* detect(v);
     yield;
   }
   const pairs = new Set(strings2.map(([k, v]) => k ? `${k}: ${joinedValue(v)}` : joinedValue(v)));
   const joined = [...pairs].join("\n");
-  if (joined !== strings2[0]?.[1]) detect(joined);
+  if (joined !== strings2[0]?.[1]) yield* detect(joined);
 }
 var JSON_ESCAPE = /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g;
 var SIMPLE = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "	" };
 var unescapeJson = (s) => s.replace(JSON_ESCAPE, (_, hex, c) => hex ? String.fromCharCode(parseInt(hex, 16)) : SIMPLE[c]);
 function* detectSlice(text, detect) {
-  detect(text);
+  yield* detect(text);
   const decoded = unescapeJson(text);
   if (decoded === text) return;
   yield;
-  detect(decoded);
+  yield* detect(decoded);
 }
 function* detectFrom(buf, from, detect, deadline, sliced, enter) {
   const sliceBytes = sliced ? SLICED_SLICE_BYTES : SLICE_BYTES;
@@ -19003,18 +19004,24 @@ function* detectOpen(file, state, vault, opts, deadline, out) {
       return vault.recordSecrets(items);
     }
   };
-  const detect = (text) => {
-    let left = deadline === void 0 ? void 0 : deadline - performance.now();
-    if (left !== void 0 && left <= 0) throw new BudgetSpent();
-    if (opts.sliced) left = Math.min(left ?? SLICED_UNIT_MS, SLICED_UNIT_MS);
-    try {
-      redactText(text, recorder, source, {
-        ...opts.allowlist ? { allowlist: opts.allowlist } : {},
-        ...left !== void 0 ? { deadlineMs: left } : {}
-      });
-    } catch (err) {
-      if (err instanceof ScanBudgetError) throw new BudgetSpent();
-      if (!(err instanceof RedactionUnsettledError)) throw err;
+  const detect = function* (text) {
+    for (let unitMs = SLICED_UNIT_MS; ; unitMs *= 2) {
+      const left = deadline === void 0 ? void 0 : deadline - performance.now();
+      if (left !== void 0 && left <= 0) throw new BudgetSpent();
+      const cut = !!opts.sliced && (left === void 0 || unitMs < left);
+      const budget = cut ? unitMs : left;
+      try {
+        redactText(text, recorder, source, {
+          ...opts.allowlist ? { allowlist: opts.allowlist } : {},
+          ...budget !== void 0 ? { deadlineMs: budget } : {}
+        });
+        return;
+      } catch (err) {
+        if (err instanceof RedactionUnsettledError) return;
+        if (!(err instanceof ScanBudgetError)) throw err;
+        if (!cut || unitMs >= SLICED_UNIT_MAX_MS) throw new BudgetSpent();
+      }
+      yield;
     }
   };
   const from = verified ? prev.detected : 0;
