@@ -337,6 +337,48 @@ describe("ordinary values of a sensitive file", () => {
     expect(got[3]).toBe(`plain text: ${stars}`);
   });
 
+  // No key, and not alone on its line: an array's elements, or a JSON file that is one string.
+  it("nor of a JSON file without keys, where a text lists its values", () => {
+    const list = '["blueberry","dragonfly"]';
+    const lines = '[\n  "blueberry",\n  "dragonfly"\n]\n';
+    maskSensitiveText(list, vault, "test", {}, performance.now() + 5000);
+    maskSensitiveText('"evergreens"\n', vault, "test", {}, performance.now() + 5000);
+    maskSensitiveText('["production","username"]', vault, "test", {}, performance.now() + 5000);
+    const numbered = lines
+      .trimEnd()
+      .split("\n")
+      .map((l, i) => `     ${i + 1}\t${l}`)
+      .join("\n");
+    writeFileSync(
+      file,
+      record([{ type: "tool_result", content: list }], { toolUseResult: { stdout: lines } }) +
+        record([{ type: "tool_result", content: numbered }]) +
+        record('"evergreens"') +
+        `${list}\n` +
+        `log: ${list}\n` +
+        // The words elsewhere, the host's own lists, and the words any list may hold.
+        record('a blueberry pie, "blueberry" jam, "dragonfly", she said; f(blueberry)', { tools: ["blueberry", "dragonfly"] }) +
+        record('envs: ["production","username"]'),
+    );
+    scrubFile(file, vault, opts);
+    const got = read().split("\n");
+    const nine = "*".repeat(9);
+    expect(JSON.parse(got[0]!)).toMatchObject({
+      type: "assistant",
+      message: { content: [{ content: `["${nine}","${nine}"]` }] },
+      toolUseResult: { stdout: `[\n  "${nine}",\n  "${nine}"\n]\n` },
+    });
+    expect(JSON.parse(got[1]!).message.content[0].content).toBe(`     1\t[\n     2\t  "${nine}",\n     3\t  "${nine}"\n     4\t]`);
+    expect(JSON.parse(got[2]!).message.content).toBe(`"${"*".repeat(10)}"`);
+    expect(got[3]).toBe(`["${nine}","${nine}"]`);
+    expect(got[4]).toBe(`log: ["${nine}","${nine}"]`);
+    expect(JSON.parse(got[5]!)).toMatchObject({
+      message: { content: 'a blueberry pie, "blueberry" jam, "dragonfly", she said; f(blueberry)' },
+      tools: ["blueberry", "dragonfly"],
+    });
+    expect(JSON.parse(got[6]!).message.content).toBe('envs: ["production","username"]');
+  });
+
   it("masks a word recorded with its key once it is read alone, over the whole file again", () => {
     writeFileSync(file, record("Wintergreen"));
     expect(scrubFile(file, vault, opts).secrets).toBe(0);

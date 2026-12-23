@@ -439,6 +439,8 @@ interface Span {
   end: number;
   /** all there is on its line: no key, no comment (a file that is just a password) */
   alone?: boolean;
+  /** a JSON string with no key: an array's element, or all there is */
+  listed?: boolean;
 }
 
 // An assignment: its key (group 1) and its value (group 2).
@@ -559,6 +561,12 @@ function assignmentValue(value: string, start: number, json = false): { spans: S
   return { spans: [{ start, end: start + v.length }] };
 }
 
+function followsColon(line: string, at: number): boolean {
+  let k = at - 1;
+  while (line[k] === " " || line[k] === "\t") k--;
+  return line[k] === ":";
+}
+
 // JSON strings and scalars of a line that are not keys. `only`: the line is
 // JSON and nothing else (strings, scalars after a key, brackets, separators).
 function jsonValues(line: string): { spans: Span[]; only: boolean } {
@@ -573,7 +581,8 @@ function jsonValues(line: string): { spans: Span[]; only: boolean } {
     found = true;
     const after = /^[ \t]*:[ \t]*/.exec(line.slice(end));
     if (!after) {
-      if (m[0].length > 2) spans.push({ start: m.index + 1, end: end - 1 });
+      // Right after a key's colon, it is that key's value.
+      if (m[0].length > 2) spans.push({ start: m.index + 1, end: end - 1, ...(followsColon(line, m.index) ? {} : { listed: true }) });
       continue;
     }
     // A bare scalar after the key: a number, true, a word.
@@ -689,7 +698,7 @@ function lineSpans(line: string, state: LineState): Span[] {
   if (grep && grep[0].length < line.length) {
     const rest = understood(line.slice(grep[0].length), state);
     return rest
-      ? rest.map((s) => ({ start: s.start + grep[0].length, end: s.end + grep[0].length }))
+      ? rest.map((s) => ({ ...s, start: s.start + grep[0].length, end: s.end + grep[0].length }))
       : body(grep[0].length).map((s) => ({ ...s, alone: true }));
   }
   const direct = understood(line, state);
@@ -698,7 +707,7 @@ function lineSpans(line: string, state: LineState): Span[] {
     const m = prefix.exec(line);
     if (!m || m[0].length >= line.length) continue;
     const rest = understood(line.slice(m[0].length), state);
-    if (rest) return rest.map((s) => ({ start: s.start + m[0].length, end: s.end + m[0].length }));
+    if (rest) return rest.map((s) => ({ ...s, start: s.start + m[0].length, end: s.end + m[0].length }));
   }
   // Not understood: masked whole, after what grep or cat -n put before it.
   return body(VISIBLE_PREFIX.exec(line)![0].length).map((s) => ({ ...s, alone: true }));
@@ -802,6 +811,9 @@ export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY
   return { spans: out, stop: text.length };
 }
 
+// What the vault keeps of where a value stood.
+const placeOf = (s: Span): Pick<SecretRecord, "alone" | "listed"> => ({ ...(s.alone ? { alone: true } : {}), ...(s.listed ? { listed: true } : {}) });
+
 // The values already masked in a sensitive file's text, by a rule or as known
 // ones: the vault notes whose they are, or one a rule found by its key
 // (`API_KEY=…`) would only be masked again next to such a key. Both what stands
@@ -827,7 +839,7 @@ function noteOrigin(text: string, vault: Vault, source: string, deadline: number
     });
     const items: SecretRecord[] = [...secrets].map((secret) => ({ secret, ruleId: SENSITIVE_RULE, source }));
     for (const s of sensitiveSpans(raw, deadline).spans)
-      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...(s.alone ? { alone: true } : {}) });
+      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...placeOf(s) });
     vault.noteSensitive(items.filter(({ secret }) => !secret.includes(PLACEHOLDER_PREFIX)));
   } catch {
     // It is masked here all the same.
@@ -851,7 +863,7 @@ export function maskSensitiveValues(text: string, vault: Vault, source: string, 
   const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
   if (spans.length === 0) return text.slice(0, stop) + tail;
   const placeholders = vault.recordSecrets(
-    spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...(s.alone ? { alone: true } : {}) })),
+    spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...placeOf(s) })),
   );
   const pieces: string[] = [];
   let at = 0;

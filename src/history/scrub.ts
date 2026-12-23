@@ -75,7 +75,8 @@ import { defaultVaultHome, type SecretRecord, type Vault } from "../vault/vault.
 // (`NODE_ENV=production`, a raw copy of the file), and in the record where
 // detection finds it: never as a key nor as a whole string value. One that
 // stood alone on a line of the file (a file that is just a password) is
-// masked in a record's texts too (see aloneScope and standsAlone).
+// masked in a record's texts too (see aloneScope and standsAlone), and one
+// that was a JSON string without a key where a text lists it so (see listedIn).
 //
 // The work is a sequence of small steps. The background process runs them
 // back to back; OpenCode's in-process fallback runs them in slices of a few
@@ -325,11 +326,11 @@ function* prefixHashes(buf: Buffer, a: number, b: number): Steps<[string, string
   return a <= b ? [first, second] : [second, first];
 }
 
-const vaultHashOf = (entries: ReadonlyArray<Pick<KnownValue, "placeholder" | "assignedOnly" | "alone">>, count: number): string =>
+const vaultHashOf = (entries: ReadonlyArray<Pick<KnownValue, "placeholder" | "assignedOnly" | "alone" | "listed">>, count: number): string =>
   hashOf(
     entries
       .slice(0, count)
-      .map((e) => (e.assignedOnly ? `${e.placeholder} assigned${e.alone ? ` ${e.alone}` : ""}` : e.placeholder))
+      .map((e) => (e.assignedOnly ? `${e.placeholder} assigned${e.alone ? ` ${e.alone}` : ""}${e.listed ? " listed" : ""}` : e.placeholder))
       .join("\n"),
   );
 
@@ -347,13 +348,24 @@ export interface KnownValue {
   assignedOnly?: boolean;
   /** with assignedOnly: it stood alone on a line of the file, and is masked in texts too (see standsAlone) */
   alone?: "text" | "line";
+  /** with assignedOnly: a JSON string without a key in the file, and is masked where a text holds it so (see listedIn) */
+  listed?: boolean;
 }
+
+// `production`, `true`, `username`: a word any list may hold.
+const isWord = (secret: string): boolean => /^[A-Za-z]+$/.test(secret);
 
 const knownValues = (vault: Vault): KnownValue[] =>
   vault.entries().map((e) => ({
     placeholder: e.placeholder,
     secret: e.secret,
-    ...(searchedEverywhere(e) ? {} : { assignedOnly: true, ...(e.alone ? { alone: aloneScope(e.secret) } : {}) }),
+    ...(searchedEverywhere(e)
+      ? {}
+      : {
+          assignedOnly: true,
+          ...(e.alone ? { alone: aloneScope(e.secret) } : {}),
+          ...(e.listed && !(isWord(e.secret) && aloneScope(e.secret) === "line") ? { listed: true } : {}),
+        }),
   }));
 
 // A dry run records nothing: what detection finds is kept in memory.
@@ -1427,7 +1439,7 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
   const { buf } = file;
   const size = buf.length;
   const needles = [...new Map(values.map((v) => [v.secret, v]))]
-    .map(([s, { assignedOnly, alone }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone }))
+    .map(([s, { assignedOnly, alone, listed }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone, listed }))
     .filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
   // How far past its start a match can run, in raw bytes (every byte \u-escaped).
@@ -1441,7 +1453,7 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences: Occurrence[] = [];
-    for (const { bytes: needle, assignedOnly, alone } of needles) {
+    for (const { bytes: needle, assignedOnly, alone, listed } of needles) {
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);
@@ -1449,7 +1461,7 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
         if (insidePlaceholder(buf, s, e) || !(yield* allows(lines, s, e))) continue;
         if (assignedOnly) {
           const line = yield* lines.at(s);
-          if (!assigned(buf, line, s, e) && !(alone && standsAlone(buf, line, s, e, alone))) continue;
+          if (!assigned(buf, line, s, e) && !(alone && standsAlone(buf, line, s, e, alone)) && !(listed && listedIn(buf, line, s, e))) continue;
         }
         occurrences.push({ start: s, end: e });
       }
@@ -1504,6 +1516,26 @@ function standsAlone(buf: Buffer, line: LineShape, start: number, end: number, s
   if (nl === -1 && lead > from) return false;
   return LINE_PREFIX.test(nl === -1 ? before : before.slice(nl + 2)) && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
 }
+
+// Is [start, end) a JSON string of its own in a text: an array's element
+// (`["blueberry","dragonfly"]`, one a line or not, after a line number or
+// not), or all there is on a line? In a record's own arrays (`"tools":["Read"]`)
+// it is the host's word, but for a line that is an array itself.
+function listedIn(buf: Buffer, line: LineShape, start: number, end: number): boolean {
+  const literal = literalAt(line, start, end);
+  const [from, to] = literal ?? [line.start, line.end];
+  if (literal) {
+    if (isKey(buf, to, line.end)) return false;
+    if (start === from && end === to) return /^\s*\[/.test(buf.toString("latin1", line.start, Math.min(line.end, line.start + 64)));
+  }
+  const lead = Math.max(from, start - PREFIX_REACH);
+  const before = `${lead > from ? "\0" : ""}${buf.toString("utf8", lead, start)}`;
+  const tail = Math.min(to, end + PREFIX_REACH);
+  const after = `${buf.toString("utf8", end, tail)}${tail < to ? "\0" : ""}`;
+  return LISTED_BEFORE.test(before) && LISTED_AFTER.test(after);
+}
+const LISTED_BEFORE = /(?:^|[[,\n]|\\n)(?:[ \t\r]|\\[rt])*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|))?(?:[ \t]|\\t)*\\*"$/;
+const LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
 
 // Is the complete string literal closing at `close` a key (a `:` follows)?
 function isKey(buf: Buffer, close: number, lineEnd: number): boolean {

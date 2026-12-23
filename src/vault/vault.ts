@@ -22,6 +22,8 @@ export interface VaultEntry {
   restored?: boolean;
   /** it stood alone on a line of a sensitive file, without a key */
   alone?: boolean;
+  /** a sensitive file holds it as an element of a JSON array, or as all of its JSON */
+  listed?: boolean;
   /** a sensitive file holds it, though a rule named it (`ruleId`) first */
   sensitive?: boolean;
 }
@@ -50,6 +52,8 @@ export interface SecretRecord {
   source: string;
   /** see VaultEntry.alone */
   alone?: boolean;
+  /** see VaultEntry.listed */
+  listed?: boolean;
 }
 
 export function defaultVaultHome(): string {
@@ -225,7 +229,7 @@ export class Vault {
       const salt = this.salt();
       const { file, corrupt, legacy } = this.read();
       let dirty = Boolean(legacy);
-      const placeholders = items.map(({ secret, ruleId, source, alone }) => {
+      const placeholders = items.map(({ secret, ruleId, source, alone, listed }) => {
         // Collision handling: lengthen the placeholder until it's free or ours.
         let placeholder = "";
         for (const hexLen of [12, 16]) {
@@ -243,12 +247,23 @@ export class Vault {
             entry.alone = true;
             dirty = true;
           }
+          if (listed && entry.listed !== true) {
+            entry.listed = true;
+            dirty = true;
+          }
           if (ruleId === SENSITIVE_RULE && !ofSensitiveFile(entry)) {
             entry.sensitive = true;
             dirty = true;
           }
         } else {
-          file.entries[placeholder] = { secret, ruleId, firstSeen: new Date().toISOString(), sources: [source], ...(alone ? { alone: true } : {}) };
+          file.entries[placeholder] = {
+            secret,
+            ruleId,
+            firstSeen: new Date().toISOString(),
+            sources: [source],
+            ...(alone ? { alone: true } : {}),
+            ...(listed ? { listed: true } : {}),
+          };
           dirty = true;
         }
         return placeholder;
@@ -287,13 +302,14 @@ export class Vault {
   }
 
   /** Every recorded value with its rule and what is known of it (see VaultEntry), from ONE read and without the lock. */
-  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean; alone: boolean; sensitive: boolean }> {
+  entries(): Array<{ placeholder: string; secret: string; ruleId: string; restored: boolean; alone: boolean; listed: boolean; sensitive: boolean }> {
     return Object.entries(this.read().file.entries).map(([placeholder, e]) => ({
       placeholder,
       secret: e.secret,
       ruleId: e.ruleId,
       restored: e.restored === true,
       alone: e.alone === true,
+      listed: e.listed === true,
       sensitive: ofSensitiveFile(e),
     }));
   }
@@ -324,9 +340,9 @@ export class Vault {
   noteSensitive(items: SecretRecord[]): void {
     if (items.length === 0) return;
     const known = new Map(Object.values(this.read().file.entries).map((e) => [e.secret, e]));
-    const news = items.filter(({ secret, alone }) => {
+    const news = items.filter(({ secret, alone, listed }) => {
       const entry = known.get(secret);
-      return !entry || !ofSensitiveFile(entry) || (alone && entry.alone !== true);
+      return !entry || !ofSensitiveFile(entry) || (alone && entry.alone !== true) || (listed && entry.listed !== true);
     });
     // Not the override of a vault that masks with markers when it cannot write: nothing is masked here.
     Vault.prototype.recordSecrets.call(this, news);
