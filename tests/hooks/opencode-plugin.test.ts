@@ -579,6 +579,18 @@ describe("OpenCode 2 events", () => {
     expect((event.messages[2]!.content[0] as any).result.value).toBe("ran 48291 checks");
   });
 
+  it("leaves a number the model wrote itself in another call, though a write put the same one back", async () => {
+    const vault = new Vault();
+    const timeout = vault.recordSecret("120000", "sensitive-file", "test");
+    const input = { path: "settings.txt", content: `TIMEOUT=${timeout}` };
+    await registered["execute.before"]!({ tool: "write", sessionID: "v2r", id: "toolu_1", input });
+    expect(input.content).toBe("TIMEOUT=120000");
+    const other = contextEvent("v2r", { command: "npm test -- --timeout 120000" }, "ok");
+    (other.messages[1]!.content[1] as any).id = "toolu_2";
+    await registered.context!(other);
+    expect((other.messages[1]!.content[1] as any).input).toEqual({ command: "npm test -- --timeout 120000" });
+  });
+
   it("gives a completed call's result back its placeholders, for a number too", async () => {
     const { input, placeholder } = await failedPatch(registered, "v2z");
     const result = shellResult(`applied:\n-RECOVERY_CODE=${CODE}\n+x`);

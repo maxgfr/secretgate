@@ -24,7 +24,6 @@ import {
   maskSensitiveValues,
   mergeKnown,
   redactReason,
-  restoredNumbers,
 } from "../redact.js";
 import { accessViolation, filterSearchOutput, promptScopeViolations } from "../scope.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
@@ -392,7 +391,6 @@ const SecretgatePlugin = {
       if (off) return;
       // One config, vault and budget per call.
       let redact: ((s: string) => string) | undefined;
-      let numbers: KnownValue[] = [];
       for (const message of messages) {
         for (const part of Array.isArray(message?.content) ? (message.content as any[]) : []) {
           const tool = part?.type === "tool-call" || part?.type === "tool-result";
@@ -407,16 +405,9 @@ const SecretgatePlugin = {
               // Values masked before (a file a write restored them into, inlined by an @mention): their placeholders first.
               const known = knownSensitiveValues(vault, allowlist);
               const until = performance.now() + SCAN_DEADLINE_MS / 4;
-              numbers = restoredNumbers(vault);
               const rules = eventRedactor(vault, "opencode:history", allowlist);
               redact = remembered(allowlist, known.length > 0 ? (s: string) => rules(maskKnownValues(s, known, until)) : rules);
             }
-            if (part.type === "tool-call" && numbers.length > 0)
-              mutateStringsInPlace(
-                part,
-                (s) => s,
-                (key, value) => (CALL_ID_KEYS.has(key) ? value : maskKnownValues(value, numbers)),
-              );
             const clean = redact;
             mutateStringsInPlace(part, clean, tool ? (key, value) => (CALL_ID_KEYS.has(key) && part[key] === value ? value : clean(value)) : undefined);
           } catch {
