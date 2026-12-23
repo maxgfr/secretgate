@@ -25,10 +25,10 @@ import {
   mergeKnown,
   redactReason,
   restoredNumbers,
-  restorePlaceholders,
 } from "../redact.js";
 import { accessViolation, filterSearchOutput, promptScopeViolations } from "../scope.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
+import { restoreArguments, WrittenCalls } from "./written-calls.js";
 
 // OpenCode 2 plugin — bundled standalone as scripts/secretgate-opencode.mjs and
 // installed into <config>/plugins/secretgate.js (<config> = $OPENCODE_CONFIG_DIR,
@@ -207,10 +207,7 @@ function redactionMemo() {
   };
 }
 
-// Calls whose arguments are remembered as the model wrote them, and how much text of them.
-const WRITTEN_CALLS_MAX = 4096;
-const WRITTEN_CHARS_MAX = 16 * 1024 * 1024;
-// A tool call's own keys in the history: never a value.
+// A tool call's own keys in the history: never a value, even when one is the same word.
 const CALL_ID_KEYS = new Set(["type", "id", "name", "toolCallId", "toolName"]);
 
 const WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
@@ -349,29 +346,13 @@ const SecretgatePlugin = {
       }
     };
 
-    // The arguments of a call as the model wrote them, by the call's id: each
-    // string a restore changed, or left, and what it was. Bounded by calls and by text.
-    const written = new Map<string, { strings: Map<string, string>; size: number }>();
-    let writtenSize = 0;
-    const rememberWritten = (id: unknown, strings: Map<string, string>): void => {
-      if (typeof id !== "string" || !id || ![...strings].some(([now, before]) => now !== before)) return;
-      let size = 0;
-      for (const [now, before] of strings) size += now.length + before.length;
-      writtenSize += size - (written.get(id)?.size ?? 0);
-      written.delete(id);
-      written.set(id, { strings, size });
-      for (const [oldest, { size: freed }] of written) {
-        if (written.size <= WRITTEN_CALLS_MAX && writtenSize <= WRITTEN_CHARS_MAX) break;
-        written.delete(oldest);
-        writtenSize -= freed;
-      }
-    };
+    // Where the model wrote placeholders in the arguments of each call.
+    const written = new WrittenCalls();
 
     // Earlier versions of OpenCode 2 keep rewritten args in tool history,
-    // including failed calls: a call this process restored gets back the very
-    // strings the model wrote, whatever their values look like, and while
-    // paused too (as a failed call's error does, see redactError). For any
-    // other call (OpenCode was started again), the vault tells.
+    // including failed calls: a call that was restored gets its placeholders
+    // back where the model wrote them, whatever their values look like, and
+    // while paused too (as a failed call's error does, see redactError).
     // Redact that history immediately before it is sent to the model: for a
     // turn (`context`), and for the requests OpenCode makes of the same
     // history by itself (a compaction's summary, a title). The
@@ -382,12 +363,21 @@ const SecretgatePlugin = {
     // Never throws: what cannot be scanned is withheld part by part.
     const redactHistory = async (event: any): Promise<void> => {
       const messages: Array<{ role?: unknown; content?: unknown }> = Array.isArray(event?.messages) ? event.messages : [];
+      // One read of the vault; none that can be read tells nothing against a call.
+      let lookup: ((placeholder: string) => string | undefined) | undefined;
+      const secretOf = (placeholder: string): string | undefined => {
+        try {
+          lookup ??= new Vault().lookup();
+        } catch {
+          lookup = () => undefined;
+        }
+        return lookup(placeholder);
+      };
       for (const message of messages) {
         for (const part of Array.isArray(message?.content) ? (message.content as any[]) : []) {
-          const strings = part?.type === "tool-call" ? written.get(String(part.id ?? part.toolCallId))?.strings : undefined;
-          if (!strings) continue;
+          if (part?.type !== "tool-call") continue;
           try {
-            mutateStringsInPlace(part, (s) => strings.get(s) ?? s);
+            written.giveBack(part.id ?? part.toolCallId, part.input ?? part.args, secretOf);
           } catch {
             // Not writable in place: withheld below.
           }
@@ -427,7 +417,8 @@ const SecretgatePlugin = {
                 (s) => s,
                 (key, value) => (CALL_ID_KEYS.has(key) ? value : maskKnownValues(value, numbers)),
               );
-            mutateStringsInPlace(part, redact);
+            const clean = redact;
+            mutateStringsInPlace(part, clean, tool ? (key, value) => (CALL_ID_KEYS.has(key) && part[key] === value ? value : clean(value)) : undefined);
           } catch {
             // The conversation goes on without what could not be scanned.
             try {
@@ -819,15 +810,9 @@ const SecretgatePlugin = {
           const place = isPatchTool(tool) ? patchLines : undefined;
           const lookup = vault.lookup();
           const call: WritingCall = { tool, input: args, cwd, shell };
-          const strings = new Map<string, string>();
-          mutateStringsInPlace(args, (s) => {
-            const { text } = restorePlaceholders(s, vault, used, place, keptIn(s, call, vault));
-            // Two strings that became one: the one with placeholders.
-            if (text !== s || !strings.has(text)) strings.set(text, s);
-            return text;
-          });
+          const places = restoreArguments(args, vault, used, (text) => keptIn(text, call, vault), place);
           rememberRestored(event, lookup, used);
-          if (used.size > 0) rememberWritten(event?.id ?? event?.callID ?? event?.callId, strings);
+          written.remember(event?.id ?? event?.callID ?? event?.callId, places);
           // The values are on disk now: later results are looked through for them.
           vault.markRestored(used);
         } catch (error) {

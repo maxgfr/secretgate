@@ -513,6 +513,30 @@ describe("OpenCode 2 events", () => {
     expect(input.patchText).toBe(patchText);
   });
 
+  it("gives a call's placeholders back where the model wrote them only: not in the tool's name, nor where it wrote the same itself", async () => {
+    const vault = new Vault();
+    const mode = vault.recordSecret("write", "sensitive-file", "test");
+    const target = vault.recordSecret("deploy_v2", "sensitive-file", "test");
+    const key = vault.recordSecret(FAKE.privateKey, "private-key", "test");
+    const inner = vault.recordSecret(`{"mode":"${mode}"}`, "sensitive-file", "test");
+    for (const [name, asked] of [
+      ["write", { path: "mode.txt", content: mode }],
+      ["write", { path: "write", content: `write ${mode} (write)\n${target}${mode}\n`, edits: [{ from: "write", to: [mode, "write"] }] }],
+      ["write", { path: "a.json", content: `${inner}${inner}\n${key}\n${key}` }],
+      ["patch", { patchText: `*** Begin Patch\n*** Add File: write\n+${key}\n+write ${mode}\n*** End Patch` }],
+      ["deploy_v2", { path: "notes.txt" }],
+    ] as const) {
+      const input = structuredClone(asked) as Record<string, unknown>;
+      await registered["execute.before"]!({ tool: name, sessionID: "v2p", id: "toolu_1", input });
+      if (name !== "deploy_v2") expect(input, name).not.toEqual(asked);
+      const event = contextEvent("v2p", input, "done");
+      const call: any = event.messages[1]!.content[1];
+      call.name = name;
+      await registered.context!(event);
+      expect(call).toEqual({ type: "tool-call", id: "toolu_1", name, input: asked, providerExecuted: false });
+    }
+  });
+
   it("knows a number a write put back once OpenCode was started again", async () => {
     const { input, patchText } = await failedPatch(registered, "v2y");
     const again = await openCodeHooks(home);

@@ -223,13 +223,21 @@ export interface RestoreResult {
 // bounded, so a vault that loops on itself cannot hang a hook).
 const MAX_NESTING = 4;
 
+/** A placeholder's value in a restored text. */
+export interface RestoredSpan {
+  start: number;
+  end: number;
+  placeholder: string;
+}
+
 /** A part of a text: where it starts, where it ends. */
 export type TextRange = readonly [start: number, end: number];
 
 /**
  * `used`: collects every placeholder that was replaced. `place`: what a value
  * becomes where it goes (`text` is the text it goes into, `at` its offset).
- * `kept`: whole lines, in order, whose placeholders stay.
+ * `kept`: whole lines, in order, whose placeholders stay. `spans`: given, what
+ * was replaced and where the values are in the text returned, in order.
  */
 export function restorePlaceholders(
   text: string,
@@ -237,20 +245,28 @@ export function restorePlaceholders(
   used?: Set<string>,
   place: (text: string, at: number, value: string) => string = (_text, _at, value) => value,
   kept: readonly TextRange[] = [],
+  spans?: RestoredSpan[],
 ): RestoreResult {
   if (!text.includes(PLACEHOLDER_PREFIX)) return { text, restored: 0 };
   if (kept.length > 0) {
     let restored = 0;
     let done = 0;
+    let length = 0;
     const parts: string[] = [];
+    const add = (part: string): void => {
+      parts.push(part);
+      length += part.length;
+    };
     const restore = (to: number): void => {
-      const part = restorePlaceholders(text.slice(done, to), vault, used, place);
+      const found: RestoredSpan[] | undefined = spans && [];
+      const part = restorePlaceholders(text.slice(done, to), vault, used, place, [], found);
       restored += part.restored;
-      parts.push(part.text);
+      for (const s of found ?? []) spans!.push({ ...s, start: s.start + length, end: s.end + length });
+      add(part.text);
     };
     for (const [start, end] of kept) {
       restore(start);
-      parts.push(text.slice(start, end));
+      add(text.slice(start, end));
       done = end;
     }
     restore(text.length);
@@ -262,6 +278,7 @@ export function restorePlaceholders(
   for (let depth = 0; depth < MAX_NESTING; depth++) {
     const before = restored;
     const from = out;
+    const edits: Edit[] = [];
     out = out.replace(PLACEHOLDER_RE, (match, at: number) => {
       const hex = match.slice(PLACEHOLDER_PREFIX.length);
       for (const len of PLACEHOLDER_LENGTHS) {
@@ -271,13 +288,45 @@ export function restorePlaceholders(
         if (secret === undefined) continue;
         restored++;
         used?.add(placeholder);
-        return place(from, at, secret) + hex.slice(len);
+        const value = place(from, at, secret);
+        if (spans) edits.push({ start: at, end: at + placeholder.length, placeholder, size: value.length });
+        return value + hex.slice(len);
       }
       return match;
     });
+    if (spans) follow(spans, edits);
     if (restored === before || !out.includes(PLACEHOLDER_PREFIX)) break;
   }
   return { text: out, restored };
+}
+
+interface Edit extends RestoredSpan {
+  /** the length of what took its place */
+  size: number;
+}
+
+// Where these spans are once a text's edits (in order, as the spans are) are
+// made, and the edits' own: one inside a span is a part of its value.
+function follow(spans: RestoredSpan[], edits: readonly Edit[]): void {
+  let shift = 0;
+  let n = 0;
+  const out: RestoredSpan[] = [];
+  const pass = (to: number): void => {
+    for (; n < edits.length && edits[n]!.start < to; n++) {
+      const { start, end, placeholder, size } = edits[n]!;
+      out.push({ start: start + shift, end: start + shift + size, placeholder });
+      shift += size - (end - start);
+    }
+  };
+  for (const s of spans) {
+    pass(s.start);
+    const start = s.start + shift;
+    for (; n < edits.length && edits[n]!.start < s.end; n++) shift += edits[n]!.size - (edits[n]!.end - edits[n]!.start);
+    out.push({ ...s, start, end: s.end + shift });
+  }
+  pass(Number.POSITIVE_INFINITY);
+  spans.length = 0;
+  for (const s of out) spans.push(s);
 }
 
 // ── Long text, in windows ────────────────────────────────────────────────────
