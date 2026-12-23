@@ -304,6 +304,44 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
     expect(out()).toMatch(/^password="(SECRETGATE_[0-9a-f]{12,16})"\nretry \1\n$/);
   });
 
+  // Each piece is read with the end of what is out, and a call to the vault locks it and opens it again.
+  it.each(["rules", "sensitive"] as const)("tells the vault of a value once, not again with every piece that comes after it (%s)", (mode) => {
+    let told = 0;
+    let opened = 0;
+    class Counting extends Vault {
+      override recordSecrets(items: Parameters<Vault["recordSecrets"]>[0]): string[] {
+        told += items.length;
+        return super.recordSecrets(items);
+      }
+      override noteSensitive(items: Parameters<Vault["noteSensitive"]>[0]): void {
+        told += items.length;
+        super.noteSensitive(items);
+      }
+      override lookup(): (placeholder: string) => string | undefined {
+        opened++;
+        return super.lookup();
+      }
+    }
+    const { m, out } = masker(mode, new Counting());
+    // Too short a value to be looked for by itself.
+    const line = `postgres://app:${"ab" + "c9"}@db.local/test\n`;
+    for (let n = 0; n < 3; n++) {
+      m.push(line);
+      m.flush(true);
+    }
+    [told, opened] = [0, 0];
+    for (let n = 0; n < 5; n++) {
+      m.push(line);
+      m.flush(true);
+      m.push("\n");
+      m.flush(true);
+    }
+    m.end();
+    expect({ told, opened }).toEqual({ told: 0, opened: 0 });
+    expect(out()).not.toContain("ab" + "c9");
+    expect(out().match(PLACEHOLDER)).toHaveLength(8);
+  });
+
   // Read without its name, a value that ends on `=` passes for a name with no value.
   it("masks an assignment of a sensitive file cut from its value, however long the pause", () => {
     const value = Buffer.from("abcd1").toString("base64");

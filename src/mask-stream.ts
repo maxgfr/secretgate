@@ -26,7 +26,7 @@ import {
   WINDOW_OVERLAP,
 } from "./redact.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
-import { SENSITIVE_RULE, Vault } from "./vault/vault.js";
+import { SENSITIVE_RULE, type SecretRecord, Vault } from "./vault/vault.js";
 
 // `secretgate mask-stream`: a command's output, masked as it is printed. The
 // Bash PreToolUse hook routes a call's stdout and stderr through it, in the
@@ -138,6 +138,68 @@ export class MarkerFallbackVault extends Vault {
   }
 }
 
+// The vault as the masking of one output sees it. Every call to a vault locks
+// it and opens it again, and what is out already is read again with each piece
+// that comes: what this output recorded once is not sent there again.
+class RecordedOnce extends Vault {
+  private readonly vault: Vault;
+  private readonly placeholders = new Map<string, string>();
+  private readonly values = new Map<string, string>();
+  /** What the vault was told of a value besides its first rule (see marksOf). */
+  private readonly marks = new Map<string, number>();
+
+  constructor(vault: Vault) {
+    super();
+    this.vault = vault;
+  }
+
+  override recordSecrets(items: SecretRecord[]): string[] {
+    if (this.placeholders.size + items.length > LEARNED_MAX) this.forget();
+    const news = items.filter((item) => !this.placeholders.has(item.secret) || this.isNews(item));
+    const given = new Map<string, string>();
+    if (news.length > 0) {
+      for (const [i, placeholder] of this.vault.recordSecrets(news).entries()) {
+        const item = news[i]!;
+        given.set(item.secret, placeholder);
+        // Not in the vault: the next copy may be.
+        if (placeholder === UNRESTORABLE_MARKER) continue;
+        this.placeholders.set(item.secret, placeholder);
+        this.values.set(placeholder, item.secret);
+        this.mark(item);
+      }
+    }
+    return items.map(({ secret }) => given.get(secret) ?? this.placeholders.get(secret)!);
+  }
+
+  override noteSensitive(items: SecretRecord[]): void {
+    if (this.marks.size + items.length > LEARNED_MAX) this.forget();
+    const news = items.filter((item) => this.isNews(item));
+    if (news.length === 0) return;
+    this.vault.noteSensitive(news);
+    for (const item of news) this.mark(item);
+  }
+
+  override lookup(): (placeholder: string) => string | undefined {
+    let inVault: ReturnType<Vault["lookup"]> | undefined;
+    return (placeholder) => this.values.get(placeholder) ?? (inVault ??= this.vault.lookup())(placeholder);
+  }
+
+  private isNews(item: SecretRecord): boolean {
+    return (marksOf(item) & ~(this.marks.get(item.secret) ?? 0)) !== 0;
+  }
+
+  private mark(item: SecretRecord): void {
+    this.marks.set(item.secret, (this.marks.get(item.secret) ?? 0) | marksOf(item));
+  }
+
+  private forget(): void {
+    this.placeholders.clear();
+    this.values.clear();
+    this.marks.clear();
+  }
+}
+const marksOf = ({ ruleId, alone, listed }: SecretRecord): number => (ruleId === SENSITIVE_RULE ? 1 : 0) | (alone ? 2 : 0) | (listed ? 4 : 0);
+
 /** What follows an output in which a value had to become the marker: nobody would know otherwise. */
 export const MARKER_NOTICE = `[secretgate: its vault could not store some values, so they are masked as ${UNRESTORABLE_MARKER}: such a value cannot be restored, and a file written with it needs the real value put back by hand]`;
 
@@ -156,10 +218,14 @@ export class StreamMasker {
   private heldAt: number | undefined;
   private readonly known = new Map<string, string>();
   private readonly learned = new Map<string, Finding>();
+  /** Values told by what came after them, once they were out: each is recorded once. */
+  private readonly late = new Set<string>();
+  private readonly vault: Vault;
   private readonly opts: StreamMaskerOptions;
 
   constructor(opts: StreamMaskerOptions) {
     this.opts = opts;
+    this.vault = new RecordedOnce(opts.vault);
   }
 
   /** Raw output in. Writes what is safe to write now. */
@@ -293,7 +359,8 @@ export class StreamMasker {
   // fixed marker: no placeholder stands for a part of a value. `end`: what a
   // value cut at the end of `raw` may go on with (see `ending`), not written.
   private mask(raw: string, end: string): string {
-    const { vault, allowlist, source, mode } = this.opts;
+    const { vault } = this;
+    const { allowlist, source, mode } = this.opts;
     const deadline = performance.now() + ROUND_DEADLINE_MS;
     const at = this.context.length;
     const text = this.context + this.maskKnown(raw);
@@ -340,14 +407,17 @@ export class StreamMasker {
   // text[at…] with these findings, and the copies of every value found so far,
   // replaced. `again`: what is before `at` is masked already.
   private replace(text: string, at: number, findings: readonly Finding[], again = false): string {
-    const { vault, source } = this.opts;
+    const { vault } = this;
+    const { source } = this.opts;
     const merged = mergeSpans(text, findings);
     const kept: Finding[] = [];
     for (const f of expandCopies(text, merged, [...merged, ...this.learned.values()])) {
       if (f.end > at && (f.start >= at || !nothingLeft(text.slice(at, f.end)))) kept.push(f);
       // Out already, whole or in part, and told by what came after: its copies to come are masked.
       const partial = (f.start === 0 && this.contextCut) || f.secret.includes(UNRESTORABLE_MARKER) || f.secret.includes(PLACEHOLDER_PREFIX);
-      if (f.start >= at || again || partial || this.learned.has(f.secret)) continue;
+      if (f.start >= at || again || partial || this.learned.has(f.secret) || this.late.has(f.secret)) continue;
+      if (this.late.size >= LEARNED_MAX) this.late.clear();
+      this.late.add(f.secret);
       const records = [{ secret: f.secret, ruleId: f.ruleId, source }];
       if (this.opts.mode === "sensitive") records.push({ secret: f.secret, ruleId: SENSITIVE_RULE, source });
       this.learn(f, vault.recordSecrets(records)[0]!);
