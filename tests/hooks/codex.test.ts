@@ -340,7 +340,8 @@ describe("Codex PreToolUse", () => {
     it.skipIf(process.platform === "win32")("is never read, and keeps a placeholder Codex could quote", async () => {
       const fifo = join(home, "pipe");
       execFileSync("mkfifo", [fifo]);
-      for (const path of ["/dev/zero", "/dev/random", fifo]) {
+      // Never an endless device (/dev/zero) here: code that reads it fills the memory of the machine before the test fails.
+      for (const path of ["/dev/null", fifo]) {
         const from = performance.now();
         expect(await refused(path, `-TOKEN=${placeholder}`), path).toBe(true);
         expect(await refused(path, "-one", `+TOKEN=${placeholder}`), path).toBe(false);
