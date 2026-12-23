@@ -9,7 +9,7 @@ import { AUTO_PASS_FLAG, historyScrubDisabled, OPENCODE_LOG_SETTLE_FLAG, scrubHi
 import { isPatchTool, patchLines } from "../hooks/patch.js";
 import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
-import { extractToolCall } from "../hooks/tool-call.js";
+import { extractToolCall, shellPatchPaths } from "../hooks/tool-call.js";
 import { isSensitiveCopy, trackSensitiveCopies } from "../hooks/tool-decisions.js";
 import { MarkerFallbackVault } from "../mask-stream.js";
 import { applyPromptDirective, promptDirective } from "../prompt-directive.js";
@@ -105,6 +105,7 @@ function writesHostLoaded(tool: string, args: Record<string, any>, project: stri
         ? analyzeShell(call.command, { cwd })
             .refs.filter((r) => r.kind === "write")
             .map((r) => r.path)
+            .concat(shellPatchPaths(call.command))
         : call.paths;
     return paths.some((p) => hostLoadedFile(p, cwd));
   } catch {

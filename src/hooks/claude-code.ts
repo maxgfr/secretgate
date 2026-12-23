@@ -46,7 +46,7 @@ import { isWrapped, maskerCommand, maskerInvocation, WRAPPER_COMMANDS, wrapBashC
 import { wrapperMayBeRefused } from "./permission-rules.js";
 import { firstInSession, isSensitiveCopy, saveTaskDecision, saveToolDecision, takeToolDecision, taskDecision, trackSensitiveCopies } from "./tool-decisions.js";
 import { keepsRunning } from "./long-running.js";
-import { type NormalizedToolCall, extractToolCall } from "./tool-call.js";
+import { type NormalizedToolCall, extractToolCall, shellPatchPaths } from "./tool-call.js";
 import { analyzeShell } from "../shell-paths.js";
 import { COMMAND_MAX, printsGuarded } from "../skill-shell.js";
 import { mapStrings } from "./walk.js";
@@ -1177,7 +1177,8 @@ function hostLoadedTargets(input: Record<string, any>, cfg: Pick<SecretgateConfi
     if (typeof command !== "string" && !Array.isArray(command)) return [];
     paths = analyzeShell(command, { cwd })
       .refs.filter((r) => r.kind === "write")
-      .map((r) => r.path);
+      .map((r) => r.path)
+      .concat(shellPatchPaths(command));
   } else if (RESTORE_TOOLS.has(toolName)) paths = extractToolCall(String(input.tool_name ?? ""), input.tool_input).paths;
   else return [];
   return paths.filter((p) => hostLoadedFile(p, cwd));

@@ -110,6 +110,15 @@ describe("execute.before — decide + restore (never refuse)", () => {
     expect(input.patchText).toBe(`*** Begin Patch\n*** Add File: copy.txt\n+${FAKE.privateKey.replaceAll("\n", "\n+")}\n*** End Patch`);
   });
 
+  it("keeps the placeholders of a patch for AGENTS.md, a space before its header or not", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    for (const header of ["*** Add File: AGENTS.md", " *** Add File: AGENTS.md", "*** Add File:  AGENTS.md"]) {
+      const input = { patchText: `*** Begin Patch\n${header}\n+TOKEN=${placeholder}\n*** End Patch` };
+      await runBefore("apply_patch", input);
+      expect(input.patchText, header).toContain(placeholder);
+    }
+  });
+
   it("allows a configured sensitive path while still redacting its output", async () => {
     writeFileSync(join(home, "allowlist.json"), JSON.stringify({ paths: [".env"] }));
     await expect(runBefore("read", { path: join(home, ".env") })).resolves.toBeUndefined();

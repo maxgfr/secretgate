@@ -1,3 +1,5 @@
+import { parsePatch, trim } from "./codex-patch.js";
+
 // One view of a tool call for every host. Claude Code, Codex and OpenCode name
 // their tools and arguments differently (`file_path` vs `filePath`, `Bash` vs
 // `exec_command {cmd}` vs `shell {command: [...]}`, a patch in `command` vs
@@ -33,11 +35,25 @@ const SEARCH_GREP = new Set(["grep", "search", "search_files", "codesearch"]);
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 
-/** Paths a Codex/OpenCode patch touches (`*** Add File:`, `*** Move to:`…). */
+/**
+ * Paths a Codex/OpenCode patch touches (`*** Add File:`, `*** Move to:`…), as
+ * the parser of the patch check reads them (codex-patch.ts), so that both name
+ * the same files. OpenCode also takes off the spaces around a path. Text that
+ * parser refuses (a here-document only OpenCode takes, a shell's `apply_patch
+ * <<EOF`) is read loosely: every line that may be a header is one.
+ */
 export function patchPaths(patch: string): string[] {
-  const out: string[] = [];
-  for (const m of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): *(.+?) *$/gm)) out.push(m[1]!);
-  return out;
+  const files = parsePatch(patch)?.files;
+  const named = files
+    ? files.flatMap((f) => [f.path, ...(f.moveTo === undefined ? [] : [f.moveTo])])
+    : patch.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []);
+  return [...new Set(named.flatMap((path) => (files ? [path, trim(path.trim())] : [trim(path.trim())])))].filter((path) => path !== "");
+}
+
+/** The paths of a patch a shell command hands to `apply_patch`: Codex applies it itself, wherever it stands in the command. */
+export function shellPatchPaths(command: string | readonly string[]): string[] {
+  const text = typeof command === "string" ? command : command.map(String).join("\n");
+  return /\bapply_?patch\b/.test(text) ? patchPaths(text) : [];
 }
 
 function filePaths(input: Record<string, any>): string[] {
@@ -73,13 +89,9 @@ function filePaths(input: Record<string, any>): string[] {
   return [...new Set(out)];
 }
 
-function patchText(input: Record<string, any>): string | undefined {
-  for (const key of ["patchText", "patch", "input", "command", "diff"]) {
-    const v = input[key];
-    if (typeof v === "string" && v.includes("*** ")) return v;
-  }
-  return undefined;
-}
+// Every argument that may hold the patch: which one the host reads is its own choice.
+const patchTexts = (input: Record<string, any>): string[] =>
+  ["patchText", "patch", "input", "command", "diff"].map((key) => input[key]).filter((v): v is string => typeof v === "string" && v.includes("*** "));
 
 export function extractToolCall(toolName: string, toolInput: unknown): NormalizedToolCall {
   // `functions.exec_command` (Codex namespaces), `mcp__fs__read_file` (MCP).
@@ -96,8 +108,8 @@ export function extractToolCall(toolName: string, toolInput: unknown): Normalize
   const input = (toolInput && typeof toolInput === "object" ? toolInput : {}) as Record<string, any>;
 
   if (PATCH.has(name)) {
-    const patch = patchText(input);
-    return { kind: "patch", paths: patch ? patchPaths(patch) : filePaths(input) };
+    const patches = patchTexts(input);
+    return { kind: "patch", paths: patches.length > 0 ? patches.flatMap(patchPaths) : filePaths(input) };
   }
   if (SHELL.has(name)) {
     const cmd = input.cmd ?? input.command;

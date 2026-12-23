@@ -40,4 +40,26 @@ describe("extractToolCall — one shape for every host", () => {
   it("patchPaths ignores anything that is not a file header", () => {
     expect(patchPaths("+*** Add File: nope\n*** Add File: yes.txt")).toEqual(["yes.txt"]);
   });
+
+  it("patchPaths names the files the patch check names, however the headers are spaced", () => {
+    const patch = (...lines: string[]) => ["*** Begin Patch", ...lines, "*** End Patch"].join("\n");
+    expect(patchPaths(patch(" *** Add File: AGENTS.md", "+x"))).toEqual(["AGENTS.md"]);
+    expect(patchPaths(patch("*** Add File: a.md", "+x", "\t*** Delete File: b.md", "*** Update File: c.md ", "*** Move to: d.md", "@@", "-x"))).toEqual([
+      "a.md",
+      "b.md",
+      "c.md",
+      "d.md",
+    ]);
+    // In an update, a line that starts with a space is a line of the file.
+    expect(patchPaths(patch("*** Update File: guide.md", "@@", " *** Add File: example.md", "-x", "+y"))).toEqual(["guide.md"]);
+    // OpenCode takes off the spaces before a path, Codex keeps them.
+    expect(patchPaths(patch("*** Add File:   AGENTS.md", "+x"))).toEqual(["  AGENTS.md", "AGENTS.md"]);
+    // Only OpenCode takes this one.
+    expect(patchPaths(`cat <<PATCH\n${patch("  *** Add File: AGENTS.md", "+x")}\nPATCH`)).toEqual(["AGENTS.md"]);
+  });
+
+  it("a patch is looked for in every argument that may hold it", () => {
+    const patch = (file: string) => `*** Begin Patch\n*** Add File: ${file}\n+x\n*** End Patch`;
+    expect(extractToolCall("apply_patch", { patch: patch("a.md"), input: patch("AGENTS.md") }).paths).toEqual(["a.md", "AGENTS.md"]);
+  });
 });

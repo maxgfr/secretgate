@@ -111,6 +111,23 @@ describe("Codex PreToolUse", () => {
     ]);
   });
 
+  // It loads AGENTS.md into every session, and reads a header without the spaces before it.
+  it("keeps the placeholders of a patch for AGENTS.md, a space before its header or not", async () => {
+    const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
+    const patch = (header: string) => `*** Begin Patch\n${header}\n+TOKEN=${placeholder}\n*** End Patch`;
+    for (const header of ["*** Add File: AGENTS.md", " *** Add File: AGENTS.md"])
+      expect(await handleCodex("pre-tool-use", pre("apply_patch", { command: patch(header) })), header).toEqual({ stdout: "", exit: 0 });
+    // The same through its shell, which it applies itself.
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true, maskBashOutput: false }));
+    for (const file of ["AGENTS.md", "notes.txt"]) {
+      const { stdout } = await handleCodex(
+        "pre-tool-use",
+        pre("exec_command", { cmd: `cd docs && apply_patch <<'EOF'\n${patch(`*** Add File: ${file}`)}\nEOF` }),
+      );
+      expect(stdout.includes(FAKE.githubPat), file).toBe(file === "notes.txt");
+    }
+  });
+
   // Codex answers a patch that does not apply with the lines it looked for,
   // and runs no PostToolUse: a value restored into them went to the model.
   describe("a patch Codex will refuse keeps its placeholders", () => {
