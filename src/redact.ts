@@ -23,7 +23,7 @@ export interface RedactResult {
 // are the guarantee, not the mechanism — and if they ever run out with
 // something left, the text is NOT clean: redactText throws, and the caller
 // fails closed as it does for any text it could not scan.
-const MAX_ROUNDS = 3;
+export const MAX_ROUNDS = 3;
 
 export class RedactionUnsettledError extends Error {
   constructor() {
@@ -307,7 +307,12 @@ export function openPemStart(text: string, from: number, to: number): number | u
   const begin = text.lastIndexOf("-----BEGIN ", to - 11);
   if (begin < from) return undefined;
   const end = text.indexOf("-----END ", begin);
-  if (end !== -1 && end + 9 <= to) return undefined;
+  if (end !== -1 && end + 9 <= to) {
+    // Closed once its last line is whole: half of that line ends no block a rule knows.
+    const close = text.indexOf("-----", end + 9);
+    const eol = text.indexOf("\n", end);
+    if ((close !== -1 && close + 5 <= to) || (eol !== -1 && eol < to)) return undefined;
+  }
   const nl = text.lastIndexOf("\n", begin - 1);
   return Math.max(from, nl + 1);
 }
@@ -351,7 +356,7 @@ export function detectWindows(text: string, cfg: ScanConfig, deadline: number): 
 }
 
 // Spans found twice, or partly (a token cut at a window's edge), become one.
-function mergeSpans(text: string, findings: readonly Finding[]): Finding[] {
+export function mergeSpans(text: string, findings: readonly Finding[]): Finding[] {
   const out: Finding[] = [];
   for (const f of [...findings].sort((a, b) => a.start - b.start || b.end - a.end)) {
     const last = out[out.length - 1];
@@ -427,6 +432,8 @@ export function redactTextWindowed(text: string, vault: Vault, source: string, c
 // (`path:`, `path:12:`, `12:`, `     1\t`, `     1→`, `00001| `): it is read
 // after that prefix. Restore still works: the placeholders are the vault's.
 
+/** What a value becomes when no placeholder can stand for it (the vault cannot record it, or part of it is out already): masked, not restorable. */
+export const UNRESTORABLE_MARKER = "[secretgate:masked]";
 /** What replaces the rest of a sensitive output that could not be masked in time (or held too many values). */
 export const SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
 /** Values masked in one text at most: past it, the rest is withheld (a sensitive file holds far fewer). */
@@ -494,8 +501,8 @@ export function isBinaryText(text: string): boolean {
   return odd > 0 && odd * 10 > text.length;
 }
 
-// Nothing to mask in this piece: empty, or placeholders and separators only.
-const nothingLeft = (s: string): boolean => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, ""));
+/** Nothing to mask in this piece: empty, or placeholders, markers and separators only. */
+export const nothingLeft = (s: string): boolean => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, "").replaceAll(UNRESTORABLE_MARKER, ""));
 
 // Where the quote opened at value[0] closes: a backslash escapes in double
 // quotes and backticks, a doubled single quote is one (YAML). -1 when it does not.
@@ -598,7 +605,8 @@ function jsonValues(line: string): { spans: Span[]; only: boolean } {
   return { spans, only: found && /^[\s{}[\](),:]*$/.test(residual.replace(PLACEHOLDER_RE, "")) };
 }
 
-interface LineState {
+/** What a line is read with, from the lines before it. */
+export interface LineState {
   /** the quote a value opened and has not closed yet */
   quote?: string;
   /** a YAML block scalar's body: lines indented deeper than this */
@@ -743,17 +751,25 @@ function disjointSpans(line: string, spans: Span[]): Span[] {
 /**
  * The spans sensitive mode masks in `text`, in order and disjoint, up to
  * `deadline` (a performance.now() time) and MAX_SENSITIVE_VALUES values:
- * `stop` is where it stopped (text.length when it went through).
+ * `stop` is where it stopped (text.length when it went through). `from`: what
+ * the lines before this text left. `open`: where its last line starts, when
+ * no line break ends it (text.length when one does), and what it is read with.
  */
-export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY): { spans: Span[]; stop: number } {
+export function sensitiveSpans(
+  text: string,
+  deadline = Number.POSITIVE_INFINITY,
+  from: LineState = {},
+): { spans: Span[]; stop: number; open: { at: number; state: LineState } } {
   const pem = pemBlocks(text);
   const out: Span[] = [];
-  const state: LineState = {};
+  const state: LineState = { ...from };
+  let open = { at: 0, state: { ...from } };
   let p = 0;
   let n = 0;
   const lineAt = (from: number, to: number): string => text.slice(from, text[to - 1] === "\r" ? to - 1 : to);
   for (let at = 0; at < text.length; n++) {
-    if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at };
+    if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at, open };
+    open = { at, state: { ...state } };
     const nl = text.indexOf("\n", at);
     let lineEnd = nl === -1 ? text.length : nl;
     while (p < pem.length && pem[p]!.end <= at) p++;
@@ -808,7 +824,8 @@ export function sensitiveSpans(text: string, deadline = Number.POSITIVE_INFINITY
     for (const s of disjointSpans(line, lineSpans(line, state))) out.push({ ...s, start: at + s.start, end: at + s.end });
     at = nl === -1 ? text.length : nl + 1;
   }
-  return { spans: out, stop: text.length };
+  if (text.endsWith("\n")) open = { at: text.length, state };
+  return { spans: out, stop: text.length, open };
 }
 
 // What the vault keeps of where a value stood.
@@ -819,7 +836,7 @@ const placeOf = (s: Span): Pick<SecretRecord, "alone" | "listed"> => ({ ...(s.al
 // (`API_KEY=…`) would only be masked again next to such a key. Both what stands
 // behind each placeholder and the file's whole values around it, which a rule
 // may have cut otherwise (with its quotes, a URL's password only).
-function noteOrigin(text: string, vault: Vault, source: string, deadline: number): void {
+function noteOrigin(text: string, vault: Vault, source: string, deadline: number, from?: LineState): void {
   if (!text.includes(PLACEHOLDER_PREFIX)) return;
   try {
     const lookup = vault.lookup();
@@ -838,8 +855,7 @@ function noteOrigin(text: string, vault: Vault, source: string, deadline: number
       return match;
     });
     const items: SecretRecord[] = [...secrets].map((secret) => ({ secret, ruleId: SENSITIVE_RULE, source }));
-    for (const s of sensitiveSpans(raw, deadline).spans)
-      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...placeOf(s) });
+    for (const s of sensitiveSpans(raw, deadline, from).spans) items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...placeOf(s) });
     vault.noteSensitive(items.filter(({ secret }) => !secret.includes(PLACEHOLDER_PREFIX)));
   } catch {
     // It is masked here all the same.
@@ -849,29 +865,74 @@ const QUOTED = /^(["'`])[\s\S]*\1$/;
 /** How much longer than the text its values may make it: a placeholder repeated over and over may stand for a long one. */
 const RAW_GROWTH_MAX = 4 * 1024 * 1024;
 
+/** Where a sensitive output masked piece by piece stands (see maskSensitiveValues). */
+export interface SensitiveCursor {
+  /** what came of a line that has not ended, before its values were masked */
+  line: string;
+  /** what that line is read with */
+  state: LineState;
+  /** what came of that line is not known any more: the rest of it is masked whole */
+  lost: boolean;
+}
+export const sensitiveStart = (): SensitiveCursor => ({ line: "", state: {}, lost: false });
+/** An unfinished line is read again from its start each time more of it comes, up to this many characters. */
+const OPEN_LINE_MAX = 1024 * 1024;
+
 /**
  * Sensitive-mode masking of text the rules have already redacted: every
  * value left in it goes to the vault. A value that already is a placeholder
  * stays as it is. Past `deadline` (a performance.now() time), the rest is
  * withheld (SENSITIVE_LATE_NOTICE). Undefined for text that is not text (see
- * isBinaryText): the caller withholds it instead.
+ * isBinaryText): the caller withholds it instead. `cursor`: the text goes on
+ * where the last one ended, inside a line or a value over several; the end of
+ * a value whose start is out becomes UNRESTORABLE_MARKER.
  */
-export function maskSensitiveValues(text: string, vault: Vault, source: string, deadline = Number.POSITIVE_INFINITY): string | undefined {
-  if (isBinaryText(text)) return undefined;
-  const { spans, stop } = sensitiveSpans(text, deadline);
-  noteOrigin(text.slice(0, stop), vault, source, deadline);
-  const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
-  if (spans.length === 0) return text.slice(0, stop) + tail;
-  const placeholders = vault.recordSecrets(
-    spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...placeOf(s) })),
-  );
+export function maskSensitiveValues(
+  text: string,
+  vault: Vault,
+  source: string,
+  deadline = Number.POSITIVE_INFINITY,
+  cursor: SensitiveCursor = sensitiveStart(),
+): string | undefined {
+  if (isBinaryText(text)) {
+    Object.assign(cursor, sensitiveStart(), { lost: true });
+    return undefined;
+  }
+  if (cursor.lost) {
+    const nl = text.indexOf("\n");
+    const rest = nl === -1 ? text : text.slice(0, nl);
+    const masked = nothingLeft(rest) ? rest : UNRESTORABLE_MARKER;
+    if (nl === -1) return masked;
+    cursor.lost = false;
+    const next = maskSensitiveValues(text.slice(nl), vault, source, deadline, cursor);
+    return next === undefined ? undefined : masked + next;
+  }
+  // What is out already is read again, and not written again.
+  const out = cursor.line.length;
+  const whole = cursor.line + text;
+  const before = cursor.state;
+  const { spans: all, stop: end, open } = sensitiveSpans(whole, deadline, before);
+  const stop = Math.max(end, out);
+  noteOrigin(whole.slice(0, end), vault, source, deadline, before);
+  const late = end < whole.length;
+  if (late || whole.length - open.at > OPEN_LINE_MAX) Object.assign(cursor, sensitiveStart(), { lost: !whole.endsWith("\n") });
+  else Object.assign(cursor, { line: whole.slice(open.at), state: open.state });
+  const tail = late ? `${stop > out && whole[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
+  const spans = all.filter((s) => s.end > out && !(s.start < out && nothingLeft(whole.slice(out, s.end))));
+  if (spans.length === 0) return whole.slice(out, stop) + tail;
+  const values = spans.map((s) => whole.slice(s.start, s.end));
+  // A value whose end is a marker already is not known whole.
+  const known = spans.map((s, i) => s.start >= out || !values[i]!.includes(UNRESTORABLE_MARKER));
+  const placeholders = vault.recordSecrets(spans.flatMap((s, i) => (known[i] ? [{ secret: values[i]!, ruleId: SENSITIVE_RULE, source, ...placeOf(s) }] : [])));
   const pieces: string[] = [];
-  let at = 0;
+  let at = out;
+  let n = 0;
   spans.forEach((s, i) => {
-    pieces.push(text.slice(at, s.start), placeholders[i]!);
+    const placeholder = known[i] ? placeholders[n++]! : UNRESTORABLE_MARKER;
+    pieces.push(whole.slice(at, Math.max(at, s.start)), s.start < out ? UNRESTORABLE_MARKER : placeholder);
     at = s.end;
   });
-  pieces.push(text.slice(at, stop), tail);
+  pieces.push(whole.slice(at, stop), tail);
   return pieces.join("");
 }
 

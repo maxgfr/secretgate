@@ -15,6 +15,7 @@ import { knownSensitiveValues } from "../src/redact.js";
 import { WINDOW_CHARS, WINDOW_OVERLAP } from "../src/redact.js";
 import { Vault } from "../src/vault/vault.js";
 import { FAKE } from "./fixtures/fake-tokens.js";
+import { streamCase } from "./fixtures/stream-texts.js";
 
 // The streaming masker behind `secretgate mask-stream`, in process.
 
@@ -289,6 +290,113 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
     m.push("ple-93x7q now\n");
     m.end();
     expect(out).toBe(`say tiger-Ma${UNRESTORABLE_MARKER} now\n`);
+  });
+
+  const FERN = "Kite!9" + "#Fern";
+
+  it("masks a later copy of a value whose name went out before it", () => {
+    const { m, out } = masker();
+    m.push("password=");
+    m.flush();
+    expect(out()).toBe("password=");
+    m.push(`"${FERN}"\nretry ${FERN}\n`);
+    m.flush(true);
+    expect(out()).toMatch(/^password="(SECRETGATE_[0-9a-f]{12,16})"\nretry \1\n$/);
+  });
+
+  // Read without its name, a value that ends on `=` passes for a name with no value.
+  it("masks an assignment of a sensitive file cut from its value, however long the pause", () => {
+    const value = Buffer.from("abcd1").toString("base64");
+    for (const wait of [0, HOLD_MS]) {
+      const { m, out } = masker("sensitive");
+      m.push("PASSWORD=");
+      m.flush();
+      vi.advanceTimersByTime(wait);
+      m.flush();
+      m.push(`${value}\nNOTE="${FERN}\n`);
+      m.flush(true);
+      m.push(`${value}\n${value}"\n`);
+      m.end();
+      expect(out(), String(wait)).not.toContain(value);
+      expect(out(), String(wait)).toMatch(/^PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nNOTE="SECRETGATE_[0-9a-f]{12,16}\n/);
+    }
+  });
+
+  it("masks the end of a sensitive value whose start is out, and records it whole", () => {
+    const vault = new Vault();
+    const { m, out } = masker("sensitive", vault);
+    m.push(`CODE=${FERN.slice(0, 5)}`);
+    m.flush();
+    vi.advanceTimersByTime(HOLD_MS);
+    m.flush();
+    expect(out()).toMatch(/^CODE=SECRETGATE_[0-9a-f]{12,16}$/);
+    m.push(`${FERN.slice(5)}\n`);
+    m.end();
+    expect(out()).toMatch(/^CODE=SECRETGATE_[0-9a-f]{12,16}\[secretgate:masked\]\n$/);
+    expect(vault.secrets().map((e) => e.secret)).toContain(FERN);
+  });
+
+  it("masks a value whose end a rule waits for, once it is held no longer", () => {
+    for (const [head, tail] of [
+      [`export DB_PASSWORD='${FERN}`, "'"],
+      [`postgres://app:${FAKE.genericSecret}`, "@db.internal:5432/app"],
+      [`postgres://app:${FAKE.genericSecret}@`, "db.internal:5432/app"],
+    ] as const) {
+      const { m, out } = masker();
+      m.push(head);
+      m.flush();
+      vi.advanceTimersByTime(HOLD_MS);
+      m.flush();
+      m.push(`${tail}\n`);
+      m.end();
+      expect(out(), head).toMatch(/SECRETGATE_[0-9a-f]{12,16}/);
+      expect(out(), head).not.toContain(FERN);
+      expect(out(), head).not.toContain(FAKE.genericSecret);
+    }
+  });
+
+  it("lets an address without a password go out after the same wait", () => {
+    const { m, out } = masker();
+    m.push("listening on http://localhost:3000");
+    m.flush();
+    vi.advanceTimersByTime(HOLD_MS);
+    m.flush();
+    expect(out()).toBe("listening on http://localhost:3000");
+  });
+
+  // Fixed seeds (see fixtures/stream-texts.ts): what the whole text hides, no way to print it shows.
+  it.each(["rules", "sensitive"] as const)("hides in pieces and with pauses what it hides in one go (%s)", (mode) => {
+    for (let seed = 1; seed <= 120; seed++) {
+      const { text, secrets, ordinary, steps } = streamCase(seed, mode);
+      const whole = masker(mode, new Vault(join(home, `w${seed}`)));
+      whole.m.push(text);
+      whole.m.end();
+      const cut = masker(mode, new Vault(join(home, `c${seed}`)));
+      for (const { piece, pause } of steps) {
+        cut.m.push(piece);
+        if (pause !== "none") cut.m.flush(true);
+        if (pause === "long" || pause === "over") cut.m.flush();
+        if (pause !== "over") continue;
+        vi.advanceTimersByTime(HOLD_MS);
+        cut.m.flush();
+      }
+      cut.m.end();
+      const what = `seed ${seed}: ${JSON.stringify(steps)}`;
+      for (const secret of secrets) if (!whole.out().includes(secret)) expect(cut.out(), what).not.toContain(secret);
+      const lines = cut.out().split("\n");
+      for (const line of ordinary) if (whole.out().split("\n").includes(line)) expect(lines, what).toContain(line);
+    }
+  });
+
+  it("holds a key back until its last line is whole", () => {
+    const { m, out } = masker();
+    const at = FAKE.privateKey.length - 8;
+    m.push(FAKE.privateKey.slice(0, at));
+    m.flush();
+    expect(out()).toBe("");
+    m.push(`${FAKE.privateKey.slice(at)}\n`);
+    m.flush(true);
+    expect(out()).toMatch(/^SECRETGATE_[0-9a-f]{12,16}\n$/);
   });
 
   it("gives everything at the end, and forgets a line once it has ended", () => {

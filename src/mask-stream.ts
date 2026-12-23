@@ -2,21 +2,30 @@ import { closeSync, constants, lstatSync, openSync, readSync, rmdirSync, unlinkS
 import { basename, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { loadConfig } from "./config.js";
+import { namesCredential } from "./credential-names.js";
 import type { UserAllowlist } from "./engine/allowlist.js";
-import { scan } from "./engine/scanner.js";
+import { type Finding, scan } from "./engine/scanner.js";
 import { UNSCANNED_OUTPUT_NOTICE } from "./hooks/scan-budget.js";
 import {
+  detectWindows,
+  expandCopies,
   type KnownValue,
   knownSensitiveValues,
   loadedValues,
+  MAX_ROUNDS,
   maskKnownValues,
   maskSensitiveValues,
   mergeKnown,
+  mergeSpans,
+  nothingLeft,
   openPemStart,
-  redactTextWindowed,
+  RedactionUnsettledError,
+  sensitiveStart,
+  UNRESTORABLE_MARKER,
   WINDOW_CHARS,
   WINDOW_OVERLAP,
 } from "./redact.js";
+import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
 import { SENSITIVE_RULE, Vault } from "./vault/vault.js";
 
 // `secretgate mask-stream`: a command's output, masked as it is printed. The
@@ -28,8 +37,11 @@ import { SENSITIVE_RULE, Vault } from "./vault/vault.js";
 // window is full: a secret cut between two writes is whole when it is masked.
 // An unfinished line goes out after a longer pause (a prompt waits for an
 // answer), but for a last word that may be the start of a secret, held back a
-// little longer. Past that it goes out too, nothing is held forever, and what
-// is left of such a value is masked when it comes.
+// little longer (all of the line, when it comes from a sensitive file). Past
+// that it goes out too, nothing is held forever, and what is left of such a
+// value is masked when it comes: every piece is read with the text before it,
+// so that a pause hides nothing less than the same output in one go. What
+// cannot be taken back is a value printed before the text that says it is one.
 // Nothing raw ever goes out on an internal error: the rest is withheld.
 
 /** Characters processed at once; a full window is masked without waiting for the output to go quiet. */
@@ -46,14 +58,14 @@ export const LINE_IDLE_MS = 1000;
 export const HOLD_MS = 10_000;
 /** Time budget for one round of masking. */
 const ROUND_DEADLINE_MS = 2000;
-/** Distinct values remembered, so a copy of one found earlier is masked without its context. */
+/** Distinct values remembered, so a copy of one found earlier is masked without its context: inside a longer word too, and as a word. */
 const KNOWN_MAX = 512;
+const LEARNED_MAX = 10_000;
 
 export const MASK_FAILED_NOTICE = "\n[secretgate withheld the rest of this output: it could not be masked]\n";
 export const WITHHELD_STREAM_NOTICE = "[secretgate withheld this output from the model]\n";
 const UNMASKABLE_NOTICE = "[secretgate withheld this part of the output: it comes from a sensitive file and is not text that can be masked]\n";
-/** What a value becomes when the vault cannot record it (a read-only sandbox): masked, not restorable. */
-export const UNRESTORABLE_MARKER = "[secretgate:masked]";
+export { UNRESTORABLE_MARKER };
 
 // Where the last word of an unfinished line starts, when it may be the first
 // part of a secret: a vendor's prefix, a value after a name that says so,
@@ -61,13 +73,21 @@ export const UNRESTORABLE_MARKER = "[secretgate:masked]";
 // prompt's end (`Password: `, `[y/N] `, `$ `) and a progress bar's (`45%`,
 // `12.3MB/s`) are none of these: they go out.
 const VENDOR_START =
-  /^(?:gh[pousr]_|github_pat_|gl[a-z]{2,10}-|[spr]k[-_]|xox[a-z]|xapp-|A(?:KIA|SIA|Iza)|ya29\.|eyJ|npm_|pypi-|do[opr]_v1_|hf_|SG\.|shp[a-z]{2}_|https?:\/\/[^/\s]*:)/;
+  /^(?:gh[pousr]_|github_pat_|gl[a-z]{2,10}-|[spr]k[-_]|xox[a-z]|xapp-|A(?:KIA|SIA|Iza)|ya29\.|eyJ|npm_|pypi-|do[opr]_v1_|hf_|SG\.|shp[a-z]{2}_|[a-z][a-z0-9+.-]*:\/\/[^/\s]*:)/;
 const NAMED_VALUE = /(?:pass(?:word|wd|phrase|code)?|secret|token|key|credentials?|auth|bearer)["']?\s*(?:[:=]|\bbearer\b|(?<=bearer)\s)\s*["']?(\S+)$/i;
+// The same, with an open quote: a value may hold spaces.
+const QUOTED_VALUE = /(?:pass(?:word|wd|phrase|code)?|secret|token|key|credentials?|auth)["']?\s*[:=]\s*(?:"((?:[^"\\]|\\.)+)|'([^']+))$/i;
+// Any name, for the ones that say it another way (`MYSQL_PWD=`).
+const ASSIGNED = /([A-Za-z_]\w{0,63})["']?\s*[:=]\s*["']?(\S+)$/;
 const MEASURE = /^[~(+-]?\d[\d.,:]*(?:[A-Za-z%]{1,5}(?:\/[A-Za-z]{1,3})?)?$/;
 
 function openValue(line: string, known: Iterable<string>): number | undefined {
   const named = NAMED_VALUE.exec(line);
   if (named) return line.length - named[1]!.length;
+  const quoted = QUOTED_VALUE.exec(line);
+  if (quoted) return line.length - (quoted[1] ?? quoted[2])!.length;
+  const assigned = ASSIGNED.exec(line);
+  if (assigned && namesCredential(assigned[1]!)) return line.length - assigned[2]!.length;
   const word = /[^\s"'`,;(){}<>[\]|]+$/.exec(line)?.[0];
   if (word === undefined) return undefined;
   const at = line.length - word.length;
@@ -76,6 +96,18 @@ function openValue(line: string, known: Iterable<string>): number | undefined {
   if (value.length >= 8 && /[A-Za-z]/.test(value) && /\d/.test(value) && /^[\w+/=.~%@!#$^&*:?-]+$/.test(value) && !MEASURE.test(value)) return at;
   if (word.length >= 4) for (const secret of known) if (secret.startsWith(word) || (value.length >= 4 && secret.startsWith(value))) return at;
   return undefined;
+}
+
+// What would end the value an unfinished line stops in, when a rule may need
+// it to tell the value: its closing quote, the host after a URL's password (a
+// port is none).
+const OPEN_QUOTE = /[:=]\s*(["'])(?:(?!\1)[^\\]|\\.)+$/;
+const OPEN_USERINFO = /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:(?!\d{1,5}$)[^/\s@]+(@?)$/;
+function ending(line: string): string {
+  const quote = OPEN_QUOTE.exec(line)?.[1];
+  if (quote) return quote;
+  const at = OPEN_USERINFO.exec(line)?.[1];
+  return at === undefined ? "" : at ? "db.internal/" : "@db.internal/";
 }
 
 export type MaskMode = "rules" | "sensitive" | "withhold";
@@ -113,11 +145,17 @@ export class StreamMasker {
   private pending = "";
   private failed = false;
   private noticed = false;
-  /** What is out already of a line that has not ended, as it was printed (its last LOOKBACK characters). */
-  private tail = "";
+  /** The end of what is out already, as it was printed but for the values known before: what comes next is read with it. */
+  private context = "";
+  /** Whether that begins inside a line. */
+  private contextCut = false;
+  /** The same end, as the rules left it. */
+  private masked = "";
+  private readonly cursor = sensitiveStart();
   /** Since when a last word is held back. */
   private heldAt: number | undefined;
   private readonly known = new Map<string, string>();
+  private readonly learned = new Map<string, Finding>();
   private readonly opts: StreamMaskerOptions;
 
   constructor(opts: StreamMaskerOptions) {
@@ -155,13 +193,20 @@ export class StreamMasker {
   flush(lines = false, final = false): void {
     if (this.failed || this.pending.length === 0) return;
     let cut = lines ? this.pending.lastIndexOf("\n") + 1 : this.pending.length;
-    if (!final) cut = Math.min(cut, openPemStart(this.pending, 0, this.pending.length) ?? cut);
+    if (!final) {
+      // The block may have opened in what is out already.
+      const out = this.context.length;
+      const open = openPemStart(this.context + this.pending, 0, out + this.pending.length);
+      if (open !== undefined) cut = Math.min(cut, Math.max(0, open - out));
+    }
     if (!lines && !final && cut === this.pending.length) cut = this.holdFrom();
     if (cut > 0) this.heldAt = !lines && !final && cut < this.pending.length ? performance.now() : undefined;
     if (cut === 0) return;
     const text = this.pending.slice(0, cut);
     this.pending = this.pending.slice(cut);
-    this.emit(text);
+    // Out before its end is known: it is read as if it ended here.
+    const line = lines || final ? "" : (this.context + text).slice(-LOOKBACK);
+    this.emit(text, ending(line.slice(line.lastIndexOf("\n") + 1)));
   }
 
   /** Is a last word held back past the pause a prompt goes out after? */
@@ -172,11 +217,20 @@ export class StreamMasker {
   // How much of an unfinished line goes out now.
   private holdFrom(): number {
     const lineAt = this.pending.lastIndexOf("\n") + 1;
-    const before = lineAt === 0 ? this.tail : "";
-    const at = openValue(before + this.pending.slice(lineAt), this.values());
-    if (at === undefined) return this.pending.length;
+    if (lineAt === this.pending.length) return lineAt;
+    let cut = lineAt;
+    // In a sensitive file's output, what a line holds is told once it has ended.
+    if (this.opts.mode !== "sensitive") {
+      const text = (this.context + this.pending).slice(-LOOKBACK);
+      const line = text.lastIndexOf("\n") + 1;
+      // A name can stand on the line before its value.
+      const above = text.slice(0, line).trimEnd();
+      const from = /[:=]$/.test(above) ? above.lastIndexOf("\n") + 1 : line;
+      const open = openValue(text.slice(from), this.values());
+      if (open === undefined) return this.pending.length;
+      cut = Math.max(0, this.pending.length - text.length + from + open);
+    }
     if (this.heldAt !== undefined && performance.now() - this.heldAt >= HOLD_MS) return this.pending.length;
-    const cut = lineAt + Math.max(0, at - before.length);
     // Nothing to write before it: the wait goes on from where it began.
     if (cut === 0) this.heldAt ??= performance.now();
     return cut;
@@ -214,7 +268,7 @@ export class StreamMasker {
     return Math.max(1, cut);
   }
 
-  private emit(raw: string): void {
+  private emit(raw: string, end = ""): void {
     const { mode = "rules", write } = this.opts;
     if (mode === "withhold") {
       if (!this.noticed) write(WITHHELD_STREAM_NOTICE);
@@ -223,8 +277,7 @@ export class StreamMasker {
     }
     let out: string;
     try {
-      const { masked, rest } = this.afterTail(raw);
-      out = masked + (rest === "" ? "" : this.mask(rest));
+      out = this.mask(raw, end);
     } catch {
       this.failed = true;
       this.pending = "";
@@ -232,70 +285,101 @@ export class StreamMasker {
       return;
     }
     write(out);
-    const nl = raw.lastIndexOf("\n");
-    this.tail = (nl === -1 ? this.tail + raw : raw.slice(nl + 1)).slice(-LOOKBACK);
   }
 
-  // Text that goes on a line already written in part. The end of a value whose
-  // start is out is masked, by the fixed marker: no placeholder stands for a
-  // part of a value. A value a rule only finds with what came before it (its
-  // name, a pause, then the value) gets its placeholder.
-  private afterTail(raw: string): { masked: string; rest: string } {
-    const { vault, allowlist, source } = this.opts;
-    const at = this.tail.length;
-    if (at === 0) return { masked: "", rest: raw };
-    const text = this.tail + raw.slice(0, LOOKBACK);
-    const whole = text.length === at + raw.length;
-    let cut = 0;
-    const spans: Array<{ start: number; end: number; ruleId: string }> = [];
-    for (const f of scan(text, { allowlist, pragmas: false, deadlineMs: ROUND_DEADLINE_MS }).sort((a, b) => a.start - b.start)) {
-      if (f.end <= at) continue;
-      if (f.start < at) {
-        cut = Math.max(cut, f.end - at);
-        const [placeholder] = vault.recordSecrets([{ secret: f.secret, ruleId: f.ruleId, source }]);
-        if (placeholder && f.secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(f.secret, placeholder);
-        if (this.opts.mode === "sensitive") vault.recordSecrets([{ secret: f.secret, ruleId: SENSITIVE_RULE, source }]);
-        continue;
-      }
-      const last = spans.at(-1);
-      if (last && f.start < last.end) last.end = Math.max(last.end, f.end);
-      // One cut by the end of what is looked at here is found whole with the rest.
-      else if (whole || f.end < text.length) spans.push({ start: f.start, end: f.end, ruleId: f.ruleId });
+  // What to write for `raw`. It is read after the text before it (`context`),
+  // as if both had come together: a value whose name, or whose own start, is
+  // out already is found. The end of one whose start is out is masked by the
+  // fixed marker: no placeholder stands for a part of a value. `end`: what a
+  // value cut at the end of `raw` may go on with (see `ending`), not written.
+  private mask(raw: string, end: string): string {
+    const { vault, allowlist, source, mode } = this.opts;
+    const deadline = performance.now() + ROUND_DEADLINE_MS;
+    const at = this.context.length;
+    const text = this.context + this.maskKnown(raw);
+    const first = detectWindows(text + end, { allowlist }, deadline);
+    const withheld = first.safeEnd < text.length;
+    const scanned = text.slice(0, Math.max(at, first.safeEnd));
+    const found = first.findings.filter((f) => f.end <= text.length);
+    let out = this.replace(scanned, at, found);
+    // Read again as the next reader will: nothing is left in it (see redactTextWindowed).
+    const changed = out !== scanned.slice(at);
+    for (let round = 1; changed && performance.now() < deadline; round++) {
+      const left = this.masked + out;
+      const next = this.replace(left, this.masked.length, detectWindows(left, { allowlist }, deadline).findings, true);
+      if (next === out) break;
+      if (round === MAX_ROUNDS) throw new RedactionUnsettledError();
+      out = next;
     }
+    [this.context, this.contextCut] = lookback(text);
+    [this.masked] = lookback(this.masked + out);
+    if (withheld) out += `\n${UNSCANNED_OUTPUT_NOTICE}\n`;
+    if (mode !== "sensitive") return out;
+    return maskSensitiveValues(out, vault, source, performance.now() + ROUND_DEADLINE_MS, this.cursor) ?? UNMASKABLE_NOTICE;
+  }
+
+  // The values known before, in text about to go out: what sensitive mode
+  // masked earlier, and what was found earlier in this output.
+  private maskKnown(raw: string): string {
+    const { known = [] } = this.opts;
+    const at = this.context.length;
+    // One whose start is out: the rest of it.
+    let cut = 0;
     for (const secret of this.values()) {
       const from = Math.max(0, at - secret.length + 1);
-      for (let i = text.indexOf(secret, from); i !== -1 && i < at; i = text.indexOf(secret, i + 1)) cut = Math.max(cut, i + secret.length - at);
+      const around = this.context.slice(from) + raw.slice(0, secret.length - 1);
+      for (let i = around.indexOf(secret); i !== -1 && from + i < at; i = around.indexOf(secret, i + 1)) cut = Math.max(cut, from + i + secret.length - at);
     }
-    // It ran to the end of what is looked at here: to the end of its word.
-    if (cut > 0 && !whole && cut === text.length - at) cut += /^\S*/.exec(raw.slice(cut))![0].length;
-    const kept = spans.filter((s) => s.start - at >= cut);
-    const placeholders = vault.recordSecrets(kept.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: s.ruleId, source })));
-    let rest = "";
-    let done = cut;
-    kept.forEach((s, i) => {
-      rest += raw.slice(done, s.start - at) + placeholders[i]!;
-      done = s.end - at;
-    });
-    return { masked: cut > 0 ? UNRESTORABLE_MARKER : "", rest: rest + raw.slice(done) };
+    // The character before tells whether a value begins a word.
+    const edge = cut > 0 ? "" : this.context.slice(-1);
+    let text = maskKnownValues(edge + raw.slice(cut), known, performance.now() + ROUND_DEADLINE_MS / 4).slice(edge.length);
+    for (const [secret, placeholder] of this.known) if (text.includes(secret)) text = text.split(secret).join(placeholder);
+    return (cut > 0 ? UNRESTORABLE_MARKER : "") + text;
   }
 
-  private mask(raw: string): string {
-    const { vault, allowlist, source, mode, known = [] } = this.opts;
-    // Values sensitive mode masked before (a copy's `git diff`), by the placeholders they have.
-    let text = maskKnownValues(raw, known, performance.now() + ROUND_DEADLINE_MS / 4);
-    // Copies of a value masked earlier in the stream, which may come without
-    // the context that made a rule find it.
-    for (const [secret, placeholder] of this.known) if (text.includes(secret)) text = text.split(secret).join(placeholder);
-    const r = redactTextWindowed(text, vault, source, { allowlist }, performance.now() + ROUND_DEADLINE_MS);
-    r.findings.forEach((f, i) => {
-      const placeholder = r.replaced[i]?.placeholder;
-      if (placeholder && f.secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(f.secret, placeholder);
-    });
-    let out = r.text;
-    if (mode === "sensitive") out = maskSensitiveValues(out, vault, source, performance.now() + ROUND_DEADLINE_MS) ?? UNMASKABLE_NOTICE;
-    if (r.withheld) out += `\n${UNSCANNED_OUTPUT_NOTICE}\n`;
-    return out;
+  // text[at…] with these findings, and the copies of every value found so far,
+  // replaced. `again`: what is before `at` is masked already.
+  private replace(text: string, at: number, findings: readonly Finding[], again = false): string {
+    const { vault, source } = this.opts;
+    const merged = mergeSpans(text, findings);
+    const kept: Finding[] = [];
+    for (const f of expandCopies(text, merged, [...merged, ...this.learned.values()])) {
+      if (f.end > at && (f.start >= at || !nothingLeft(text.slice(at, f.end)))) kept.push(f);
+      // Out already, whole or in part, and told by what came after: its copies to come are masked.
+      const partial = (f.start === 0 && this.contextCut) || f.secret.includes(UNRESTORABLE_MARKER) || f.secret.includes(PLACEHOLDER_PREFIX);
+      if (f.start >= at || again || partial || this.learned.has(f.secret)) continue;
+      const records = [{ secret: f.secret, ruleId: f.ruleId, source }];
+      if (this.opts.mode === "sensitive") records.push({ secret: f.secret, ruleId: SENSITIVE_RULE, source });
+      this.learn(f, vault.recordSecrets(records)[0]!);
+    }
+    const whole = kept.filter((f) => f.start >= at);
+    const placeholders = whole.length > 0 ? vault.recordSecrets(whole.map((f) => ({ secret: f.secret, ruleId: f.ruleId, source }))) : [];
+    for (const [i, f] of whole.entries()) this.learn(f, placeholders[i]!);
+    const pieces: string[] = [];
+    let done = at;
+    let n = 0;
+    for (const f of kept) {
+      pieces.push(text.slice(done, Math.max(done, f.start)), f.start < at ? UNRESTORABLE_MARKER : placeholders[n++]!);
+      done = f.end;
+    }
+    pieces.push(text.slice(done));
+    return pieces.join("");
   }
+
+  private learn(f: Finding, placeholder: string): void {
+    const { secret } = f;
+    if (secret.length < 6 || secret.includes(PLACEHOLDER_PREFIX) || secret.includes(UNRESTORABLE_MARKER)) return;
+    if (this.learned.size < LEARNED_MAX) this.learned.set(secret, f);
+    if (secret.length >= 8 && this.known.size < KNOWN_MAX) this.known.set(secret, placeholder);
+  }
+}
+
+// The end of a text, LOOKBACK characters at most, from a line's start when one is close; and whether it begins inside a line.
+function lookback(text: string): [string, boolean] {
+  if (text.length <= LOOKBACK) return [text, false];
+  const end = text.slice(-LOOKBACK);
+  const nl = end.indexOf("\n");
+  return nl !== -1 && nl < LOOKBACK / 2 ? [end.slice(nl + 1), false] : [end, true];
 }
 
 // ── The command ──────────────────────────────────────────────────────────────

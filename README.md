@@ -239,8 +239,12 @@ hook past the agent's timeout.
 second without output, since a prompt waits for its answer. Its last word is
 held back up to 10 s more when it may be the start of a secret (a vendor's
 prefix, a value after `password=`, letters and digits together, the start of a
-value masked before); past that it goes out, and the rest of the value, when it
-comes, becomes `[secretgate:masked]`. When the masker cannot start (no temporary
+value masked before), and all of it is when the call reads a sensitive file;
+past that it goes out, and the rest of the value, when it comes, becomes
+`[secretgate:masked]`. Each piece is read with the 4 KiB before it, so a pause
+hides nothing less than the same output in one go, with one exception: a value
+printed before the text that tells it is a secret is out already (only its later
+copies are masked). When the masker cannot start (no temporary
 directory, a missing program), the command still runs, unmasked, and a line on
 its stderr says so.
 
