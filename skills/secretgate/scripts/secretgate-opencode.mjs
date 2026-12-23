@@ -2,13 +2,13 @@
 
 // src/adapters/opencode-plugin.ts
 import { spawn as spawn2 } from "child_process";
-import { existsSync as existsSync7, readFileSync as readFileSync10, statSync as statSync11 } from "fs";
+import { existsSync as existsSync7, readFileSync as readFileSync10, statSync as statSync12 } from "fs";
 import { isAbsolute as isAbsolute9, resolve as resolve11 } from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // src/config.ts
 import { createHash as createHash2 } from "crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync4 } from "fs";
+import { existsSync as existsSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync5 } from "fs";
 import { homedir as homedir4 } from "os";
 import { dirname as dirname3, join as join4, resolve as resolve3 } from "path";
 
@@ -929,8 +929,32 @@ function writeFileAtomic(path, content, mode = 420, beforeRename) {
   }
 }
 
+// src/fs-read.ts
+import { closeSync as closeSync2, constants, fstatSync, openSync as openSync2, readSync, statSync as statSync2 } from "fs";
+function readRegularFile(path, max) {
+  const found = statSync2(path);
+  if (!found.isFile() || found.size > max) return void 0;
+  const fd = openSync2(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size > max) return void 0;
+    const chunks = [];
+    let total = 0;
+    for (; ; ) {
+      const chunk = Buffer.allocUnsafe(Math.max(64 * 1024, opened.size - total + 1));
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) return Buffer.concat(chunks);
+      total += read;
+      if (total > max) return void 0;
+      chunks.push(chunk.subarray(0, read));
+    }
+  } finally {
+    closeSync2(fd);
+  }
+}
+
 // src/paths.ts
-import { lstatSync as lstatSync2, readdirSync as readdirSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, statSync as statSync3 } from "fs";
+import { lstatSync as lstatSync2, readdirSync as readdirSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, statSync as statSync4 } from "fs";
 import { homedir as homedir3 } from "os";
 import { basename as basename2, dirname as dirname2, isAbsolute as isAbsolute2, join as join3, relative, resolve as resolve2, sep } from "path";
 
@@ -2873,7 +2897,7 @@ var FRAME_MAX_PAYLOAD = 16 * 1024 * 1024;
 var PASSWORD_LIMITS = Object.freeze({ maxMCost: 262144, maxTCost: 10, maxPCost: 8 });
 
 // src/vault/vault.ts
-import { chmodSync, closeSync as closeSync2, existsSync, lstatSync, mkdirSync, openSync as openSync2, readFileSync, renameSync as renameSync2, statSync as statSync2, unlinkSync } from "fs";
+import { chmodSync, closeSync as closeSync3, existsSync, lstatSync, mkdirSync, openSync as openSync3, readFileSync, renameSync as renameSync2, statSync as statSync3, unlinkSync } from "fs";
 import { homedir as homedir2 } from "os";
 import { join as join2 } from "path";
 
@@ -2905,11 +2929,11 @@ function withLock(lockPath2, fn) {
   let fd;
   while (fd === void 0) {
     try {
-      fd = openSync2(lockPath2, "wx", 384);
+      fd = openSync3(lockPath2, "wx", 384);
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       try {
-        if (Date.now() - statSync2(lockPath2).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath2);
+        if (Date.now() - statSync3(lockPath2).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath2);
       } catch {
       }
       if (Date.now() > deadline) throw new Error("vault is locked by another secretgate process");
@@ -2919,7 +2943,7 @@ function withLock(lockPath2, fn) {
   try {
     return fn();
   } finally {
-    closeSync2(fd);
+    closeSync3(fd);
     try {
       unlinkSync(lockPath2);
     } catch {
@@ -3036,7 +3060,7 @@ var Vault = class _Vault {
       const salt = this.salt();
       const { file, corrupt, legacy } = this.read();
       let dirty = Boolean(legacy);
-      const placeholders = items.map(({ secret, ruleId, source, alone }) => {
+      const placeholders = items.map(({ secret, ruleId, source, alone, listed }) => {
         let placeholder = "";
         for (const hexLen of [12, 16]) {
           placeholder = placeholderFor(secret, salt, hexLen);
@@ -3053,12 +3077,23 @@ var Vault = class _Vault {
             entry.alone = true;
             dirty = true;
           }
+          if (listed && entry.listed !== true) {
+            entry.listed = true;
+            dirty = true;
+          }
           if (ruleId === SENSITIVE_RULE && !ofSensitiveFile(entry)) {
             entry.sensitive = true;
             dirty = true;
           }
         } else {
-          file.entries[placeholder] = { secret, ruleId, firstSeen: (/* @__PURE__ */ new Date()).toISOString(), sources: [source], ...alone ? { alone: true } : {} };
+          file.entries[placeholder] = {
+            secret,
+            ruleId,
+            firstSeen: (/* @__PURE__ */ new Date()).toISOString(),
+            sources: [source],
+            ...alone ? { alone: true } : {},
+            ...listed ? { listed: true } : {}
+          };
           dirty = true;
         }
         return placeholder;
@@ -3097,6 +3132,7 @@ var Vault = class _Vault {
       ruleId: e.ruleId,
       restored: e.restored === true,
       alone: e.alone === true,
+      listed: e.listed === true,
       sensitive: ofSensitiveFile(e)
     }));
   }
@@ -3125,9 +3161,9 @@ var Vault = class _Vault {
   noteSensitive(items) {
     if (items.length === 0) return;
     const known = new Map(Object.values(this.read().file.entries).map((e) => [e.secret, e]));
-    const news = items.filter(({ secret, alone }) => {
+    const news = items.filter(({ secret, alone, listed }) => {
       const entry = known.get(secret);
-      return !entry || !ofSensitiveFile(entry) || alone && entry.alone !== true;
+      return !entry || !ofSensitiveFile(entry) || alone && entry.alone !== true || listed && entry.listed !== true;
     });
     _Vault.prototype.recordSecrets.call(this, news);
   }
@@ -3164,7 +3200,7 @@ function exists(p) {
 }
 function isDirectory(p) {
   try {
-    return statSync3(p).isDirectory();
+    return statSync4(p).isDirectory();
   } catch {
     return false;
   }
@@ -3542,13 +3578,17 @@ function readVerifierConfig(raw) {
 }
 
 // src/config.ts
+var CONFIG_MAX = 16 * 1024 * 1024;
 function readJsonFile(path) {
   let bytes2;
   try {
-    bytes2 = readFileSync3(path);
-  } catch {
-    return { ok: false, missing: true, message: "unreadable" };
+    bytes2 = readRegularFile(path, CONFIG_MAX);
+  } catch (err) {
+    const code = err.code;
+    if ((code === "ENOENT" || code === "ENOTDIR") && !isThere(path)) return { ok: false, missing: true, message: "missing" };
+    return { ok: false, missing: false, message: `unreadable (${code ?? "unknown error"})` };
   }
+  if (bytes2 === void 0) return { ok: false, missing: false, message: "unreadable (not a regular file, or too large)" };
   const raw = bytes2.toString("utf8");
   const errors = [];
   const value = parse2(raw, errors, { allowTrailingComma: true, disallowComments: false });
@@ -3559,11 +3599,19 @@ function readJsonFile(path) {
   }
   return { ok: true, value, hash: sha256Bytes(bytes2) };
 }
+function isThere(path) {
+  try {
+    lstatSync3(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
 var sha256Bytes = (bytes2) => createHash2("sha256").update(bytes2).digest("hex");
 function ownedByCurrentUser(file) {
   if (typeof process.getuid !== "function") return true;
   try {
-    return statSync4(file).uid === process.getuid();
+    return statSync5(file).uid === process.getuid();
   } catch {
     return false;
   }
@@ -3821,20 +3869,20 @@ function describeDisable(state) {
 import { spawn } from "child_process";
 import { createHash as createHash4, randomBytes as randomBytes3 } from "crypto";
 import {
-  closeSync as closeSync4,
+  closeSync as closeSync5,
   existsSync as existsSync4,
   constants as fsConstants,
-  fstatSync as fstatSync2,
-  lstatSync as lstatSync3,
+  fstatSync as fstatSync3,
+  lstatSync as lstatSync4,
   lutimesSync,
   mkdirSync as mkdirSync6,
-  openSync as openSync4,
+  openSync as openSync5,
   readdirSync as readdirSync3,
   readlinkSync,
-  readSync as readSync2,
+  readSync as readSync3,
   realpathSync as realpathSync5,
   renameSync as renameSync4,
-  statSync as statSync7,
+  statSync as statSync8,
   unlinkSync as unlinkSync2,
   writeSync as writeSync3
 } from "fs";
@@ -3842,7 +3890,7 @@ import { homedir as homedir6, hostname } from "os";
 import { basename as basename4, dirname as dirname6, isAbsolute as isAbsolute4, join as join8, relative as relative3, resolve as resolve5, sep as sep3 } from "path";
 
 // src/self.ts
-import { accessSync, chmodSync as chmodSync2, constants, copyFileSync, existsSync as existsSync3, mkdirSync as mkdirSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync5 } from "fs";
+import { accessSync, chmodSync as chmodSync2, constants as constants2, copyFileSync, existsSync as existsSync3, mkdirSync as mkdirSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync6 } from "fs";
 import { homedir as homedir5 } from "os";
 import { basename as basename3, delimiter, dirname as dirname4, isAbsolute as isAbsolute3, join as join6, relative as relative2, resolve as resolve4, sep as sep2 } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -3850,7 +3898,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 // src/history/scrub.ts
 import * as nodeBuffer from "buffer";
 import { createHash as createHash3 } from "crypto";
-import { closeSync as closeSync3, fstatSync, ftruncateSync, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync6, readSync, realpathSync as realpathSync4, statSync as statSync6, writeSync as writeSync2 } from "fs";
+import { closeSync as closeSync4, fstatSync as fstatSync2, ftruncateSync, mkdirSync as mkdirSync5, openSync as openSync4, readFileSync as readFileSync6, readSync as readSync2, realpathSync as realpathSync4, statSync as statSync7, writeSync as writeSync2 } from "fs";
 import { dirname as dirname5, join as join7 } from "path";
 
 // src/engine/entropy.ts
@@ -8978,7 +9026,11 @@ function openPemStart(text, from, to) {
   const begin = text.lastIndexOf("-----BEGIN ", to - 11);
   if (begin < from) return void 0;
   const end = text.indexOf("-----END ", begin);
-  if (end !== -1 && end + 9 <= to) return void 0;
+  if (end !== -1 && end + 9 <= to) {
+    const close = text.indexOf("-----", end + 9);
+    const eol = text.indexOf("\n", end);
+    if (close !== -1 && close + 5 <= to || eol !== -1 && eol < to) return void 0;
+  }
   const nl = text.lastIndexOf("\n", begin - 1);
   return Math.max(from, nl + 1);
 }
@@ -9047,6 +9099,7 @@ function redactTextWindowed(text, vault, source, cfg, deadline) {
   }
   return { text: current, findings, replaced, withheld };
 }
+var UNRESTORABLE_MARKER = "[secretgate:masked]";
 var SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
 var MAX_SENSITIVE_VALUES = 2e4;
 var DEADLINE_EVERY = 256;
@@ -9078,7 +9131,7 @@ function isBinaryText(text) {
   }
   return odd > 0 && odd * 10 > text.length;
 }
-var nothingLeft = (s) => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, ""));
+var nothingLeft = (s) => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, "").replaceAll(UNRESTORABLE_MARKER, ""));
 function closingQuote(value) {
   const q = value[0];
   for (let i = 1; i < value.length; i++) {
@@ -9125,6 +9178,11 @@ function assignmentValue(value, start, json = false) {
   if (!v || /^[[{]$/.test(v)) return { spans: [] };
   return { spans: [{ start, end: start + v.length }] };
 }
+function followsColon(line, at) {
+  let k = at - 1;
+  while (line[k] === " " || line[k] === "	") k--;
+  return line[k] === ":";
+}
 function jsonValues(line) {
   const spans = [];
   let found = false;
@@ -9137,7 +9195,7 @@ function jsonValues(line) {
     found = true;
     const after = /^[ \t]*:[ \t]*/.exec(line.slice(end));
     if (!after) {
-      if (m[0].length > 2) spans.push({ start: m.index + 1, end: end - 1 });
+      if (m[0].length > 2) spans.push({ start: m.index + 1, end: end - 1, ...followsColon(line, m.index) ? {} : { listed: true } });
       continue;
     }
     const from = end + after[0].length;
@@ -9232,7 +9290,7 @@ function lineSpans(line, state) {
   const grep = GREP_PREFIX.exec(line);
   if (grep && grep[0].length < line.length) {
     const rest = understood(line.slice(grep[0].length), state);
-    return rest ? rest.map((s) => ({ start: s.start + grep[0].length, end: s.end + grep[0].length })) : body(grep[0].length).map((s) => ({ ...s, alone: true }));
+    return rest ? rest.map((s) => ({ ...s, start: s.start + grep[0].length, end: s.end + grep[0].length })) : body(grep[0].length).map((s) => ({ ...s, alone: true }));
   }
   const direct = understood(line, state);
   if (direct) return direct;
@@ -9240,7 +9298,7 @@ function lineSpans(line, state) {
     const m = prefix.exec(line);
     if (!m || m[0].length >= line.length) continue;
     const rest = understood(line.slice(m[0].length), state);
-    if (rest) return rest.map((s) => ({ start: s.start + m[0].length, end: s.end + m[0].length }));
+    if (rest) return rest.map((s) => ({ ...s, start: s.start + m[0].length, end: s.end + m[0].length }));
   }
   return body(VISIBLE_PREFIX.exec(line)[0].length).map((s) => ({ ...s, alone: true }));
 }
@@ -9266,32 +9324,34 @@ function disjointSpans(line, spans) {
   }
   return out;
 }
-function sensitiveSpans(text, deadline = Number.POSITIVE_INFINITY) {
+function sensitiveSpans(text, deadline = Number.POSITIVE_INFINITY, from = {}) {
   const pem = pemBlocks(text);
   const out = [];
-  const state = {};
+  const state = { ...from };
+  let open2 = { at: 0, state: { ...from } };
   let p = 0;
   let n = 0;
-  const lineAt2 = (from, to) => text.slice(from, text[to - 1] === "\r" ? to - 1 : to);
+  const lineAt2 = (from2, to) => text.slice(from2, text[to - 1] === "\r" ? to - 1 : to);
   for (let at = 0; at < text.length; n++) {
-    if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at };
+    if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at, open: open2 };
+    open2 = { at, state: { ...state } };
     const nl = text.indexOf("\n", at);
     let lineEnd = nl === -1 ? text.length : nl;
     while (p < pem.length && pem[p].end <= at) p++;
     if (p < pem.length && pem[p].start < lineEnd) {
       const pieces = [];
       const blocks = [];
-      let from = at;
+      let from2 = at;
       while (p < pem.length && pem[p].start < lineEnd) {
         const block = pem[p++];
-        pieces.push({ from, to: block.start });
+        pieces.push({ from: from2, to: block.start });
         blocks.push(block);
-        from = block.end;
+        from2 = block.end;
         const after = text.indexOf("\n", block.end);
         lineEnd = after === -1 ? text.length : after;
       }
-      const lastLine = lineAt2(from, lineEnd);
-      pieces.push({ from, to: from + lastLine.length });
+      const lastLine = lineAt2(from2, lineEnd);
+      pieces.push({ from: from2, to: from2 + lastLine.length });
       const joined = [];
       const starts = [];
       let length = 0;
@@ -9324,9 +9384,11 @@ function sensitiveSpans(text, deadline = Number.POSITIVE_INFINITY) {
     for (const s of disjointSpans(line, lineSpans(line, state))) out.push({ ...s, start: at + s.start, end: at + s.end });
     at = nl === -1 ? text.length : nl + 1;
   }
-  return { spans: out, stop: text.length };
+  if (text.endsWith("\n")) open2 = { at: text.length, state };
+  return { spans: out, stop: text.length, open: open2 };
 }
-function noteOrigin(text, vault, source, deadline) {
+var placeOf = (s) => ({ ...s.alone ? { alone: true } : {}, ...s.listed ? { listed: true } : {} });
+function noteOrigin(text, vault, source, deadline, from) {
   if (!text.includes(PLACEHOLDER_PREFIX)) return;
   try {
     const lookup = vault.lookup();
@@ -9344,30 +9406,53 @@ function noteOrigin(text, vault, source, deadline) {
       return match;
     });
     const items = [...secrets].map((secret) => ({ secret, ruleId: SENSITIVE_RULE, source }));
-    for (const s of sensitiveSpans(raw, deadline).spans)
-      items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...s.alone ? { alone: true } : {} });
+    for (const s of sensitiveSpans(raw, deadline, from).spans) items.push({ secret: raw.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...placeOf(s) });
     vault.noteSensitive(items.filter(({ secret }) => !secret.includes(PLACEHOLDER_PREFIX)));
   } catch {
   }
 }
 var QUOTED = /^(["'`])[\s\S]*\1$/;
 var RAW_GROWTH_MAX = 4 * 1024 * 1024;
-function maskSensitiveValues(text, vault, source, deadline = Number.POSITIVE_INFINITY) {
-  if (isBinaryText(text)) return void 0;
-  const { spans, stop } = sensitiveSpans(text, deadline);
-  noteOrigin(text.slice(0, stop), vault, source, deadline);
-  const tail = stop < text.length ? `${stop > 0 && text[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
-  if (spans.length === 0) return text.slice(0, stop) + tail;
-  const placeholders = vault.recordSecrets(
-    spans.map((s) => ({ secret: text.slice(s.start, s.end), ruleId: SENSITIVE_RULE, source, ...s.alone ? { alone: true } : {} }))
-  );
+var sensitiveStart = () => ({ line: "", state: {}, lost: false });
+var OPEN_LINE_MAX = 1024 * 1024;
+function maskSensitiveValues(text, vault, source, deadline = Number.POSITIVE_INFINITY, cursor = sensitiveStart()) {
+  if (isBinaryText(text)) {
+    Object.assign(cursor, sensitiveStart(), { lost: true });
+    return void 0;
+  }
+  if (cursor.lost) {
+    const nl = text.indexOf("\n");
+    const rest = nl === -1 ? text : text.slice(0, nl);
+    const masked = nothingLeft(rest) ? rest : UNRESTORABLE_MARKER;
+    if (nl === -1) return masked;
+    cursor.lost = false;
+    const next = maskSensitiveValues(text.slice(nl), vault, source, deadline, cursor);
+    return next === void 0 ? void 0 : masked + next;
+  }
+  const out = cursor.line.length;
+  const whole = cursor.line + text;
+  const before = cursor.state;
+  const { spans: all, stop: end, open: open2 } = sensitiveSpans(whole, deadline, before);
+  const stop = Math.max(end, out);
+  noteOrigin(whole.slice(0, end), vault, source, deadline, before);
+  const late = end < whole.length;
+  if (late || whole.length - open2.at > OPEN_LINE_MAX) Object.assign(cursor, sensitiveStart(), { lost: !whole.endsWith("\n") });
+  else Object.assign(cursor, { line: whole.slice(open2.at), state: open2.state });
+  const tail = late ? `${stop > out && whole[stop - 1] !== "\n" ? "\n" : ""}${SENSITIVE_LATE_NOTICE}` : "";
+  const spans = all.filter((s) => s.end > out && !(s.start < out && nothingLeft(whole.slice(out, s.end))));
+  if (spans.length === 0) return whole.slice(out, stop) + tail;
+  const values = spans.map((s) => whole.slice(s.start, s.end));
+  const known = spans.map((s, i) => s.start >= out || !values[i].includes(UNRESTORABLE_MARKER));
+  const placeholders = vault.recordSecrets(spans.flatMap((s, i) => known[i] ? [{ secret: values[i], ruleId: SENSITIVE_RULE, source, ...placeOf(s) }] : []));
   const pieces = [];
-  let at = 0;
+  let at = out;
+  let n = 0;
   spans.forEach((s, i) => {
-    pieces.push(text.slice(at, s.start), placeholders[i]);
+    const placeholder = known[i] ? placeholders[n++] : UNRESTORABLE_MARKER;
+    pieces.push(whole.slice(at, Math.max(at, s.start)), s.start < out ? UNRESTORABLE_MARKER : placeholder);
     at = s.end;
   });
-  pieces.push(text.slice(at, stop), tail);
+  pieces.push(whole.slice(at, stop), tail);
   return pieces.join("");
 }
 function maskSensitiveText(text, vault, source, cfg, deadline) {
@@ -9457,6 +9542,13 @@ var LOADED_PLAIN = /* @__PURE__ */ new Set([
   "production",
   "staging"
 ]);
+function restoredNumbers(vault) {
+  try {
+    return vault.entries().filter((e) => e.restored && /^\d{6,64}$/.test(e.secret)).map(({ secret, placeholder }) => ({ secret, placeholder })).sort((a, b) => b.secret.length - a.secret.length).slice(0, KNOWN_VALUES_MAX);
+  } catch {
+    return [];
+  }
+}
 function loadedValues(vault, placeholders) {
   let lookup;
   try {
@@ -9561,7 +9653,7 @@ function recordScrubPass(secrets, path = scrubStatePath()) {
 function readRange(fd, start, end) {
   const out = Buffer.alloc(Math.max(0, end - start));
   for (let at = 0; at < out.length; ) {
-    const n = readSync(fd, out, at, out.length - at, start + at);
+    const n = readSync2(fd, out, at, out.length - at, start + at);
     if (n === 0) return out.subarray(0, at);
     at += n;
   }
@@ -9571,7 +9663,7 @@ function* readAll(fd, size) {
   const out = Buffer.allocUnsafe(size);
   let at = 0;
   while (at < size) {
-    const n = readSync(fd, out, at, Math.min(READ_CHUNK, size - at), at);
+    const n = readSync2(fd, out, at, Math.min(READ_CHUNK, size - at), at);
     if (n === 0) break;
     at += n;
     yield;
@@ -9597,16 +9689,21 @@ function* prefixHashes(buf, a, b) {
   return a <= b ? [first, second] : [second, first];
 }
 var vaultHashOf = (entries, count) => hashOf(
-  entries.slice(0, count).map((e) => e.assignedOnly ? `${e.placeholder} assigned${e.alone ? ` ${e.alone}` : ""}` : e.placeholder).join("\n")
+  entries.slice(0, count).map((e) => e.assignedOnly ? `${e.placeholder} assigned${e.alone ? ` ${e.alone}` : ""}${e.listed ? " listed" : ""}` : e.placeholder).join("\n")
 );
 function allowlistHash(allowlist) {
   const list = (v) => [...new Set(v ?? [])].sort();
   return hashOf(JSON.stringify([list(allowlist?.sha256), list(allowlist?.rules), list(allowlist?.paths)]));
 }
+var isWord = (secret) => /^[A-Za-z]+$/.test(secret);
 var knownValues = (vault) => vault.entries().map((e) => ({
   placeholder: e.placeholder,
   secret: e.secret,
-  ...searchedEverywhere(e) ? {} : { assignedOnly: true, ...e.alone ? { alone: aloneScope(e.secret) } : {} }
+  ...searchedEverywhere(e) ? {} : {
+    assignedOnly: true,
+    ...e.alone ? { alone: aloneScope(e.secret) } : {},
+    ...e.listed && !(isWord(e.secret) && aloneScope(e.secret) === "line") ? { listed: true } : {}
+  }
 }));
 var DryVault = class {
   constructor(real) {
@@ -10254,7 +10351,7 @@ function* scrubFilesSteps(targets, realVault, opts = {}) {
   } finally {
     for (const fd of fds) {
       try {
-        closeSync3(fd);
+        closeSync4(fd);
       } catch {
       }
     }
@@ -10270,7 +10367,7 @@ function openTarget(path, dryRun, result) {
     return void 0;
   }
   try {
-    return { path, target, fd: openSync3(target, dryRun ? "r" : "r+") };
+    return { path, target, fd: openSync4(target, dryRun ? "r" : "r+") };
   } catch {
     result.status = "error";
     return void 0;
@@ -10278,7 +10375,7 @@ function openTarget(path, dryRun, result) {
 }
 var validCursor = (n, size) => Number.isSafeInteger(n) && n >= 0 && n <= size;
 function* detectOpen(file, state, vault, opts, deadline, out) {
-  const st = fstatSync(file.fd);
+  const st = fstatSync2(file.fd);
   if (!st.isFile()) throw new Error("not a regular file");
   opts.onPhase?.("read");
   const buf = yield* readAll(file.fd, st.size);
@@ -10398,7 +10495,7 @@ function* maskOpen(file, all, opts) {
 function* maskRegion(file, lines, from, values, opts, deadline) {
   const { buf } = file;
   const size = buf.length;
-  const needles = [...new Map(values.map((v) => [v.secret, v]))].map(([s, { assignedOnly, alone }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone })).filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
+  const needles = [...new Map(values.map((v) => [v.secret, v]))].map(([s, { assignedOnly, alone, listed }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone, listed })).filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
   const reach = needles.reduce((n, k) => Math.max(n, k.bytes.length * 6), 0);
   let start = yield* boundaryBefore(buf, lines, from);
@@ -10409,7 +10506,7 @@ function* maskRegion(file, lines, from, values, opts, deadline) {
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences = [];
-    for (const { bytes: needle, assignedOnly, alone } of needles) {
+    for (const { bytes: needle, assignedOnly, alone, listed } of needles) {
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);
@@ -10417,7 +10514,7 @@ function* maskRegion(file, lines, from, values, opts, deadline) {
         if (insidePlaceholder(buf, s, e) || !(yield* allows(lines, s, e))) continue;
         if (assignedOnly) {
           const line = yield* lines.at(s);
-          if (!assigned(buf, line, s, e) && !(alone && standsAlone(buf, line, s, e, alone))) continue;
+          if (!assigned(buf, line, s, e) && !(alone && standsAlone(buf, line, s, e, alone)) && !(listed && listedIn(buf, line, s, e))) continue;
         }
         occurrences.push({ start: s, end: e });
       }
@@ -10456,6 +10553,21 @@ function standsAlone(buf, line, start, end, scope) {
   if (nl === -1 && lead > from) return false;
   return LINE_PREFIX.test(nl === -1 ? before : before.slice(nl + 2)) && /^[ \t\r]*(?:\\r)?(?:$|\\n)/.test(after);
 }
+function listedIn(buf, line, start, end) {
+  const literal = literalAt(line, start, end);
+  const [from, to] = literal ?? [line.start, line.end];
+  if (literal) {
+    if (isKey(buf, to, line.end)) return false;
+    if (start === from && end === to) return /^\s*\[/.test(buf.toString("latin1", line.start, Math.min(line.end, line.start + 64)));
+  }
+  const lead = Math.max(from, start - PREFIX_REACH);
+  const before = `${lead > from ? "\0" : ""}${buf.toString("utf8", lead, start)}`;
+  const tail = Math.min(to, end + PREFIX_REACH);
+  const after = `${buf.toString("utf8", end, tail)}${tail < to ? "\0" : ""}`;
+  return LISTED_BEFORE.test(before) && LISTED_AFTER.test(after);
+}
+var LISTED_BEFORE = /(?:^|[[,\n]|\\n)(?:[ \t\r]|\\[rt])*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|))?(?:[ \t]|\\t)*\\*"$/;
+var LISTED_AFTER = /^\\*"(?:[ \t\r]|\\[rt])*(?:$|\n|\\n|\]|,(?:\s|\\[nrt])*(?:$|\0|\\*"|[\d[{-]|true|false|null))/;
 function isKey(buf, close, lineEnd) {
   let k = close + 1;
   while (k < lineEnd && isSpace(buf[k])) k++;
@@ -10497,13 +10609,13 @@ function* writeSpans(file, spans, opts) {
     const n = span.raw.length;
     const mask = Buffer.alloc(n, MASK);
     if (span.raw.equals(mask)) continue;
-    const now = statSync6(file.path);
+    const now = statSync7(file.path);
     if (now.dev !== st.dev || now.ino !== st.ino) {
       file.moved = true;
       out.skipped += spans.slice(i).reduce((c, s) => c + s.count, 0);
       return;
     }
-    if (fstatSync(fd).size < span.start + n || !readRange(fd, span.start, span.start + n).equals(span.raw)) {
+    if (fstatSync2(fd).size < span.start + n || !readRange(fd, span.start, span.start + n).equals(span.raw)) {
       out.skipped += span.count;
       continue;
     }
@@ -10519,7 +10631,7 @@ function* writeSpans(file, spans, opts) {
 }
 var HOLE_CHUNK = 64 * 1024;
 function undoHole(fd, seen, offset, n) {
-  if (offset === 0 || fstatSync(fd).size !== offset + n) return false;
+  if (offset === 0 || fstatSync2(fd).size !== offset + n) return false;
   if (seen[offset - 1] === 0 || readRange(fd, offset - 1, offset)[0] !== 0) return false;
   let start = offset;
   while (start > 0) {
@@ -10579,7 +10691,7 @@ function opencodeLogs(env = process.env) {
     if (!name.endsWith(".log")) continue;
     const path = join8(dir, name);
     try {
-      const st = lstatSync3(path);
+      const st = lstatSync4(path);
       if (st.isFile()) logs.push({ path, mtime: st.mtimeMs });
     } catch {
     }
@@ -10632,7 +10744,7 @@ var UntrustedRefused = class extends Error {
 };
 var isLink = (path) => {
   try {
-    return lstatSync3(path).isSymbolicLink();
+    return lstatSync4(path).isSymbolicLink();
   } catch {
     return false;
   }
@@ -10647,7 +10759,7 @@ function trustedDir(dir, what) {
   } catch (err) {
     if (err.code !== "EEXIST") throw err;
   }
-  const st = lstatSync3(dir);
+  const st = lstatSync4(dir);
   if (st.isSymbolicLink()) throw new SymlinkRefused(what);
   if (!st.isDirectory()) throw new Error(`the scrub ${what} is not a directory`);
   checkOwned(st, what);
@@ -10661,14 +10773,14 @@ function openScrubDir(home) {
 function openNoFollow(path, flags, what, mode) {
   let fd;
   try {
-    fd = openSync4(path, flags | NOFOLLOW, mode);
+    fd = openSync5(path, flags | NOFOLLOW, mode);
   } catch (err) {
     const code = err.code;
     if (code === "ELOOP" || code === "EMLINK" || code === "EEXIST" && isLink(path)) throw new SymlinkRefused(what);
     throw err;
   }
   if (NOFOLLOW === 0 && isLink(path)) {
-    closeSync4(fd);
+    closeSync5(fd);
     throw new SymlinkRefused(what);
   }
   return fd;
@@ -10689,7 +10801,7 @@ var HomeGone = class extends Error {
 };
 var homeExists = (home) => {
   try {
-    return statSync7(home).isDirectory();
+    return statSync8(home).isDirectory();
   } catch {
     return false;
   }
@@ -10703,7 +10815,7 @@ function uninstalling(home = defaultVaultHome()) {
   const path = uninstallTombstone(home);
   let st;
   try {
-    st = lstatSync3(path);
+    st = lstatSync4(path);
   } catch {
     return false;
   }
@@ -10725,14 +10837,14 @@ function lockHolder(path) {
   }
   try {
     const buf = Buffer.alloc(512);
-    const text = buf.toString("utf8", 0, readSync2(fd, buf, 0, buf.length, 0));
+    const text = buf.toString("utf8", 0, readSync3(fd, buf, 0, buf.length, 0));
     const [pid, host, time] = text.trim().split(/\s+/);
     if (!pid || !/^\d+$/.test(pid)) return void 0;
     return { pid: Number(pid), host: time !== void 0 ? host : void 0 };
   } catch {
     return void 0;
   } finally {
-    closeSync4(fd);
+    closeSync5(fd);
   }
 }
 function isStale(path, mtimeMs) {
@@ -10759,7 +10871,7 @@ function tryLock(home, path = lockPath(home)) {
       if (err.code !== "EEXIST") throw err;
       let st;
       try {
-        st = lstatSync3(path);
+        st = lstatSync4(path);
       } catch {
         continue;
       }
@@ -10777,7 +10889,7 @@ function tryLock(home, path = lockPath(home)) {
 function unlock(fd, home, path = lockPath(home)) {
   heldLocks.delete(path);
   const ours = stillAt(path, fd);
-  closeSync4(fd);
+  closeSync5(fd);
   try {
     if (ours) unlinkSync2(path);
   } catch {
@@ -10792,8 +10904,8 @@ function touchLock(home, path = lockPath(home)) {
 }
 function stillAt(path, fd) {
   try {
-    const now = lstatSync3(path);
-    const open2 = fstatSync2(fd);
+    const now = lstatSync4(path);
+    const open2 = fstatSync3(fd);
     return now.ino === open2.ino && now.dev === open2.dev;
   } catch {
     return false;
@@ -10835,7 +10947,7 @@ function historyAt(path, name) {
   for (let hop = 0; ; hop++) {
     let st;
     try {
-      st = lstatSync3(at);
+      st = lstatSync4(at);
     } catch {
       return false;
     }
@@ -10851,7 +10963,7 @@ function historyAt(path, name) {
   const real = resolved(path);
   if (real === void 0 || basename4(real) !== name) return false;
   try {
-    return statSync7(real).isFile();
+    return statSync8(real).isFile();
   } catch {
     return false;
   }
@@ -10913,9 +11025,9 @@ function queue(targets, home, env) {
       const fd = openNoFollow(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, "queue entry", 384);
       try {
         writeSync3(fd, path);
-        ino = fstatSync2(fd).ino;
+        ino = fstatSync3(fd).ino;
       } finally {
-        closeSync4(fd);
+        closeSync5(fd);
       }
       renameSync4(tmp, entry);
     } catch (err) {
@@ -10926,7 +11038,7 @@ function queue(targets, home, env) {
     }
     if (!existed && countEntries(dir) > QUEUE_CAP) {
       try {
-        const now = lstatSync3(entry);
+        const now = lstatSync4(entry);
         if (!now.isSymbolicLink() && now.ino === ino) {
           unlinkSync2(entry);
           dropped.push(target);
@@ -10955,12 +11067,12 @@ function readEntry(file) {
     return err instanceof SymlinkRefused ? "drop" : void 0;
   }
   try {
-    const st = fstatSync2(fd);
+    const st = fstatSync3(fd);
     if (!st.isFile() || st.size > ENTRY_MAX_BYTES) return "drop";
     const buf = Buffer.alloc(st.size);
     let at = 0;
     while (at < buf.length) {
-      const n = readSync2(fd, buf, at, buf.length - at, at);
+      const n = readSync3(fd, buf, at, buf.length - at, at);
       if (n === 0) break;
       at += n;
     }
@@ -10968,7 +11080,7 @@ function readEntry(file) {
   } catch {
     return void 0;
   } finally {
-    closeSync4(fd);
+    closeSync5(fd);
   }
 }
 function readQueue(home, stuck, env) {
@@ -10979,7 +11091,7 @@ function readQueue(home, stuck, env) {
     const file = join8(dir, name);
     if (!ENTRY.test(name)) {
       try {
-        if (name.startsWith(".") && Date.now() - lstatSync3(file).mtimeMs > LOCK_STALE_MS2 && !drop(file)) stuck.add(name);
+        if (name.startsWith(".") && Date.now() - lstatSync4(file).mtimeMs > LOCK_STALE_MS2 && !drop(file)) stuck.add(name);
       } catch {
       }
       continue;
@@ -10997,7 +11109,7 @@ function readQueue(home, stuck, env) {
 }
 function release(entry, stuck) {
   try {
-    const now = lstatSync3(entry.file);
+    const now = lstatSync4(entry.file);
     if (now.isSymbolicLink() || now.ino !== entry.ino || now.dev !== entry.dev) return;
     const again = readEntry(entry.file);
     if (again === "drop" || again?.text !== entry.path) return;
@@ -11039,7 +11151,7 @@ var GROUP_BYTES = 64 * 1024 * 1024;
 var GROUP_FILES = 64;
 var sizeOf = (path) => {
   try {
-    return statSync7(path).size;
+    return statSync8(path).size;
   } catch {
     return 0;
   }
@@ -11219,8 +11331,111 @@ var AUTO_PASS_FLAG = "--background";
 var OPENCODE_LOG_SETTLE_FLAG = "--settle-opencode-log";
 
 // src/hooks/patch.ts
-import { accessSync as accessSync2, closeSync as closeSync5, constants as constants2, fstatSync as fstatSync3, openSync as openSync5, readSync as readSync3, statSync as statSync8 } from "fs";
+import { accessSync as accessSync2, constants as constants3, statSync as statSync9 } from "fs";
 import { basename as basename5, dirname as dirname7, resolve as resolve6 } from "path";
+
+// src/hooks/codex-patch.ts
+var white = (c) => c >= 9 && c <= 13 || c === 32 || c === 133 || c === 160 || c === 5760 || c >= 8192 && c <= 8202 || c === 8232 || c === 8233 || c === 8239 || c === 8287 || c === 12288;
+function trimEnd(s) {
+  let end = s.length;
+  while (end > 0 && white(s.charCodeAt(end - 1))) end--;
+  return s.slice(0, end);
+}
+function trim(s) {
+  let start = 0;
+  while (start < s.length && white(s.charCodeAt(start))) start++;
+  return trimEnd(s.slice(start));
+}
+var BEGIN = "*** Begin Patch";
+var END = "*** End Patch";
+var ENVIRONMENT = "*** Environment ID:";
+var MOVE = "*** Move to: ";
+var END_OF_FILE = "*** End of File";
+var withoutReturn = (line) => line.endsWith("\r") ? line.slice(0, -1) : line;
+var bounded = (lines) => lines.length > 0 && trim(lines[0]) === BEGIN && trim(lines.at(-1)) === END;
+function parsePatch(patch) {
+  let lines = trim(patch).split("\n").map(withoutReturn);
+  if (!bounded(lines)) {
+    if (!/^<<(?:EOF|'EOF'|"EOF")$/.test(lines[0]) || !lines.at(-1).endsWith("EOF") || lines.length < 4) return void 0;
+    lines = lines.slice(1, -1);
+    if (!bounded(lines)) return void 0;
+  }
+  const files = [];
+  let environment;
+  let mode = "start";
+  const unfinished = () => {
+    const file = files.at(-1);
+    return file?.kind === "Update" && (file.chunks.length === 0 || emptyChunk(file.chunks.at(-1)));
+  };
+  const header = (line) => {
+    if (mode === "start" && line.startsWith(ENVIRONMENT)) {
+      const id = trim(line.slice(ENVIRONMENT.length));
+      if (environment !== void 0 || id === "") return void 0;
+      environment = id;
+      return true;
+    }
+    const kind = line === END ? "End" : /^\*\*\* (Add|Delete|Update) File: /.exec(line)?.[1];
+    if (kind === void 0) return false;
+    if (unfinished()) return void 0;
+    if (kind === "End") mode = "ended";
+    else {
+      mode = kind;
+      files.push({ kind: mode, path: line.slice(`*** ${kind} File: `.length), chunks: [] });
+    }
+    return true;
+  };
+  for (const l of lines.slice(1, -1)) {
+    const line = withoutReturn(l);
+    if (mode === "ended") {
+      if (trim(line) !== "") return void 0;
+      continue;
+    }
+    if (mode !== "Update") {
+      const taken2 = header(trim(line));
+      if (taken2 === void 0 || !taken2 && !(mode === "Add" && line.startsWith("+"))) return void 0;
+      continue;
+    }
+    const text = trimEnd(line);
+    const taken = header(text);
+    if (taken === void 0) return void 0;
+    if (taken) continue;
+    if (!updateLine(files.at(-1), line, text)) return void 0;
+  }
+  return unfinished() ? void 0 : { files, environment };
+}
+var emptyChunk = (chunk) => chunk !== void 0 && chunk.old.length === 0 && chunk.added === 0;
+function updateLine(file, line, text) {
+  const { chunks } = file;
+  const last = chunks.at(-1);
+  const opens = text === "@@" || text.startsWith("@@ ");
+  if (last?.atEnd) {
+    if (text === "") return true;
+    if (!opens) return false;
+  }
+  if (!last && file.moveTo === void 0 && text.startsWith(MOVE)) {
+    file.moveTo = text.slice(MOVE.length);
+    return true;
+  }
+  if (opens) {
+    if (emptyChunk(last)) return false;
+    chunks.push({ context: text === "@@" ? void 0 : text.slice(3), old: [], added: 0, atEnd: false });
+    return true;
+  }
+  if (text === END_OF_FILE) {
+    if (emptyChunk(last)) return false;
+    if (last) last.atEnd = true;
+    return true;
+  }
+  const marker = line[0];
+  if (marker !== void 0 && marker !== " " && marker !== "+" && marker !== "-") return false;
+  if (!last) chunks.push({ old: [], added: 0, atEnd: false });
+  const chunk = chunks.at(-1);
+  if (marker !== "+") chunk.old.push(line.slice(1));
+  if (marker !== "-") chunk.added++;
+  return true;
+}
+
+// src/hooks/patch.ts
 var isPatchTool = (name) => /^(?:apply_)?patch$/i.test(name);
 function patchLines(text, at, value) {
   const marker = text[text.lastIndexOf("\n", at - 1) + 1];
@@ -11230,12 +11445,12 @@ ${marker}`) : value;
 var FILE_MAX = 8 * 1024 * 1024;
 
 // src/hooks/policy.ts
-import { readFileSync as readFileSync9, statSync as statSync10 } from "fs";
+import { readFileSync as readFileSync9, statSync as statSync11 } from "fs";
 import { basename as basename9, isAbsolute as isAbsolute8, join as join12, relative as relative5, resolve as resolve10 } from "path";
 
 // src/install/shell.ts
 import { spawnSync } from "child_process";
-import { closeSync as closeSync6, existsSync as existsSync5, fstatSync as fstatSync4, lstatSync as lstatSync4, mkdirSync as mkdirSync7, openSync as openSync6, readFileSync as readFileSync7 } from "fs";
+import { closeSync as closeSync6, existsSync as existsSync5, fstatSync as fstatSync4, lstatSync as lstatSync5, mkdirSync as mkdirSync7, openSync as openSync6, readFileSync as readFileSync7 } from "fs";
 import { homedir as homedir7 } from "os";
 import { basename as basename6, isAbsolute as isAbsolute5, join as join9, resolve as resolve7 } from "path";
 var rcState = () => join9(defaultVaultHome(), "shell-rc.json");
@@ -11736,7 +11951,7 @@ function promptScopeViolations(scopes, prompt, cwd) {
 
 // src/hooks/tool-decisions.ts
 import { createHash as createHash5, randomUUID } from "crypto";
-import { existsSync as existsSync6, mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync8, renameSync as renameSync5, rmSync as rmSync3, statSync as statSync9, unlinkSync as unlinkSync3, writeFileSync } from "fs";
+import { existsSync as existsSync6, mkdirSync as mkdirSync8, readdirSync as readdirSync4, readFileSync as readFileSync8, renameSync as renameSync5, rmSync as rmSync3, statSync as statSync10, unlinkSync as unlinkSync3, writeFileSync } from "fs";
 import { basename as basename8, isAbsolute as isAbsolute7, join as join11, resolve as resolve9 } from "path";
 
 // src/hooks/walk.ts
@@ -11797,7 +12012,7 @@ function pruneCopies(dir) {
   try {
     for (const name of readdirSync4(dir)) {
       const path = join11(dir, name);
-      if (now - statSync9(path).mtimeMs > COPY_MAX_AGE_MS) rmSync3(path, { force: true });
+      if (now - statSync10(path).mtimeMs > COPY_MAX_AGE_MS) rmSync3(path, { force: true });
     }
   } catch {
   }
@@ -11819,6 +12034,7 @@ function recordRestoredValues(path, values) {
   const all = [.../* @__PURE__ */ new Set([...held?.path === path ? held.values ?? [] : [], ...values])];
   writeFileAtomic(copyPath(path), JSON.stringify({ path, createdAt: Date.now(), values: all }), 384);
 }
+var asking = false;
 function liveEntry(file) {
   let entry;
   try {
@@ -11830,7 +12046,7 @@ function liveEntry(file) {
   if (entry.values !== void 0 && !(Array.isArray(entry.values) && entry.values.every((v) => typeof v === "string"))) return void 0;
   const drop2 = () => {
     try {
-      rmSync3(file, { force: true });
+      if (!asking) rmSync3(file, { force: true });
     } catch {
     }
     return void 0;
@@ -11838,7 +12054,7 @@ function liveEntry(file) {
   if (Date.now() - entry.createdAt > COPY_MAX_AGE_MS) return drop2();
   let st;
   try {
-    st = statSync9(entry.path);
+    st = statSync10(entry.path);
   } catch (err) {
     return err.code === "ENOENT" || err.code === "ENOTDIR" ? drop2() : entry;
   }
@@ -11847,6 +12063,7 @@ function liveEntry(file) {
     return same ? entry : drop2();
   }
   if (st.ctimeMs < entry.createdAt - CTIME_SLACK_MS) return drop2();
+  if (asking) return entry;
   try {
     writeFileAtomic(file, JSON.stringify({ ...entry, pin: { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs } }), 384);
   } catch {
@@ -12219,7 +12436,7 @@ function loadedValues2(files, allowlist) {
     const deadline = performance.now() + LOAD_DEADLINE_MS;
     const out = /* @__PURE__ */ new Set();
     for (const file of new Set(files)) {
-      const st = statSync10(file);
+      const st = statSync11(file);
       if (!st.isFile() || st.size > LOAD_CAP) return void 0;
       const masked = maskSensitiveText(readFileSync9(file, "utf8"), vault, "secretgate:load", { allowlist }, deadline);
       if (masked === void 0 || masked.includes(SENSITIVE_LATE_NOTICE)) return void 0;
@@ -12292,7 +12509,7 @@ function preToolPolicy(call2, cfg, cwd, opts) {
     if (decision && analysis && (scope || sensitive)) {
       const base = shellCwd(call2, cwd);
       const carrying = scope ? { loads: [] } : carryingGroups(analysis, cfg.allowlist, base);
-      if (!scope && sensitive && decision.action === "mask-output" && carrying.groups && carrying.loads.length > 0 && !readsSensitiveData(analysis, cfg.allowlist, base)) {
+      if (!opts.classify && !scope && sensitive && decision.action === "mask-output" && carrying.groups && carrying.loads.length > 0 && !readsSensitiveData(analysis, cfg.allowlist, base)) {
         const values = loadedValues2(carrying.loads, cfg.allowlist);
         if (values)
           decision = strongest([...decisions.filter((d) => d !== sensitive), { action: "mask-output", reason: loadReason(carrying.loads, base), values }]) ?? decision;
@@ -12423,9 +12640,13 @@ var SEARCH_GLOB = /* @__PURE__ */ new Set(["glob", "find_files", "file_search"])
 var SEARCH_GREP = /* @__PURE__ */ new Set(["grep", "search", "search_files", "codesearch"]);
 var str = (v) => typeof v === "string" && v.length > 0 ? v : void 0;
 function patchPaths(patch) {
-  const out = [];
-  for (const m of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): *(.+?) *$/gm)) out.push(m[1]);
-  return out;
+  const files = parsePatch(patch)?.files;
+  const named = files ? files.flatMap((f) => [f.path, ...f.moveTo === void 0 ? [] : [f.moveTo]]) : patch.split(/[\n\r\u2028\u2029]/).flatMap((line) => /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/.exec(trim(line.trim()))?.[1] ?? []);
+  return [...new Set(named.flatMap((path) => files ? [path, trim(path.trim())] : [trim(path.trim())]))].filter((path) => path !== "");
+}
+function shellPatchPaths(command) {
+  const text = typeof command === "string" ? command : command.map(String).join("\n");
+  return /\bapply_?patch\b/.test(text) ? patchPaths(text) : [];
 }
 function filePaths(input) {
   const out = [];
@@ -12461,13 +12682,7 @@ function filePaths(input) {
   }
   return [...new Set(out)];
 }
-function patchText(input) {
-  for (const key of ["patchText", "patch", "input", "command", "diff"]) {
-    const v = input[key];
-    if (typeof v === "string" && v.includes("*** ")) return v;
-  }
-  return void 0;
-}
+var patchTexts = (input) => ["patchText", "patch", "input", "command", "diff"].map((key) => input[key]).filter((v) => typeof v === "string" && v.includes("*** "));
 function extractToolCall(toolName, toolInput) {
   const name = toolName.toLowerCase().replace(/^functions\./, "").replace(/^mcp__.*__/, "");
   if (typeof toolInput === "string") {
@@ -12477,8 +12692,8 @@ function extractToolCall(toolName, toolInput) {
   }
   const input = toolInput && typeof toolInput === "object" ? toolInput : {};
   if (PATCH.has(name)) {
-    const patch = patchText(input);
-    return { kind: "patch", paths: patch ? patchPaths(patch) : filePaths(input) };
+    const patches = patchTexts(input);
+    return { kind: "patch", paths: patches.length > 0 ? patches.flatMap(patchPaths) : filePaths(input) };
   }
   if (SHELL.has(name)) {
     const cmd = input.cmd ?? input.command;
@@ -12499,10 +12714,20 @@ function extractToolCall(toolName, toolInput) {
 }
 
 // src/mask-stream.ts
-import { closeSync as closeSync7, constants as constants3, lstatSync as lstatSync5, openSync as openSync7, readSync as readSync4, rmdirSync, unlinkSync as unlinkSync4, writeSync as writeSync4 } from "fs";
+import { closeSync as closeSync7, constants as constants4, lstatSync as lstatSync6, openSync as openSync7, readSync as readSync4, rmdirSync, unlinkSync as unlinkSync4, writeSync as writeSync4 } from "fs";
 import { basename as basename10, join as join13 } from "path";
 import { StringDecoder } from "string_decoder";
-var UNRESTORABLE_MARKER = "[secretgate:masked]";
+
+// src/credential-names.ts
+var WORDS = new Set(
+  "PASSWORD PASSWORDS PASSWD PASS PASSPHRASE PWD SECRET SECRETS TOKEN TOKENS KEY KEYS APIKEY APIKEYS CREDENTIAL CREDENTIALS CREDS AUTH PAT DSN".split(" ")
+);
+var NAMES = new Set("SSHPASS PGPASS DBPASS DBPWD MYSQLPASS MYSQLPWD SMTPPASS MAILPASS FTPPASS USERPASS ROOTPASS ADMINPASS".split(" "));
+var ABOUT = new Set(
+  "SOCK SOCKET FILE FILES PATH DIR NAME HOST PORT TTL TYPE METHOD EXPIRY EXPIRES EXPIRATION LENGTH SIZE COUNT MAX MIN LIMIT PUBLIC".split(" ")
+);
+
+// src/mask-stream.ts
 var MarkerFallbackVault = class extends Vault {
   /** Whether a value had to become the marker. */
   marked = false;
@@ -12583,7 +12808,7 @@ function writesHostLoaded(tool, args, project) {
   try {
     const call2 = extractToolCall(tool, args);
     const cwd = typeof args.workdir === "string" ? resolve11(project, args.workdir) : project;
-    const paths = call2.kind === "shell" && call2.command !== void 0 ? analyzeShell(call2.command, { cwd }).refs.filter((r) => r.kind === "write").map((r) => r.path) : call2.paths;
+    const paths = call2.kind === "shell" && call2.command !== void 0 ? analyzeShell(call2.command, { cwd }).refs.filter((r) => r.kind === "write").map((r) => r.path).concat(shellPatchPaths(call2.command)) : call2.paths;
     return paths.some((p) => hostLoadedFile(p, cwd));
   } catch {
     return false;
@@ -12599,7 +12824,7 @@ function attachedPath(part) {
 }
 function maskedAttachment(path, allowlist, budget) {
   try {
-    const st = statSync11(path);
+    const st = statSync12(path);
     if (!st.isFile() || st.size > budget.left || performance.now() >= budget.deadline) return void 0;
     budget.left -= st.size;
     return maskSensitiveText(readFileSync10(path, "utf8"), maskingVault(), "opencode:attachment", { allowlist }, budget.deadline);
@@ -12667,6 +12892,9 @@ function redactionMemo() {
     };
   };
 }
+var WRITTEN_CALLS_MAX = 4096;
+var WRITTEN_CHARS_MAX = 16 * 1024 * 1024;
+var CALL_ID_KEYS = /* @__PURE__ */ new Set(["type", "id", "name", "toolCallId", "toolName"]);
 var WITHHELD = "[secretgate withheld this tool output: scan failed or output exceeded the scan budget]";
 var HISTORY_WITHHELD = "[secretgate withheld this part of the conversation: it could not be scanned safely]";
 var UNSCREENED_ATTACHMENTS = "[secretgate removed this prompt's attachments: they could not be checked]";
@@ -12746,8 +12974,33 @@ var SecretgatePlugin = {
         return "unknown";
       }
     };
-    await ctx.session.hook("context", async (event) => {
+    const written = /* @__PURE__ */ new Map();
+    let writtenSize = 0;
+    const rememberWritten = (id, strings2) => {
+      if (typeof id !== "string" || !id || ![...strings2].some(([now, before]) => now !== before)) return;
+      let size = 0;
+      for (const [now, before] of strings2) size += now.length + before.length;
+      writtenSize += size - (written.get(id)?.size ?? 0);
+      written.delete(id);
+      written.set(id, { strings: strings2, size });
+      for (const [oldest, { size: freed }] of written) {
+        if (written.size <= WRITTEN_CALLS_MAX && writtenSize <= WRITTEN_CHARS_MAX) break;
+        written.delete(oldest);
+        writtenSize -= freed;
+      }
+    };
+    const redactHistory = async (event) => {
       const messages = Array.isArray(event?.messages) ? event.messages : [];
+      for (const message of messages) {
+        for (const part of Array.isArray(message?.content) ? message.content : []) {
+          const strings2 = part?.type === "tool-call" ? written.get(String(part.id ?? part.toolCallId))?.strings : void 0;
+          if (!strings2) continue;
+          try {
+            mutateStringsInPlace(part, (s) => strings2.get(s) ?? s);
+          } catch {
+          }
+        }
+      }
       let off = false;
       try {
         off = isOff(event?.sessionID);
@@ -12755,6 +13008,7 @@ var SecretgatePlugin = {
       }
       if (off) return;
       let redact;
+      let numbers = [];
       for (const message of messages) {
         for (const part of Array.isArray(message?.content) ? message.content : []) {
           const tool = part?.type === "tool-call" || part?.type === "tool-result";
@@ -12767,9 +13021,16 @@ var SecretgatePlugin = {
               const vault = maskingVault();
               const known = knownSensitiveValues(vault, allowlist);
               const until = performance.now() + SCAN_DEADLINE_MS / 4;
+              numbers = restoredNumbers(vault);
               const rules = eventRedactor(vault, "opencode:history", allowlist);
               redact = remembered(allowlist, known.length > 0 ? (s) => rules(maskKnownValues(s, known, until)) : rules);
             }
+            if (part.type === "tool-call" && numbers.length > 0)
+              mutateStringsInPlace(
+                part,
+                (s) => s,
+                (key, value) => CALL_ID_KEYS.has(key) ? value : maskKnownValues(value, numbers)
+              );
             mutateStringsInPlace(part, redact);
           } catch {
             try {
@@ -12779,7 +13040,14 @@ var SecretgatePlugin = {
           }
         }
       }
-    });
+    };
+    await ctx.session.hook("context", redactHistory);
+    for (const name of ["compaction", "generate", "title"]) {
+      try {
+        await ctx.session.hook(name, redactHistory);
+      } catch {
+      }
+    }
     const screenPrompt = async (sessionID, parts) => {
       const kind = await sessionKind(sessionID);
       try {
@@ -13064,8 +13332,14 @@ ${notes.join("\n\n")}`;
           const used = /* @__PURE__ */ new Set();
           const place = isPatchTool(tool) ? patchLines : void 0;
           const lookup = vault.lookup();
-          mutateStringsInPlace(args, (s) => restorePlaceholders(s, vault, used, place).text);
+          const strings2 = /* @__PURE__ */ new Map();
+          mutateStringsInPlace(args, (s) => {
+            const { text } = restorePlaceholders(s, vault, used, place);
+            if (text !== s || !strings2.has(text)) strings2.set(text, s);
+            return text;
+          });
           rememberRestored(event, lookup, used);
+          if (used.size > 0) rememberWritten(event?.id ?? event?.callID ?? event?.callId, strings2);
           vault.markRestored(used);
         } catch {
         }
@@ -13087,16 +13361,16 @@ ${notes.join("\n\n")}`;
       const result = event.result;
       if (result === null || result === void 0) return;
       if (typeof result === "object") {
-        screenResult(result, event, tool, decision);
+        screenResult(result, event, tool, decision, restored);
         return;
       }
       if (typeof result !== "string") return;
       const holder = { content: [{ type: "text", text: result }] };
-      screenResult(holder, event, tool, decision);
+      screenResult(holder, event, tool, decision, restored);
       const content = Array.isArray(holder.content) ? holder.content : [];
       event.result = content.map((part) => typeof part?.text === "string" ? part.text : "").join("\n");
     });
-    const screenResult = (result, event, tool, decision) => {
+    const screenResult = (result, event, tool, decision, restored) => {
       try {
         const { off, cfg } = stateFor(event?.sessionID);
         const vault = maskingVault();
@@ -13107,7 +13381,8 @@ ${notes.join("\n\n")}`;
         }
         const kind = extractToolCall(tool, event?.input).kind;
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
-        const known = off ? [] : mergeKnown(knownSensitiveValues(vault, cfg.allowlist), decision?.values ? loadedValues(vault, decision.values) : []);
+        const mine = loadedValues(vault, [...restored.map((r) => r.placeholder), ...!off && decision?.values || []]);
+        const known = mergeKnown(off ? [] : knownSensitiveValues(vault, cfg.allowlist), mine);
         if (known.length > 0) {
           const until = performance.now() + SCAN_DEADLINE_MS / 4;
           mutateStringsInPlace(
