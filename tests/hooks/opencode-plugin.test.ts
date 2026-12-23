@@ -599,6 +599,40 @@ describe("OpenCode 2 events", () => {
     expect(JSON.stringify(result)).not.toContain(CODE);
   });
 
+  it("gives a completed call's result back its placeholders inside a longer word, while paused too", async () => {
+    const vault = new Vault();
+    const account = vault.recordSecret("48291673", "sensitive-file", "test");
+    const hex = vault.recordSecret(account.slice(-6), "sensitive-file", "test");
+    addPause({ scope: "session", target: "v2off", minutes: 60 });
+    for (const sessionID of ["v2on", "v2off"]) {
+      const input = { path: "notes.txt", content: `acct_${account} pin ${hex}` };
+      const event = { tool: "write", sessionID, id: `toolu_${sessionID}`, input };
+      await registered["execute.before"]!(event);
+      expect(input.content, sessionID).toBe(`acct_48291673 pin ${account.slice(-6)}`);
+      const result = { ...shellResult(input.content), metadata: { acct_48291673: 1, exit: 0 } };
+      await registered["execute.after"]!({ ...event, status: "completed", result });
+      expect(result.content[0].text, sessionID).toBe(`acct_${account} pin ${hex}`);
+      expect(JSON.stringify(result), sessionID).not.toContain("48291673");
+      // Another call that prints the same digits in a word of its own was given nothing.
+      const other = shellResult("order_48291673x");
+      await registered["execute.after"]!({ tool: "shell", sessionID, id: "toolu_other", status: "completed", input: { command: "ls" }, result: other });
+      expect(other.content[0].text, sessionID).toBe("order_48291673x");
+    }
+  });
+
+  it("masks a longer known value whole when a call's own value is a part of it", async () => {
+    const vault = new Vault();
+    const long = vault.recordSecret("Kite!48291673#Grove", "sensitive-file", "test");
+    const short = vault.recordSecret("48291673", "sensitive-file", "test");
+    vault.markRestored([long]);
+    const input = { path: "notes.txt", content: `id ${short}` };
+    const event = { tool: "write", sessionID: "v2l", id: "toolu_1", input };
+    await registered["execute.before"]!(event);
+    const result = shellResult("was Kite!48291673#Grove, id 48291673");
+    await registered["execute.after"]!({ ...event, status: "completed", result });
+    expect(result.content[0].text).toBe(`was ${long}, id ${short}`);
+  });
+
   it("loads in an OpenCode that has none of the hooks for its own requests", async () => {
     const names: string[] = [];
     const hook = async (name: string) => {

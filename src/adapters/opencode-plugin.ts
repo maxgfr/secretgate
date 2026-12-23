@@ -128,7 +128,7 @@ function maskedAttachment(path: string, allowlist: UserAllowlist, budget: Attach
 
 // The text with an @mention of `raw` replaced by `replacement`.
 function withholdMention(text: string, raw: string, replacement: string): string {
-  const esc = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const esc = escapeRegExp(raw);
   const re = new RegExp(`(^|[\\s(])@(?:"${esc}"|${esc}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
   return text.replace(re, (_m, lead: string) => lead + replacement);
 }
@@ -859,17 +859,25 @@ const SecretgatePlugin = {
         if (cfg.scopes.length > 0 && (kind === "search" || kind === "list")) filterListingResult(cfg.scopes, result, cwd, kind === "search");
         // Values masked before and now on disk, back verbatim (a Read of a file a write restored them into, a copy's `git diff`): their placeholders first.
         // A command that only loaded a sensitive file into its environment: that file's values too.
-        // The values restored into this very call: the model wrote placeholders, it gets placeholders back, while paused too.
-        const mine = loadedValues(vault, [...restored.map((r) => r.placeholder), ...((!off && decision?.values) || [])]);
-        const known = mergeKnown(off ? [] : knownSensitiveValues(vault, cfg.allowlist), mine);
-        if (known.length > 0) {
-          const until = performance.now() + SCAN_DEADLINE_MS / 4;
+        const known = off ? [] : mergeKnown(knownSensitiveValues(vault, cfg.allowlist), loadedValues(vault, decision?.values ?? []));
+        const until = performance.now() + SCAN_DEADLINE_MS / 4;
+        // The values restored into this very call first, inside a longer word
+        // too (`acct_<placeholder>` echoed), and while paused: the model wrote
+        // placeholders, it gets placeholders back.
+        if (restored.length > 0) {
+          const mask = restoredMasker(restored, known, until);
+          mutateStringsInPlace(
+            result,
+            (k) => (/^[A-Za-z_]+$/.test(k) ? k : mask(k)),
+            (k, v) => (STRUCTURAL_KEYS.has(k) ? v : mask(v)),
+          );
+        }
+        if (known.length > 0)
           mutateStringsInPlace(
             result,
             (s) => s,
             (k, v) => (STRUCTURAL_KEYS.has(k) ? v : maskKnownValues(v, known, until)),
           );
-        }
         mutateStringsInPlace(result, redact);
         // A sensitive read: every value left in the result is masked too,
         // under its own deadline (this runs in OpenCode's process).
@@ -896,11 +904,11 @@ const SecretgatePlugin = {
         const error = event.error;
         if (!error || typeof error !== "object") return;
         const { off, cfg } = stateFor(event.sessionID);
-        const rules = off ? undefined : eventRedactor(maskingVault(), `opencode:${tool}`, cfg.allowlist);
-        const redact = (s: string): string => {
-          const text = maskRestored(s, restored);
-          return rules ? rules(text) : text;
-        };
+        const vault = maskingVault();
+        const rules = off ? undefined : eventRedactor(vault, `opencode:${tool}`, cfg.allowlist);
+        const known = off || restored.length === 0 ? [] : knownSensitiveValues(vault, cfg.allowlist);
+        const mask = restoredMasker(restored, known, performance.now() + SCAN_DEADLINE_MS / 4);
+        const redact = (s: string): string => (rules ? rules(mask(s)) : mask(s));
         if (typeof error.message === "string") {
           const message = redact(error.message);
           if (message !== error.message) error.message = message;
@@ -914,19 +922,27 @@ const SecretgatePlugin = {
   },
 };
 
-// `text` with each of these values back to its placeholder, a word's part or
-// not; a value over several lines, each of its lines too: an error quotes the
-// one it stopped at.
-function maskRestored(text: string, values: readonly KnownValue[]): string {
+// Gives a text back with each of these values, restored into one call, as its
+// placeholder, a word's part or not; a value over several lines, each of its
+// lines too: an error quotes the one it stopped at. All in one pass, longest
+// first, and never inside a placeholder already there (a value may be a few
+// hexadecimal digits). `known`: a longer value that holds one of them goes
+// first, whole, or its ends would stay.
+function restoredMasker(values: readonly KnownValue[], known: readonly KnownValue[], deadline: number): (text: string) => string {
   const pieces = values.flatMap(({ secret, placeholder }) => [
     { secret, placeholder },
     ...(secret.includes("\n") ? secret.split(/\r?\n/).flatMap((line) => (line.trim().length >= 8 ? [{ secret: line.trim(), placeholder }] : [])) : []),
   ]);
-  pieces.sort((a, b) => b.secret.length - a.secret.length);
-  let out = text;
-  for (const { secret, placeholder } of pieces) if (secret.length >= 3) out = out.replaceAll(secret, () => placeholder);
-  return out;
+  const byText = new Map<string, string>();
+  for (const { secret, placeholder } of pieces.sort((a, b) => b.secret.length - a.secret.length))
+    if (secret.length >= 3 && !byText.has(secret)) byText.set(secret, placeholder);
+  if (byText.size === 0) return (text) => text;
+  const any = new RegExp(["SECRETGATE_[0-9a-f]{12,16}(?![0-9a-f])", ...[...byText.keys()].map(escapeRegExp)].join("|"), "g");
+  const holding = known.filter(({ secret }) => !byText.has(secret) && [...byText.keys()].some((mine) => secret.includes(mine)));
+  return (text) => maskKnownValues(text, holding, deadline).replace(any, (found) => byText.get(found) ?? found);
 }
+
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // A tool result's note, after what the model reads.
 function addNote(result: Record<string, any>, note: string): void {
