@@ -348,16 +348,30 @@ export interface WindowedDetection {
   safeEnd: number;
 }
 
+// `at`, or the start of the placeholder it cuts in two: half of one is not
+// known for a placeholder, and after a `"password":"` it would be flagged, and
+// redacted, again and again.
+function besidePlaceholder(text: string, at: number): number {
+  const reach = PLACEHOLDER_PREFIX.length + PLACEHOLDER_LENGTHS[0];
+  const from = Math.max(0, at - reach);
+  for (const m of text.slice(from, at + reach).matchAll(PLACEHOLDER_RE)) {
+    const start = from + m.index;
+    if (start < at && at < start + m[0].length) return start;
+  }
+  return at;
+}
+
 // A window ends on a line break near its nominal end when there is one (an
 // encoded run then starts at a line start in the next window, where it decodes
-// as written), and never between the two halves of a surrogate pair.
+// as written), and never between the two halves of a surrogate pair nor inside
+// a placeholder.
 function windowEnd(text: string, nominal: number): number {
   if (nominal >= text.length) return text.length;
   const nl = text.lastIndexOf("\n", nominal - 1);
   let end = nl >= nominal - WINDOW_OVERLAP / 2 && nl > 0 ? nl + 1 : nominal;
   const c = text.charCodeAt(end - 1);
   if (c >= 0xd800 && c <= 0xdbff) end--;
-  return end;
+  return besidePlaceholder(text, end);
 }
 
 // The next window starts WINDOW_OVERLAP before the previous end, moved back to
@@ -365,7 +379,7 @@ function windowEnd(text: string, nominal: number): number {
 function windowStart(text: string, previousEnd: number, previousStart: number): number {
   const nominal = Math.max(previousStart + 1, previousEnd - WINDOW_OVERLAP);
   const nl = text.lastIndexOf("\n", nominal - 1);
-  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : nominal;
+  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : Math.max(previousStart + 1, besidePlaceholder(text, nominal));
 }
 
 /**

@@ -59,6 +59,20 @@ describe("redactTextWindowed", () => {
     expect(restorePlaceholders(r.text, vault).text).toBe(text);
   });
 
+  it("settles on one long line, wherever a window's edge falls in its placeholders", () => {
+    // Minified JSON: the placeholders of a first round stand under names a rule trusts, and an edge cuts one of them.
+    const pad = (i: number): string => ((i * 2654435761) % 2 ** 32).toString(36);
+    const text = `{${Array.from({ length: 5000 }, (_, i) => `"key${i}":"val-${pad(i)}x${i}-Abcdefgh12345678"`).join(",")}}`;
+    for (const lead of [0, 7, 14, 21, 28]) {
+      const shifted = `${" ".repeat(lead)}${text}`;
+      const r = redactTextWindowed(shifted, vault, "test", {}, later());
+      expect(r.withheld).toBe(false);
+      expect(detectWindows(r.text, {}, later()).findings).toEqual([]);
+      expect(restorePlaceholders(r.text, vault).text).toBe(shifted);
+    }
+    expect(vault.secrets().filter(({ secret }) => secret.includes("SECRETGATE"))).toEqual([]);
+  });
+
   it("past the deadline, keeps nothing it could not scan", () => {
     const r = redactTextWindowed(`${FAKE.githubPat}\n${"x".repeat(WINDOW_CHARS * 3)}`, vault, "test", {}, performance.now() - 1);
     expect(r).toMatchObject({ text: "", withheld: true });
