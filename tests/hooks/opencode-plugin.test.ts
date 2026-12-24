@@ -821,6 +821,15 @@ describe("OpenCode 2 events", () => {
     await registered["execute.before"]!({ tool: "shell", sessionID: "v2g", input });
     expect(input.command).toBe(`deploy --token ${FAKE.githubPat}`);
   });
+
+  it("gives each line of a value its marker in a patch the `shell` tool applies", async () => {
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true }));
+    const placeholder = new Vault().recordSecret("alpha-1\nbeta-2", "private-key", "test");
+    const command = (text: string) => `apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: notes.txt\n+${text}\n*** End Patch\nEOF`;
+    const input = { command: command(placeholder) };
+    await registered["execute.before"]!({ tool: "shell", sessionID: "v2h", input });
+    expect(input.command).toBe(command("alpha-1\n+beta-2"));
+  });
 });
 
 describe("scope filtering of search results", () => {

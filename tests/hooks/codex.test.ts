@@ -128,6 +128,23 @@ describe("Codex PreToolUse", () => {
     }
   });
 
+  it("gives each line of a value its marker in a patch the shell applies", async () => {
+    const value = "alpha-1\nbeta-2\ngamma-3";
+    const placeholder = new Vault().recordSecret(value, "private-key", "test");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true, maskBashOutput: false }));
+    const patch = (text: string) => `*** Begin Patch\n*** Add File: notes.txt\n+${text}\n*** End Patch`;
+    const marked = value.replaceAll("\n", "\n+");
+    // What is no part of the patch gets the value as it is.
+    const commands: ((text: string, plain: string) => string)[] = [
+      (text, plain) => `echo "${plain}" > a.pem && apply_patch <<'EOF'\n${patch(text)}\nEOF\necho "${plain}" > b.pem`,
+      (text) => `apply_patch '${patch(text)}'`,
+    ];
+    for (const command of commands) {
+      const { stdout } = await handleCodex("pre-tool-use", pre("exec_command", { cmd: command(placeholder, placeholder) }));
+      expect(JSON.parse(stdout).hookSpecificOutput.updatedInput.cmd).toBe(command(marked, value));
+    }
+  });
+
   it("keeps the placeholders of AGENTS.md in a patch the shell gets between quotes", async () => {
     const placeholder = new Vault().recordSecret(FAKE.githubPat, "github-pat", "test");
     writeFileSync(join(home, "config.json"), JSON.stringify({ restoreBash: true, maskBashOutput: false }));

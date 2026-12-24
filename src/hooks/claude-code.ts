@@ -31,7 +31,7 @@ import { analyzeShell } from "../shell-paths.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 import { UNRESTORABLE_MARKER } from "../mask-stream.js";
 import type { Seen } from "../verifier/hook.js";
-import { isPatchTool, patchLines, patchRefused } from "./patch.js";
+import { isPatchTool, patchRefused } from "./patch.js";
 import { type PreDecision, preToolPolicy } from "./policy.js";
 import {
   eventRedactor,
@@ -47,7 +47,7 @@ import { isWrapped, maskerCommand, maskerInvocation, WRAPPER_COMMANDS, wrapBashC
 import { wrapperMayBeRefused } from "./permission-rules.js";
 import { firstInSession, isSensitiveCopy, saveTaskDecision, saveToolDecision, takeToolDecision, taskDecision, trackSensitiveCopies } from "./tool-decisions.js";
 import { keepsRunning } from "./long-running.js";
-import { hostLoadedTargets, keptIn, MixedDestinationsError, type WritingCall } from "./host-loaded.js";
+import { hostLoadedTargets, keptIn, MixedDestinationsError, placeIn, type WritingCall } from "./host-loaded.js";
 import { type NormalizedToolCall, extractToolCall } from "./tool-call.js";
 import { COMMAND_MAX, printsGuarded } from "../skill-shell.js";
 import { mapStrings } from "./walk.js";
@@ -1155,9 +1155,10 @@ function restoredInput(input: Record<string, any>, cfg: Pick<SecretgateConfig, "
   const patch = isPatchTool(String(input.tool_name ?? ""));
   let refused = false;
   const call = writingCall(input);
+  const place = placeIn(call);
   const { value, changed } = mapStrings(toolInput, (s) => {
     // What a file the host sends to the model on every session gets keeps its placeholders (see hostLoadedNote).
-    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : undefined, keptIn(s, call, vault));
+    const { text, restored } = restorePlaceholders(s, vault, used, place, keptIn(s, call, vault));
     if (patch && restored > 0 && patchRefused(s, text, cwd)) refused = true;
     return text;
   });

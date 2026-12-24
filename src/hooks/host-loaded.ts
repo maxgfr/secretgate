@@ -5,6 +5,7 @@ import { analyzeShell } from "../shell-paths.js";
 import { PLACEHOLDER_PREFIX } from "../vault/placeholder.js";
 import type { Vault } from "../vault/vault.js";
 import { parsePatch, trim } from "./codex-patch.js";
+import { isPatchTool, patchLines } from "./patch.js";
 import { extractToolCall } from "./tool-call.js";
 
 // A file the host loads into the model's context by itself, every session
@@ -112,8 +113,7 @@ function keptRanges(text: string, call: WritingCall): TextRange[] {
     whole(sorted(extractToolCall(call.tool, call.input).paths, cwd), 0, text.length);
     return kept;
   }
-  const command = call.shell ? commandOf(call) : undefined;
-  const blocks = call.shell && !(Array.isArray(command) ? command : [command ?? ""]).some((c) => PATCHES.test(c)) ? [] : patchBlocks(text, !call.shell);
+  const blocks = call.shell && !appliesPatch(call) ? [] : patchBlocks(text, !call.shell);
   const outside = call.shell ? shellWrites(call) : { loaded: [], others: [] };
   let done = 0;
   for (const block of blocks) {
@@ -125,6 +125,16 @@ function keptRanges(text: string, call: WritingCall): TextRange[] {
   }
   whole(outside, done, text.length);
   return kept;
+}
+
+const appliesPatch = (call: WritingCall): boolean => [commandOf(call) ?? ""].flat().some((c) => PATCHES.test(c));
+
+/** How a value goes in place of a placeholder of this call: in a patch, its own or one its shell applies, each line needs the marker of the first (see patchLines). */
+export function placeIn(call: WritingCall): ((text: string, at: number, value: string) => string) | undefined {
+  if (isPatchTool(call.tool)) return patchLines;
+  if (!call.shell || !appliesPatch(call)) return undefined;
+  return (text, at, value) =>
+    value.includes("\n") && patchBlocks(text, false).some((b) => b.at <= at && at < b.at + b.text.length) ? patchLines(text, at, value) : value;
 }
 
 interface Block {

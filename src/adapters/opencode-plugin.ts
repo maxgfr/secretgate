@@ -6,8 +6,7 @@ import { loadConfig, loadUserAllowlist, type SecretgateConfig } from "../config.
 import type { UserAllowlist } from "../engine/allowlist.js";
 import { disableState, recordSession } from "../disable.js";
 import { AUTO_PASS_FLAG, historyScrubDisabled, OPENCODE_LOG_SETTLE_FLAG, scrubHistoryAsync } from "../history/agents.js";
-import { keptIn, MixedDestinationsError, type WritingCall } from "../hooks/host-loaded.js";
-import { isPatchTool, patchLines } from "../hooks/patch.js";
+import { keptIn, MixedDestinationsError, placeIn, type WritingCall } from "../hooks/host-loaded.js";
 import { type PreDecision, preToolPolicy } from "../hooks/policy.js";
 import { eventRedactor, isBinaryField, SCAN_CAP, SCAN_DEADLINE_MS, UNSCANNED_PROMPT_NOTICE } from "../hooks/scan-budget.js";
 import { extractToolCall } from "../hooks/tool-call.js";
@@ -798,10 +797,9 @@ const SecretgatePlugin = {
         try {
           const vault = new Vault();
           const used = new Set<string>();
-          const place = isPatchTool(tool) ? patchLines : undefined;
           const lookup = vault.lookup();
           const call: WritingCall = { tool, input: args, cwd, shell };
-          const places = restoreArguments(args, vault, used, (text) => keptIn(text, call, vault), place);
+          const places = restoreArguments(args, vault, used, (text) => keptIn(text, call, vault), placeIn(call));
           rememberRestored(event, lookup, used);
           written.remember(event?.id ?? event?.callID ?? event?.callId, places);
           // The values are on disk now: later results are looked through for them.
