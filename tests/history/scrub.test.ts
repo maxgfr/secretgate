@@ -30,6 +30,7 @@ import { maskSensitiveText, redactText, restorePlaceholders } from "../../src/re
 import { childInvocation } from "../../src/self.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { cpuMs } from "../timing.js";
 import { scrubReferenceMs } from "./scrub-reference.js";
 
 const SECRET = FAKE.githubPat;
@@ -1084,6 +1085,17 @@ describe("huge records", () => {
       }
     }
   }, 60_000);
+
+  it("masks a value on each line of a long file that has no escape, in time that grows with its length", () => {
+    const rows = 40_000;
+    writeFileSync(file, line("look at known-value-1234 and tell me what is wrong with it").repeat(rows));
+    scrubFile(file, vault, opts);
+    vault.recordSecret("known-value-1234", "test", "test");
+    // A few references; with each line reading to the end of the file for its next escape, about 70.
+    const reference = scrubReferenceMs();
+    const took = cpuMs(() => expect(scrubFile(file, vault, { ...opts, dryRun: true }).secrets).toBe(rows));
+    expect(took / reference).toBeLessThan(40);
+  });
 
   it("works through an 18 MB escaped multi-line record in short steps, and masks it", () => {
     // This runner's speed: a whole pass over a record of the same shape, about

@@ -571,8 +571,9 @@ function* tokenize(buf: Buffer, start: number, end: number, structural: boolean)
   const nextSlash = (from: number) => {
     if (slash === Number.POSITIVE_INFINITY) return slash;
     if (slash !== -1 && slash >= from) return slash;
-    slash = buf.indexOf(0x5c, from);
-    if (slash === -1) slash = Number.POSITIVE_INFINITY;
+    // Within these bytes only: a file with no escape at all would be read to its end for each line.
+    slash = buf.subarray(from, end).indexOf(0x5c);
+    slash = slash === -1 ? Number.POSITIVE_INFINITY : slash + from;
     return slash;
   };
   // Bytes outside the literals, [a, b): JSON's own only.
@@ -1040,8 +1041,8 @@ function* decodeRegion(buf: Buffer, lines: Lines, from: number, to: number): Ste
   let pos = from;
   let decodedEscapes = 0;
   while (pos < to) {
-    const slash = buf.indexOf(0x5c, pos);
-    if (slash === -1 || slash >= to) {
+    const slash = pos + buf.subarray(pos, to).indexOf(0x5c);
+    if (slash < pos) {
       copy(pos, to);
       break;
     }
