@@ -40,8 +40,9 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
   if (event === "post-tool-use") {
     const replacement = output.hookSpecificOutput?.updatedToolOutput;
     if (replacement === undefined) return { stdout: "", exit: r.exit };
-    // A shell result reads best as the text the command printed, not a JSON envelope.
-    const shell = replacement as { stdout?: unknown; stderr?: unknown } | null;
+    // A shell result reads best as the text the command printed, not a JSON
+    // envelope. An MCP tool's own `stdout` field is one of its fields: it all stays.
+    const shell = isMcpTool(rawStdin) ? null : (replacement as { stdout?: unknown; stderr?: unknown } | null);
     const text =
       typeof replacement === "string"
         ? replacement
@@ -57,4 +58,13 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
     };
   }
   return Object.keys(output).length > 0 ? { ...r, stdout: JSON.stringify(output) } : { stdout: "", exit: r.exit };
+}
+
+function isMcpTool(rawStdin: string): boolean {
+  try {
+    const name = (JSON.parse(rawStdin) as { tool_name?: unknown }).tool_name;
+    return typeof name === "string" && name.startsWith("mcp__");
+  } catch {
+    return false;
+  }
 }

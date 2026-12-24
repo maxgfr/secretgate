@@ -26,6 +26,15 @@ afterEach(() => {
 const ev = (hook_event_name: string, extra: Record<string, unknown>) => JSON.stringify({ session_id: "c1", cwd: home, hook_event_name, ...extra });
 const pre = (tool_name: string, tool_input: unknown) => ev("PreToolUse", { tool_name, tool_input });
 
+describe("Codex PostToolUse", () => {
+  it("keeps every field of an MCP result that has a stdout field", async () => {
+    const result = { stdout: `token ${FAKE.githubPat}`, exitCode: 3, items: [1, 2], summary: "all good" };
+    const { stdout } = await handleCodex("post-tool-use", ev("PostToolUse", { tool_name: "mcp__runner__exec", tool_input: {}, tool_response: result }));
+    const shown = (JSON.parse(stdout).reason as string).split("\n\n")[1]!;
+    expect(JSON.parse(shown)).toEqual({ ...result, stdout: expect.stringMatching(/^token SECRETGATE_[0-9a-f]{12,16}$/) });
+  });
+});
+
 describe("Codex PreToolUse", () => {
   it("abstains with EMPTY stdout (the {} workaround is Claude-only)", async () => {
     expect(await handleCodex("pre-tool-use", pre("Bash", { command: "ls" }))).toEqual({ stdout: "", exit: 0 });
