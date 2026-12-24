@@ -1,5 +1,17 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  type Dirent,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -201,12 +213,20 @@ const SKIP_DIRS = new Set([
 ]);
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
-function* walkFiles(root: string): Generator<string> {
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
+/** Files under `root`. A directory that cannot be listed goes to `unreadable`: it must not cost the rest of the walk. */
+function* walkFiles(root: string, unreadable: string[]): Generator<string> {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    unreadable.push(root);
+    return;
+  }
+  for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const full = join(root, entry.name);
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(full);
+      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(full, unreadable);
     } else if (entry.isFile()) {
       yield full;
     }
@@ -216,11 +236,16 @@ function* walkFiles(root: string): Generator<string> {
 // A text file's content, or why it is not scanned. Binary and empty files are
 // skipped quietly; an oversized one is reported — a big dump is exactly where
 // credentials hide, so `scan` never passes it in silence.
-function readTextFile(path: string): { text: string } | { skipped: "empty" | "binary" | "too-large" } {
-  const stats = statSync(path);
-  if (stats.size === 0) return { skipped: "empty" };
-  if (stats.size > MAX_FILE_BYTES) return { skipped: "too-large" };
-  const buf = readFileSync(path);
+function readTextFile(path: string): { text: string } | { skipped: "empty" | "binary" | "too-large" | "unreadable" } {
+  let buf: Buffer;
+  try {
+    const stats = statSync(path);
+    if (stats.size === 0) return { skipped: "empty" };
+    if (stats.size > MAX_FILE_BYTES) return { skipped: "too-large" };
+    buf = readFileSync(path);
+  } catch {
+    return { skipped: "unreadable" };
+  }
   const probe = buf.subarray(0, 8192);
   if (probe.includes(0)) return { skipped: "binary" };
   return { text: buf.toString("utf8") };
@@ -308,6 +333,7 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
   const groups: ScanHit[][] = [];
   const extra: Array<{ group: number; run: () => Promise<ScanHit[]> }> = [];
   const tooLarge: string[] = [];
+  const unreadable: string[] = [];
   let gitleaksError: string | undefined;
   const scanText = (text: string, sourcePath: string | undefined, label: string): void => {
     const found = scan(text, { sourcePath, allowlist });
@@ -336,14 +362,22 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
       io.stderr(`scan: no such file or directory: ${target}\n`);
       return 2;
     }
-    const files = stats.isDirectory() ? [...walkFiles(root)] : [root];
+    const unlisted: string[] = [];
+    const files = stats.isDirectory() ? [...walkFiles(root, unlisted)] : [root];
+    const relOf = (file: string): string => (stats.isDirectory() ? relative(root, file) || target : file);
+    // Path allowlists are written relative to the project (cwd), whatever
+    // was passed to scan — `scan tests/x.ts` must honor `tests/**`.
+    const excluded = (rel: string, fromCwd: string): boolean =>
+      [...excludes, ...(allowlist.paths ?? [])].some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g));
+    for (const dir of unlisted) {
+      const rel = relOf(dir);
+      // `vendored/**` is about what the directory holds: so is not listing it.
+      if (!excluded(`${rel}/x`, `${relative(process.cwd(), dir)}/x`)) unreadable.push(`${rel}/`);
+    }
     for (const file of files) {
-      const rel = stats.isDirectory() ? relative(root, file) : file;
-      // Path allowlists are written relative to the project (cwd), whatever
-      // was passed to scan — `scan tests/x.ts` must honor `tests/**`.
+      const rel = relOf(file);
       const fromCwd = relative(process.cwd(), file);
-      if (excludes.some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g))) continue;
-      if (allowlist.paths?.some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g))) continue;
+      if (excluded(rel, fromCwd)) continue;
       const nameRule = sensitiveFileNameRule(rel);
       if (nameRule) {
         groups.push([{ finding: { ruleId: nameRule, match: rel, secret: "", start: 0, end: 0, entropy: 0, line: 0 }, path: rel }]);
@@ -352,6 +386,7 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
       const read = readTextFile(file);
       if ("skipped" in read) {
         if (read.skipped === "too-large") tooLarge.push(rel);
+        if (read.skipped === "unreadable") unreadable.push(rel);
         continue;
       }
       scanText(read.text, fromCwd.startsWith("..") ? rel : fromCwd, rel);
@@ -371,6 +406,10 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
   if (tooLarge.length > 0)
     io.stderr(
       `secretgate: ${tooLarge.length} file(s) over ${MAX_FILE_BYTES / 1024 / 1024} MB NOT scanned: ${tooLarge.slice(0, 5).join(", ")}${tooLarge.length > 5 ? ", …" : ""} — scan each with \`secretgate scan - < FILE\` (stdin has no size limit) or exclude them explicitly\n`,
+    );
+  if (unreadable.length > 0)
+    io.stderr(
+      `secretgate: ${unreadable.length} path(s) could not be read and were NOT scanned: ${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? ", …" : ""}\n`,
     );
 
   if (json) {
@@ -404,7 +443,9 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
     }
     io.stdout(`secretgate: ${hits.length} finding(s). Allow a value with \`secretgate allow\` (prompts for it, hidden) or \`secretgate allow -\` (stdin).\n`);
   }
-  return hits.length > 0 ? 1 : 0;
+  if (hits.length > 0) return 1;
+  // What was not read is not known to be clean.
+  return unreadable.length > 0 ? 2 : 0;
 }
 
 async function cmdPipe(_args: string[], io: Io): Promise<number> {

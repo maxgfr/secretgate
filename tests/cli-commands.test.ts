@@ -95,6 +95,29 @@ describe("secretgate scan", () => {
     expect(await run(["scan", file], io)).toBe(0);
   });
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("reports what it cannot read and still scans the rest", async () => {
+    const dir = join(work, "locked");
+    const file = join(work, "a-locked.txt");
+    mkdirSync(dir);
+    writeFileSync(file, "x");
+    chmodSync(dir, 0o000);
+    chmodSync(file, 0o000);
+    try {
+      const clean = capture();
+      expect(await run(["scan", work, "--no-gitleaks"], clean.io)).toBe(2);
+      expect(clean.errText()).toMatch(/2 path\(s\) could not be read and were NOT scanned: .*locked/);
+      const out = capture();
+      expect(await run(["scan", work, "--no-gitleaks", "--exclude", "locked/**", "--exclude", "a-locked.txt"], out.io)).toBe(0);
+      writeFileSync(join(work, "z.txt"), `t=${FAKE.githubPat}`);
+      const found = capture();
+      expect(await run(["scan", work, "--no-gitleaks"], found.io)).toBe(1);
+      expect(found.text()).toContain("z.txt:1  github-pat");
+    } finally {
+      chmodSync(dir, 0o755);
+      chmodSync(file, 0o644);
+    }
+  });
+
   it("scans stdin with '-'", async () => {
     const { io, text } = capture(`token=${FAKE.githubPat}`);
     const code = await run(["scan", "-"], io);

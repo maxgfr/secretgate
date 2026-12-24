@@ -144,7 +144,8 @@ anything per-use.
   some directories of the repository — see [Scope](#scope).
 - **Standalone scanner**: `secretgate scan <dir>` (exit 1 on findings) doubles
   as a pre-commit hook; `secretgate pipe` redacts any stream. Files over 2 MB
-  are skipped **and listed** on stderr (scan one with `secretgate scan - < FILE`);
+  are skipped **and listed** on stderr (scan one with `secretgate scan - < FILE`),
+  and so is what cannot be read (exit 2 when nothing else was found);
   if the gitleaks binary fails, the JS engine's findings are still reported.
 
 ## Coverage per agent (honest threat model)
