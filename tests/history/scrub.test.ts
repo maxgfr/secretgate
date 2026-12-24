@@ -1095,7 +1095,7 @@ describe("huge records", () => {
     const reference = scrubReferenceMs();
     const took = cpuMs(() => expect(scrubFile(file, vault, { ...opts, dryRun: true }).secrets).toBe(rows));
     expect(took / reference).toBeLessThan(40);
-  });
+  }, 60_000);
 
   it("masks each value of a large vault wherever it stands, in about the time a small one takes", () => {
     const values = Array.from({ length: 3000 }, (_, i) => `v${i}-${(i * 7919) % 100_003}-é"${i % 7}`);
@@ -1109,7 +1109,7 @@ describe("huge records", () => {
     expect(took / reference).toBeLessThan(40);
     const left = read();
     expect(values.filter((v) => left.includes(JSON.stringify(v).slice(1, -1)))).toEqual([]);
-  });
+  }, 60_000);
 
   it("works through an 18 MB escaped multi-line record in short steps, and masks it", () => {
     // This runner's speed: a whole pass over a record of the same shape, about

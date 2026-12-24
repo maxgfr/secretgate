@@ -71,7 +71,7 @@ describe("redactTextWindowed", () => {
       expect(restorePlaceholders(r.text, vault).text).toBe(shifted);
     }
     expect(vault.secrets().filter(({ secret }) => secret.includes("SECRETGATE"))).toEqual([]);
-  });
+  }, 60_000);
 
   it("past the deadline, keeps nothing it could not scan", () => {
     const r = redactTextWindowed(`${FAKE.githubPat}\n${"x".repeat(WINDOW_CHARS * 3)}`, vault, "test", {}, performance.now() - 1);

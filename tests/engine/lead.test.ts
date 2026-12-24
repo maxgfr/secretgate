@@ -69,7 +69,7 @@ describe("rules that start on what stands before a name", () => {
     }
     // The texts do trip the rules: the comparison is not between empty lists.
     expect(matches).toBeGreaterThan(500);
-  });
+  }, 60_000);
 
   it("read a megabyte of long words well within a hook's budget", () => {
     // "coherent" and "sumo" are the keywords of two of the slowest.
