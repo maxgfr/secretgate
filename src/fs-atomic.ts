@@ -11,9 +11,9 @@ export function writeFileAtomic(path: string, content: string | Uint8Array, mode
   const fd = openSync(tmp, "wx", mode);
   try {
     try {
-      if (typeof content === "string") writeSync(fd, content);
-      // A write can be short: loop until every byte is out.
-      else for (let at = 0; at < content.length; ) at += writeSync(fd, content, at, content.length - at);
+      // A write can be short (a disk almost full): loop until every byte is out.
+      const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+      for (let at = 0; at < bytes.length; ) at += writeSync(fd, bytes, at, bytes.length - at);
     } finally {
       closeSync(fd);
     }
