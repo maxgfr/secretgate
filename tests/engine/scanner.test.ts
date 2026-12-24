@@ -110,6 +110,44 @@ describe("scan — a vendor's token, whatever stands around it", () => {
   });
 });
 
+// `aws secretsmanager get-secret-value`, an API's answer, an MCP result: a
+// document written in a JSON string has a backslash before each of its quotes.
+describe("scan — a value told by its name, inside a JSON string", () => {
+  const PUNCTUATED = `tR9$k${"Lm2!xQz"}`;
+  const nested = (value: unknown, depth: number): string => {
+    let text = JSON.stringify(value);
+    for (let i = 0; i < depth; i++) text = JSON.stringify({ SecretString: text });
+    return text;
+  };
+  const found = (text: string): string[] => scan(text).map((f) => text.slice(f.start, f.end));
+
+  it("is found once or twice encoded, with its exact span", () => {
+    for (const depth of [0, 1, 2])
+      for (const value of [FAKE.genericSecret, PUNCTUATED])
+        expect(found(nested({ username: "admin", password: value, host: "db.internal" }, depth)), `${value} ${depth}`).toEqual([value]);
+  });
+
+  it("is found in a line of code, whatever its quotes", () => {
+    for (const quote of ['"', "'", "`"])
+      for (const value of [FAKE.genericSecret, PUNCTUATED]) {
+        const text = JSON.stringify({ content: `const password = ${quote}${value}${quote};\nstart();\n` });
+        expect(found(text), text).toEqual([value]);
+      }
+  });
+
+  it("finds a vendor's key told by its name", () => {
+    const key = "7f3a9c1e5b2d8f4a6c0e9b7d3f5a1c8e";
+    expect(scan(nested({ datadog_app: `${key}a1b2c3d4` }, 1)).map((f) => f.ruleId)).toEqual(
+      scan(nested({ datadog_app: `${key}a1b2c3d4` }, 0)).map((f) => f.ruleId),
+    );
+  });
+
+  it("still leaves what is public or a placeholder", () => {
+    for (const value of [{ public_key: FAKE.genericSecret }, { password: "changeme" }, { password: `${"$"}{DB_PASSWORD}` }, { password: "Client Secret" }])
+      expect(found(nested(value, 1)), JSON.stringify(value)).toEqual([]);
+  });
+});
+
 describe("scan — suppression", () => {
   it("suppresses findings on gitleaks:allow lines", () => {
     expect(scan(`key = ${FAKE.awsKeyId} # gitleaks:allow`)).toEqual([]);

@@ -238,7 +238,7 @@ const NAME_TRUSTING_RULES = new Set(["generic-api-key", "password-assignment"]);
 
 function assignedName(text: string, lineStart: number, valueStart: number): string[] {
   const before = text.slice(Math.max(lineStart, valueStart - 160), valueStart);
-  const head = before.replace(/[\s"'`=:>,|?]+$/, "");
+  const head = before.replace(/[\s"'`=:>,|?\\]+$/, "");
   const phrase = /[\w.\- \t]*$/.exec(head)![0];
   return phrase.split(/[ \t]+/).filter((w) => w !== "");
 }
@@ -353,10 +353,11 @@ const BUILTIN_RULES: CompiledRule[] = [
   // Quoted-only on purpose: an unquoted value can't be told apart from ordinary
   // code (`secret === undefined`, `apiKey = getKey()`), which floods false
   // positives — quoted values after a secret keyword are almost always literals.
-  // Entropy-gated and placeholder-filtered.
+  // Entropy-gated and placeholder-filtered. In a JSON string, a backslash stands
+  // before each of the quotes (see quotedAnywhere).
   {
     id: "password-assignment",
-    re: /(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)["']?\s*(?:[:=]|:=|=>)\s*(?:"([^"\n]{6,200})"|'([^'\n]{6,200})'|`([^`\n]{6,200})`)/dgi,
+    re: /(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)(?:\\{0,7}["'])?\s*(?:[:=]|:=|=>)\s*(?:"([^"\n]{6,200})"|'([^'\n]{6,200})'|`([^`\n]{6,200})`|\\{1,7}"([^"\n]{6,200}?)\\{1,7}")/dgi,
     keywords: ["password", "passwd", "pwd", "secret", "key", "token"],
     entropy: 3,
     allowlists: [],
@@ -440,10 +441,23 @@ function anywhere(id: string, source: string): string {
   return open.endsWith(TOKEN_END) ? `${open.slice(0, -1)}|(?![\\w+=-]))` : open;
 }
 
+// The rules that tell a value by its name take the quotes around both as a file
+// has them. In a document written in a JSON string (what `aws secretsmanager
+// get-secret-value` prints, an API's answer, an MCP result) each quote has a
+// backslash before it, or three, or seven.
+const NAME_END = "[\\s'\"]{0,3}";
+const VALUE_START = "[\\x60'\"\\s=]{0,5}";
+function quotedAnywhere(source: string): string {
+  if (!source.includes(VALUE_START) || !source.endsWith(TOKEN_END)) return source;
+  return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["'])`
+    .replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']){0,3}`)
+    .replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']){0,5}`);
+}
+
 const COMPILED: CompiledRule[] = [
   ...RULES.map((r) => ({
     id: r.id,
-    re: new RegExp(anywhere(r.id, r.regex.source), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+    re: new RegExp(quotedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
     entropy: r.entropy,
     secretGroup: r.secretGroup,
     keywords: r.keywords,
