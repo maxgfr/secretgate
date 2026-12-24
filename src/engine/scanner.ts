@@ -93,7 +93,11 @@ interface CompiledAllowlist {
 
 interface CompiledRule {
   id: string;
+  /** the whole pattern; `re` is what the engine runs of it (see splitLead) */
+  source: string;
   re: RegExp;
+  /** how many characters of a name `re` leaves out before its match */
+  lead: number;
   entropy?: number;
   secretGroup?: number;
   keywords: string[];
@@ -308,7 +312,7 @@ function notASecretInContext(secret: string, name: string[]): boolean {
 const GITHUB_TOKEN_RULES = new Set(["github-pat", "github-fine-grained-pat", "github-oauth", "github-app-token", "github-refresh-token"]);
 const EIGHT_IN_A_ROW = /(.)\1{7}/;
 
-const BUILTIN_RULES: CompiledRule[] = [
+const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead">> = [
   {
     id: "credit-card-number",
     // The lookarounds exclude a DECIMAL context, not just an adjacent digit. On
@@ -465,17 +469,47 @@ function namedAnywhere(source: string): string {
     .replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']|${COLOUR}){0,5}`);
 }
 
+// A hundred rules start on what may stand before a name (`MY_APP_` in
+// `MY_APP_OKTA_TOKEN=…`), and five of them say it twice. Run as written, they
+// are tried from every character of a long word, 50 ways each (2500 for the
+// five): a megabyte of base64 outran a hook's budget, a 2 MB bundle took `scan`
+// 20 seconds. The engine looks for the name itself, and `matchesOf` then takes
+// in what stands before it: the same matches, for every rule and text.
+const LEAD = "[\\w.-]{0,50}?";
+const LEAD_CHAR = /[\w.-]/;
+function splitLead(source: string): { source: string; lead: number } {
+  if (source.startsWith(`${LEAD}(?:${LEAD}`)) return { source: `(?:${source.slice(LEAD.length * 2 + 3)}`, lead: 100 };
+  if (source.startsWith(LEAD)) return { source: source.slice(LEAD.length), lead: 50 };
+  return { source, lead: 0 };
+}
+
+function compiled(source: string, flags: string): Pick<CompiledRule, "source" | "re" | "lead"> {
+  const { source: search, lead } = splitLead(source);
+  return { source, re: new RegExp(search, flags), lead };
+}
+
+/** Every match of a rule in `text`, and where it starts. */
+function* matchesOf(rule: CompiledRule, text: string): Generator<{ match: RegExpExecArray; index: number }> {
+  let from = 0;
+  for (const match of text.matchAll(rule.re)) {
+    let index = match.index;
+    for (const first = Math.max(from, index - rule.lead); index > first && LEAD_CHAR.test(text[index - 1]!); ) index--;
+    from = match.index + match[0].length;
+    yield { match: match as RegExpExecArray, index };
+  }
+}
+
 const COMPILED: CompiledRule[] = [
   ...RULES.map((r) => ({
     id: r.id,
-    re: new RegExp(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+    ...compiled(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
     entropy: r.entropy,
     secretGroup: r.secretGroup,
     keywords: r.keywords,
     allowlists: (r.allowlists ?? []).map(compileAllowlist),
     scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : undefined,
   })),
-  ...BUILTIN_RULES.map((r) => ({ ...r, re: new RegExp(anywhere(r.id, r.re.source), r.re.flags) })),
+  ...BUILTIN_RULES.map((r) => ({ ...r, ...compiled(anywhere(r.id, r.re.source), r.re.flags) })),
 ];
 
 /** Every keyword a rule asks for (lowercase), once each. */
@@ -484,10 +518,15 @@ export function ruleKeywords(): string[] {
 }
 
 /** Every rule's pattern, for development tools that need what a match looked
- *  like (scripts/rule-candidates.mjs reads the capture groups). The product
- *  does not call it. */
-export function rulePatterns(): Array<{ id: string; re: RegExp; secretGroup?: number }> {
-  return COMPILED.map((r) => ({ id: r.id, re: new RegExp(r.re.source, r.re.flags), secretGroup: r.secretGroup }));
+ *  like (scripts/rule-candidates.mjs reads the capture groups), and the engine's
+ *  own search for it, which makes the same matches. The product does not call it. */
+export function rulePatterns(): Array<{
+  id: string;
+  re: RegExp;
+  secretGroup?: number;
+  matches: (text: string) => Iterable<{ match: RegExpExecArray; index: number }>;
+}> {
+  return COMPILED.map((r) => ({ id: r.id, re: new RegExp(r.source, r.re.flags), secretGroup: r.secretGroup, matches: (text) => matchesOf(r, text) }));
 }
 
 // The rule database describes secrets, so some regex sources embed literal
@@ -502,7 +541,7 @@ export function rulePatterns(): Array<{ id: string; re: RegExp; secretGroup?: nu
 // NUL is binary and never reaches a rule), so one search covers them all.
 let RULE_SOURCE_BLOB: string | undefined;
 function isRuleSourceText(secret: string): boolean {
-  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\u0000");
+  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.source, JSON.stringify(r.source).slice(1, -1)]).join("\u0000");
   return !secret.includes("\u0000") && RULE_SOURCE_BLOB.includes(secret);
 }
 
@@ -675,12 +714,13 @@ function scanRaw(text: string, cfg: ScanConfig, deadline: number, merge = true):
     if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs!);
 
     rule.re.lastIndex = 0;
-    for (const match of subject.matchAll(rule.re)) {
-      const { start, end } = pickSecret(match as RegExpExecArray, rule.secretGroup);
+    for (const { match, index } of matchesOf(rule, subject)) {
+      const { start, end } = pickSecret(match, rule.secretGroup);
       const secret = text.slice(start, end);
-      const fullMatch = text.slice(match.index, match.index + match[0].length);
+      const matchEnd = match.index + match[0].length;
+      const fullMatch = text.slice(index, matchEnd);
       // The match as a gate may read it: blanked context around the real value.
-      const matchContext = subject === text ? fullMatch : subject.slice(match.index, start) + secret + subject.slice(end, match.index + match[0].length);
+      const matchContext = subject === text ? fullMatch : subject.slice(index, start) + secret + subject.slice(end, matchEnd);
       if (secret.length === 0) continue;
       if (alreadyRedacted(secret)) continue; // our own marker
       // Every gate below must pass, so the cheap, rule-specific ones (Luhn,
