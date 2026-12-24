@@ -337,6 +337,24 @@ describe("ordinary values of a sensitive file", () => {
     expect(got[3]).toBe(`plain text: ${stars}`);
   });
 
+  // `--resume` looks for the session of a directory, and shows its branch.
+  it("but not in the directory or the branch the host notes of a session", () => {
+    maskSensitiveText("     1\u2192correct-horse-battery\n", vault, "test", {}, performance.now() + 5000);
+    maskSensitiveText("production\n", vault, "test", {}, performance.now() + 5000);
+    const lines = [
+      record("hello", { cwd: "/work/release-2-production", gitBranch: "deploy/release-2-production" }),
+      record("hello", { cwd: "/work/correct-horse-battery/api", gitBranch: "fix/correct-horse-battery" }),
+      `${JSON.stringify({ display: "hello", project: "/work/correct-horse-battery" })}\n`,
+    ];
+    writeFileSync(file, lines.join(""));
+    expect(scrubFile(file, vault, opts).secrets).toBe(0);
+    expect(read()).toBe(lines.join(""));
+    // What a tool was given is a text like another.
+    writeFileSync(file, record([{ type: "tool_use", input: { command: "login correct-horse-battery now" } }]));
+    scrubFile(file, vault, opts);
+    expect(read()).toContain(`login ${"*".repeat("correct-horse-battery".length)} now`);
+  });
+
   // No key, and not alone on its line: an array's elements, or a JSON file that is one string.
   it("nor of a JSON file without keys, where a text lists its values", () => {
     const list = '["blueberry","dragonfly"]';

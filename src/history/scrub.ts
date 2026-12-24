@@ -1502,6 +1502,9 @@ const ASSIGN_REACH = 16;
 // Keys whose string is what a tool printed or a person wrote, never a word of
 // the record's own (`type`, `role`, `cwd`, `model`).
 const TEXT_KEYS = new Set("content text stdout stderr output aggregated_output formatted_output result prompt display input message lastPrompt".split(" "));
+// Keys under which the host notes where a session or a prompt belongs: it looks
+// for them by that, and a word of a directory's name is no copy of a value.
+const PLACE_KEYS = new Set(["cwd", "project", "gitBranch"]);
 // What a tool puts before a line of a file: `     1\t`, `1→`, `00001| `, `path:12:`.
 const LINE_PREFIX = /^(?:[^\s:"]{1,200}:)?[ ]*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|[ ]?|[ ]{1,2}))?[ ]*$/;
 const PREFIX_REACH = 256;
@@ -1515,10 +1518,9 @@ function standsAlone(buf: Buffer, line: LineShape, start: number, end: number, s
   const [from, to] = literal ?? [line.start, line.end];
   if (literal) {
     if (isKey(buf, to, line.end)) return false;
-    if (start === from && end === to) {
-      const key = /"([A-Za-z_]+)"\s*:\s*"$/.exec(buf.toString("latin1", Math.max(line.start, from - 64), from))?.[1];
-      return key !== undefined && TEXT_KEYS.has(key);
-    }
+    const key = /"([A-Za-z_]+)"\s*:\s*"$/.exec(buf.toString("latin1", Math.max(line.start, from - 64), from))?.[1];
+    if (start === from && end === to) return key !== undefined && TEXT_KEYS.has(key);
+    if (key !== undefined && PLACE_KEYS.has(key)) return false;
   }
   const lead = Math.max(from, start - PREFIX_REACH);
   const before = buf.toString("utf8", lead, start);
