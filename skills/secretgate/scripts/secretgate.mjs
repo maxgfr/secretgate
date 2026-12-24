@@ -1469,8 +1469,8 @@ function writeFileAtomic(path, content, mode = 420, beforeRename) {
   const fd = openSync(tmp, "wx", mode);
   try {
     try {
-      if (typeof content === "string") writeSync(fd, content);
-      else for (let at = 0; at < content.length; ) at += writeSync(fd, content, at, content.length - at);
+      const bytes2 = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+      for (let at = 0; at < bytes2.length; ) at += writeSync(fd, bytes2, at, bytes2.length - at);
     } finally {
       closeSync(fd);
     }
@@ -8945,7 +8945,7 @@ function looksLikeFilesystemPath(raw) {
 }
 function assignedName(text, lineStart2, valueStart) {
   const before = text.slice(Math.max(lineStart2, valueStart - 160), valueStart);
-  const head = before.replace(/[\s"'`=:>,|?]+$/, "");
+  const head = before.replace(NAME_TO_VALUE, "");
   const phrase = /[\w.\- \t]*$/.exec(head)[0];
   return phrase.split(/[ \t]+/).filter((w) => w !== "");
 }
@@ -8977,6 +8977,10 @@ function anywhere(id, source) {
   if (boundary === void 0) return source;
   const open2 = `(?:${boundary}|${AFTER_ESCAPE})${source.slice(boundary.length)}`;
   return open2.endsWith(TOKEN_END) ? `${open2.slice(0, -1)}|(?![\\w+=-]))` : open2;
+}
+function namedAnywhere(source) {
+  if (!source.includes(VALUE_START) || !source.endsWith(TOKEN_END)) return source;
+  return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["']|${ESC}\\[)`.replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']|${COLOUR}){0,3}`).replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']|${COLOUR}){0,5}`);
 }
 function isRuleSourceText(secret) {
   RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\0");
@@ -9339,7 +9343,7 @@ function scan(text, cfg = {}) {
   }
   return mapped.length === 0 ? plain3 : dedupe([...plain3, ...mapped], text);
 }
-var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, TOKEN_END, AFTER_ESCAPE, WEAK_PREFIX, TOKEN_START, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
+var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, ESC, COLOUR, NAME_TO_VALUE, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, TOKEN_END, AFTER_ESCAPE, WEAK_PREFIX, TOKEN_START, NAME_END, VALUE_START, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
 var init_scanner2 = __esm({
   "src/engine/scanner.ts"() {
     "use strict";
@@ -9385,6 +9389,9 @@ var init_scanner2 = __esm({
       "placeholder"
     ]);
     NAME_TRUSTING_RULES = /* @__PURE__ */ new Set(["generic-api-key", "password-assignment"]);
+    ESC = "(?:\\x1b|\\\\(?:u001b|x1b|033|e))";
+    COLOUR = `${ESC}\\[[\\d;]{0,20}[A-Za-z]`;
+    NAME_TO_VALUE = new RegExp(`(?:[\\s"'\`=:>,|?\\\\]|${COLOUR})+$`);
     alnum = (v) => v.toLowerCase().replace(/[^a-z0-9]/g, "");
     namesACredential = (text) => {
       const low = text.toLowerCase();
@@ -9443,10 +9450,15 @@ var init_scanner2 = __esm({
       // Quoted-only on purpose: an unquoted value can't be told apart from ordinary
       // code (`secret === undefined`, `apiKey = getKey()`), which floods false
       // positives — quoted values after a secret keyword are almost always literals.
-      // Entropy-gated and placeholder-filtered.
+      // Entropy-gated and placeholder-filtered. In a JSON string, a backslash stands
+      // before each of the quotes; colour codes may stand around the operator (see
+      // namedAnywhere).
       {
         id: "password-assignment",
-        re: /(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)["']?\s*(?:[:=]|:=|=>)\s*(?:"([^"\n]{6,200})"|'([^'\n]{6,200})'|`([^`\n]{6,200})`)/dgi,
+        re: new RegExp(
+          `(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)(?:\\\\{0,7}["'])?(?:\\s|${COLOUR})*(?:[:=]|:=|=>)(?:\\s|${COLOUR})*(?:"([^"\\n]{6,200})"|'([^'\\n]{6,200})'|\`([^\`\\n]{6,200})\`|\\\\{1,7}"([^"\\n]{6,200}?)\\\\{1,7}")`,
+          "dgi"
+        ),
         keywords: ["password", "passwd", "pwd", "secret", "key", "token"],
         entropy: 3,
         allowlists: [],
@@ -9511,13 +9523,15 @@ var init_scanner2 = __esm({
       }
     ];
     TOKEN_END = `(?:[\\x60'"\\s;]|\\\\[nr]|$)`;
-    AFTER_ESCAPE = "(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|(?:\\x1b|\\\\(?:u001b|x1b|033|e))\\[[\\d;]{0,20}[A-Za-z])";
+    AFTER_ESCAPE = `(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|${COLOUR})`;
     WEAK_PREFIX = /* @__PURE__ */ new Set(["vault-service-token", "sourcegraph-access-token", "facebook-access-token", "maxmind-license-key"]);
-    TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\))/;
+    TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\)|\(\?<!\[a-z0-9\+\.-\]\))/;
+    NAME_END = `[\\s'"]{0,3}`;
+    VALUE_START = `[\\x60'"\\s=]{0,5}`;
     COMPILED = [
       ...RULES.map((r) => ({
         id: r.id,
-        re: new RegExp(anywhere(r.id, r.regex.source), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+        re: new RegExp(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
         entropy: r.entropy,
         secretGroup: r.secretGroup,
         keywords: r.keywords,
@@ -19142,6 +19156,7 @@ function assigned(buf, line, start, end) {
 }
 var ASSIGN_REACH = 16;
 var TEXT_KEYS = new Set("content text stdout stderr output aggregated_output formatted_output result prompt display input message lastPrompt".split(" "));
+var PLACE_KEYS = /* @__PURE__ */ new Set(["cwd", "project", "gitBranch"]);
 var LINE_PREFIX = /^(?:[^\s:"]{1,200}:)?[ ]*(?:\d{1,7}(?:\t|\\t|\u2192|:|\|[ ]?|[ ]{1,2}))?[ ]*$/;
 var PREFIX_REACH = 256;
 function standsAlone(buf, line, start, end, scope) {
@@ -19149,10 +19164,9 @@ function standsAlone(buf, line, start, end, scope) {
   const [from, to] = literal ?? [line.start, line.end];
   if (literal) {
     if (isKey(buf, to, line.end)) return false;
-    if (start === from && end === to) {
-      const key = /"([A-Za-z_]+)"\s*:\s*"$/.exec(buf.toString("latin1", Math.max(line.start, from - 64), from))?.[1];
-      return key !== void 0 && TEXT_KEYS.has(key);
-    }
+    const key = /"([A-Za-z_]+)"\s*:\s*"$/.exec(buf.toString("latin1", Math.max(line.start, from - 64), from))?.[1];
+    if (start === from && end === to) return key !== void 0 && TEXT_KEYS.has(key);
+    if (key !== void 0 && PLACE_KEYS.has(key)) return false;
   }
   const lead = Math.max(from, start - PREFIX_REACH);
   const before = buf.toString("utf8", lead, start);
@@ -22364,8 +22378,7 @@ function keptRanges(text, call2) {
     whole(sorted(extractToolCall(call2.tool, call2.input).paths, cwd), 0, text.length);
     return kept;
   }
-  const command = call2.shell ? commandOf(call2) : void 0;
-  const blocks = call2.shell && !(Array.isArray(command) ? command : [command ?? ""]).some((c) => PATCHES.test(c)) ? [] : patchBlocks(text, !call2.shell);
+  const blocks = call2.shell && !appliesPatch(call2) ? [] : patchBlocks(text, !call2.shell);
   const outside = call2.shell ? shellWrites(call2) : { loaded: [], others: [] };
   let done = 0;
   for (const block of blocks) {
@@ -22377,6 +22390,12 @@ function keptRanges(text, call2) {
   }
   whole(outside, done, text.length);
   return kept;
+}
+var appliesPatch = (call2) => [commandOf(call2) ?? ""].flat().some((c) => PATCHES.test(c));
+function placeIn(call2) {
+  if (isPatchTool(call2.tool)) return patchLines;
+  if (!call2.shell || !appliesPatch(call2)) return void 0;
+  return (text, at, value) => value.includes("\n") && patchBlocks(text, false).some((b) => b.at <= at && at < b.at + b.text.length) ? patchLines(text, at, value) : value;
 }
 var BEGINS = /(?:^|["'])\s*\*\*\* Begin Patch$/;
 var ENDS2 = /^\*\*\* End Patch(?=\s*$|["'])/;
@@ -23382,8 +23401,9 @@ function restoredInput(input, cfg) {
   const patch = isPatchTool(String(input.tool_name ?? ""));
   let refused = false;
   const call2 = writingCall(input);
+  const place = placeIn(call2);
   const { value, changed } = mapStrings(toolInput, (s) => {
-    const { text, restored } = restorePlaceholders(s, vault, used, patch ? patchLines : void 0, keptIn(s, call2, vault));
+    const { text, restored } = restorePlaceholders(s, vault, used, place, keptIn(s, call2, vault));
     if (patch && restored > 0 && patchRefused(s, text, cwd)) refused = true;
     return text;
   });
@@ -23834,7 +23854,7 @@ function writeAllow(add) {
     const list = before ?? [];
     const next = [.../* @__PURE__ */ new Set([...list, ...add[key] ?? []])];
     merged[key] = next;
-    if (next.length !== list.length) {
+    if (next.some((v) => !list.includes(v))) {
       text = applyEdits(text, modify(text, [key], next, { formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" } }));
     }
   }
