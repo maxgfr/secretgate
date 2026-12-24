@@ -1097,19 +1097,20 @@ interface Span {
 function spansOf(buf: Buffer, occurrences: Occurrence[]): Span[] {
   occurrences.sort((a, b) => a.start - b.start || b.end - a.end);
   const spans: Span[] = [];
-  let group: Occurrence[] = [];
-  const flush = () => {
-    if (group.length === 0) return;
-    const start = group[0]!.start;
-    const end = Math.max(...group.map((o) => o.end));
-    spans.push({ start, raw: Buffer.from(buf.subarray(start, end)), count: group.length });
-    group = [];
-  };
+  let start = 0;
   let end = -1;
+  let count = 0;
+  const flush = () => {
+    if (count > 0) spans.push({ start, raw: Buffer.from(buf.subarray(start, end)), count });
+  };
   for (const o of occurrences) {
-    if (o.start >= end) flush();
-    group.push(o);
+    if (o.start >= end) {
+      flush();
+      start = o.start;
+      count = 0;
+    }
     end = Math.max(end, o.end);
+    count++;
   }
   flush();
   return spans;

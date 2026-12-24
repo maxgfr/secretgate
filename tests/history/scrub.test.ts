@@ -1055,6 +1055,16 @@ describe("invalid UTF-8", () => {
 });
 
 describe("huge records", () => {
+  it("masks a value that overlaps itself all along a long run", () => {
+    // `IV=0000000000000000` in a .env, then an image or a hex dump full of zeros in a transcript.
+    const zeros = "0".repeat(16);
+    vault.recordSecret(zeros, "sensitive-file", "test");
+    writeFileSync(file, line("0".repeat(300_000)) + line(`the token is ${SECRET}`));
+    expect(scrubFile(file, vault, opts)).toMatchObject({ status: "scanned", partial: false });
+    expect(read()).not.toContain(SECRET);
+    expect(read()).not.toContain(zeros);
+  });
+
   // The masking windows are 256 KiB of raw bytes, cut anywhere in a line.
   const WINDOW = 256 * 1024;
   it("never cuts an escape sequence or a UTF-8 character at a window edge", () => {
