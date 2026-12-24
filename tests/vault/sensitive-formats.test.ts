@@ -237,4 +237,11 @@ describe("sensitive mode: no value survives (property)", () => {
     }
     expect(failures).toEqual([]);
   }, 30_000);
+
+  it("keeps the names of a compact JSON object, whatever its number of fields", () => {
+    // With no space and four colons, it once passed for a .pgpass line, whose password is all that follows the fourth.
+    const out = mask('{"user":"bob","pass":"Xk29fj!Q","host":"db1","port":5432,"tls":true,"name":"prod"}\n');
+    expect(out).not.toMatch(/bob|Xk29fj|db1|5432|prod/);
+    expect(out.replaceAll(/SECRETGATE_[0-9a-f]{12}/g, "*")).toBe('{"user":"*","pass":"*","host":"*","port":*,"tls":*,"name":"*"}\n');
+  });
 });

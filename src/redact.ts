@@ -724,8 +724,8 @@ function understood(line: string, state: LineState): Span[] | undefined {
     const [s, e] = m.indices![1]!;
     spans.push({ start: s, end: e });
   }
-  // Not when its first field is a path (grep's `path:12:…`, read after its prefix).
-  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/)/.test(line)) {
+  // Not when its first field is a path (grep's `path:12:…`, read after its prefix), nor JSON (`{"a":1,"b":2,…}`).
+  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/|[[{]*")/.test(line)) {
     const p = PGPASS.exec(line);
     if (p) {
       known = true;
