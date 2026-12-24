@@ -357,11 +357,26 @@ export class Vault {
     }));
   }
 
-  clear(): void {
+  /**
+   * Empty the vault. One that cannot be opened (its key is lost, or is another
+   * one) is set aside rather than overwritten: with its key found again, it
+   * still holds its mappings. Returns whether that is what happened.
+   */
+  clear(): boolean {
     this.ensureHome();
-    withLock(`${this.vaultPath}.lock`, () => {
-      this.read();
+    return withLock(`${this.vaultPath}.lock`, () => {
+      let unreadable = false;
+      try {
+        this.read();
+      } catch {
+        unreadable = true;
+        this.setAside();
+        // What is no key at all would keep the new vault from being written.
+        const keyPath = join(this.home, "vault.key");
+        if ((statSync(keyPath, { throwIfNoEntry: false })?.size ?? 32) !== 32) unlinkSync(keyPath);
+      }
       this.write({ version: 1, entries: {} });
+      return unreadable;
     });
   }
 }

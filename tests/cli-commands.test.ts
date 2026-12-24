@@ -284,6 +284,35 @@ describe("secretgate allow + vault", () => {
   });
 });
 
+describe("a vault that cannot be opened", () => {
+  const lose: Array<[string, () => void]> = [
+    ["its key is gone", () => rmSync(join(home, "vault.key"))],
+    ["its key is another one", () => writeFileSync(join(home, "vault.key"), Buffer.alloc(32, 7))],
+    ["its key is cut short", () => writeFileSync(join(home, "vault.key"), Buffer.alloc(5, 7))],
+  ];
+  it.each(lose)("list and status say so, and clear starts a new one: %s", async (_name, loseKey) => {
+    await run(["pipe"], capture(`t=${FAKE.githubPat}`).io);
+    const old = readFileSync(join(home, "vault.json"), "utf8");
+    loseKey();
+    const list = capture();
+    expect(await run(["vault", "list"], list.io)).toBe(1);
+    expect(list.errText()).toContain("cannot be opened");
+    const status = capture();
+    expect(await run(["status"], status.io)).toBe(0);
+    expect(status.text()).toMatch(/vault .*cannot be opened/);
+    // Nothing is lost by looking.
+    expect(readFileSync(join(home, "vault.json"), "utf8")).toBe(old);
+    const clear = capture();
+    expect(await run(["vault", "clear", "--yes"], clear.io)).toBe(0);
+    const aside = readdirSync(home).filter((f) => f.startsWith("vault.json.corrupt-"));
+    expect(aside.map((f) => readFileSync(join(home, f), "utf8"))).toEqual([old]);
+    // The new one works.
+    const again = capture(`t=${FAKE.githubPat}`);
+    expect(await run(["pipe"], again.io)).toBe(0);
+    expect(new Vault().list()).toHaveLength(1);
+  });
+});
+
 describe("vault clear on a terminal", () => {
   it("asks first, and keeps the vault on a no", async () => {
     await run(["pipe"], capture(`t=${FAKE.githubPat}`).io);

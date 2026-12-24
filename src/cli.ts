@@ -97,7 +97,7 @@ import {
   trustedPackageVersion,
 } from "./self.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
-import { Vault, defaultVaultHome } from "./vault/vault.js";
+import { Vault, type VaultListing, defaultVaultHome } from "./vault/vault.js";
 import { VERSION } from "./version.js";
 
 export interface Io {
@@ -544,10 +544,25 @@ async function cmdScope(args: string[], io: Io): Promise<number> {
   return 0;
 }
 
+const VAULT_KEY_LOST = "its vault.key is missing, or is not the one it was written with";
+
+/** What the vault lists; undefined when it cannot be opened. */
+function vaultListing(vault: Vault): VaultListing[] | undefined {
+  try {
+    return vault.list();
+  } catch {
+    return undefined;
+  }
+}
+
 async function cmdVault(args: string[], io: Io): Promise<number> {
   const vault = new Vault();
   if (args[0] === "list") {
-    const entries = vault.list();
+    const entries = vaultListing(vault);
+    if (entries === undefined) {
+      io.stderr(`vault list: the vault cannot be opened (${VAULT_KEY_LOST}). Put the key back, or start a new vault with \`secretgate vault clear\`\n`);
+      return 1;
+    }
     if (entries.length === 0) {
       io.stdout("secretgate: vault is empty\n");
       return 0;
@@ -567,16 +582,22 @@ async function cmdVault(args: string[], io: Io): Promise<number> {
     // Scripts, which have no terminal, are not asked: they never were.
     const terminal = process.stdin.isTTY === true && process.stderr.isTTY === true;
     const confirm = io.confirm ?? (terminal ? (prompt: string) => confirmOnTerminal(prompt, { word: "clear" }) : undefined);
-    const held = vault.list().length;
-    if (confirm && held > 0 && !args.includes("--yes")) {
-      const prompt = `The vault maps ${held} placeholder(s) to the real values: once it is cleared, placeholders already written can never be restored.\nType "clear" to clear it: `;
+    const held = vaultListing(vault)?.length;
+    if (confirm && held !== 0 && !args.includes("--yes")) {
+      const what =
+        held === undefined
+          ? `The vault cannot be opened (${VAULT_KEY_LOST}). A new one takes its place, and the old file is kept beside it.`
+          : `The vault maps ${held} placeholder(s) to the real values: once it is cleared, placeholders already written can never be restored.`;
+      const prompt = `${what}\nType "clear" to clear it: `;
       if (!(await confirm(prompt))) {
         io.stderr("vault clear: not confirmed, the vault is kept\n");
         return 1;
       }
     }
-    vault.clear();
-    io.stdout("secretgate: vault cleared\n");
+    const aside = vault.clear();
+    io.stdout(
+      aside ? "secretgate: new vault started; the one that could not be opened is kept beside it (vault.json.corrupt-…)\n" : "secretgate: vault cleared\n",
+    );
     return 0;
   }
   io.stderr("vault: expected 'list' or 'clear'\n");
@@ -2181,7 +2202,13 @@ async function cmdStatus(args: string[], io: Io): Promise<number> {
 
   // vault
   const vault = new Vault();
-  const entries = vault.list();
+  const entries = vaultListing(vault);
+  if (entries === undefined) {
+    io.stdout(
+      `vault     ${defaultVaultHome()} — WARNING: cannot be opened (${VAULT_KEY_LOST}): secrets are masked as [secretgate:masked] and no placeholder is restored. Put the key back, or start a new vault with \`secretgate vault clear\`\n`,
+    );
+    return 0;
+  }
   io.stdout(`vault     ${defaultVaultHome()} — ${entries.length} placeholder(s)`);
   try {
     const mode = statSync(join(defaultVaultHome(), "vault.json")).mode & 0o777;
