@@ -27612,7 +27612,7 @@ init_placeholder();
 init_vault();
 
 // src/version.ts
-var VERSION2 = "1.13.1";
+var VERSION2 = "1.14.0";
 
 // src/cli.ts
 var USAGE2 = `secretgate ${VERSION2} \u2014 local secrets firewall for coding agents

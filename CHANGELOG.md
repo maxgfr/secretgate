@@ -2,6 +2,59 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+# [1.14.0](https://github.com/maxgfr/secretgate/compare/v1.13.1...v1.14.0) (2026-12-24)
+
+
+### Bug Fixes
+
+* **claude-code:** mask what a Monitor prints, by naming it in the hook matcher ([ebc541a](https://github.com/maxgfr/secretgate/commit/ebc541ad2bfdf80367588c097ff58772c6dd2ecd))
+* **cli:** asking a command for its help never runs it ([a28e235](https://github.com/maxgfr/secretgate/commit/a28e2358eefdb3592a51d90be5ab441f7afe2d48))
+* **codex:** compare a patch's lines as Codex does, not looser ([ab0f629](https://github.com/maxgfr/secretgate/commit/ab0f6290d27e2c4aa008de4cdd69150ddf68ca3c))
+* **codex:** never let a refused patch quote a restored value to the model ([b8ea0b8](https://github.com/maxgfr/secretgate/commit/b8ea0b80e2bfa74267e1ed095ed7a918f09a1aee))
+* **codex:** read a patch and look for its lines exactly as Codex does ([eea946c](https://github.com/maxgfr/secretgate/commit/eea946c2b910727227ad02b814d28164793dbaa8))
+* **codex:** tell a server started in a monorepo by its script's name ([ef7955c](https://github.com/maxgfr/secretgate/commit/ef7955ca5c18e53dc617604e6a844f380f7b68f9))
+* **config:** a config.json that cannot be read is not a missing one ([5a3bf7b](https://github.com/maxgfr/secretgate/commit/5a3bf7b2fbe78f65cf79e8a03ca60b617c9cbef7))
+* **history:** do not give a pass up when one scan takes longer than its slice ([e0c169a](https://github.com/maxgfr/secretgate/commit/e0c169a1b127dc1ed997730c5285ea1cdfd939a1))
+* **history:** keep a password made of a word and numbers masked ([c92b4af](https://github.com/maxgfr/secretgate/commit/c92b4af822c4642d2e392f04b1b22fc86c0ec280))
+* **history:** keep the scrubber off a transcript's own words ([bb409a1](https://github.com/maxgfr/secretgate/commit/bb409a1df796955c3e340752390bfabace32a136))
+* **history:** keep words and a date, and a file that is one word, masked ([c68edea](https://github.com/maxgfr/secretgate/commit/c68edea051755c2371eb008a26e611df4c029410))
+* **history:** mask a value on a context line of a search or in a diff ([3dc2141](https://github.com/maxgfr/secretgate/commit/3dc21412f01f17bbce9f9affb1a3a097c32b59f5))
+* **history:** mask the values of a JSON array or a lone JSON string ([2ceca2c](https://github.com/maxgfr/secretgate/commit/2ceca2cb7919966844f1ff3bd62d4e4bafbc5874))
+* **history:** tell a history's agent by its directory, not by the whole path ([db82002](https://github.com/maxgfr/secretgate/commit/db820025958be44e6f371d1aad504857cd59fabc))
+* keep a sensitive file's value masked whichever rule named it first ([8543574](https://github.com/maxgfr/secretgate/commit/8543574ab404114a922259242def463e0329725f))
+* **mask-stream:** hold a key back with its last line ([1c735b0](https://github.com/maxgfr/secretgate/commit/1c735b07d4e9f3f4dce0c4f2064d6b76d06bd993))
+* **mask-stream:** mask a token printed in two writes with a pause between ([e297a2b](https://github.com/maxgfr/secretgate/commit/e297a2b04ad34021c86df0177f1f119b73471b87))
+* **mask-stream:** mask a value whole when it begins with one known before ([e6149dc](https://github.com/maxgfr/secretgate/commit/e6149dccb120127ed51ffcd45b26e80d0eb8368a))
+* **mask-stream:** read each piece of an output with what came before it ([ebd3414](https://github.com/maxgfr/secretgate/commit/ebd34147003453dd22ed470ec610ae71c93f48b1))
+* **mask-stream:** tell the vault of a value once ([a94220f](https://github.com/maxgfr/secretgate/commit/a94220f22ca29009625c709dc585a0a91c01d3e0))
+* **opencode:** give a call's arguments back as the model wrote them ([a8a0750](https://github.com/maxgfr/secretgate/commit/a8a075017e71c9bfc432ccebd4297021d4d50572))
+* **opencode:** give a completed call its placeholders back inside a word ([2fd9c9d](https://github.com/maxgfr/secretgate/commit/2fd9c9d7943bb4c00a43d8019503dac196ece2a5))
+* **opencode:** give a failed call's error its placeholders back ([fa9432e](https://github.com/maxgfr/secretgate/commit/fa9432e5d8bd3b367e74a8d190ab31dabcbccf97))
+* **opencode:** give placeholders back where the model wrote them, nowhere else ([fda330b](https://github.com/maxgfr/secretgate/commit/fda330bba0e4b39d9d74b54ade80ae3c45a96c49))
+* **opencode:** know where a call's placeholders stood after a restart ([22b1e16](https://github.com/maxgfr/secretgate/commit/22b1e16137b268e4679f6bc17bf6052611bf978e))
+* **opencode:** leave a number the model wrote itself in another call ([c41e7fd](https://github.com/maxgfr/secretgate/commit/c41e7fdea9d837a0f77421fb7379b6ed7de5fe7b))
+* **patch:** keep the placeholders of AGENTS.md in a patch between quotes ([67cc1ed](https://github.com/maxgfr/secretgate/commit/67cc1ed3e4ac2b220a816f83989ae4deff092819))
+* **patch:** read a patch's destinations with the parser that checks it ([20f3047](https://github.com/maxgfr/secretgate/commit/20f3047ec08c56050629b5ef7a6778a8ba0d5a74))
+* **patch:** restore what goes to other files than one the host loads ([163d5d6](https://github.com/maxgfr/secretgate/commit/163d5d64247483455ba8995aa3c503aacb9ea93d))
+* **scanner:** find a vendor's token whatever stands around it ([35e9b08](https://github.com/maxgfr/secretgate/commit/35e9b08214cd76ac81373c18684ba2e515b8581d))
+* **skills:** block a skill's command when the check fails, and see more of them ([fd3933f](https://github.com/maxgfr/secretgate/commit/fd3933fa1fae4b259447f127477a404c01a918dc))
+* **skills:** check a skill's command by its own deadline, each file once ([41bd468](https://github.com/maxgfr/secretgate/commit/41bd46887158314f66fd6c82a95da5c9f9f38bdb))
+* **skills:** do not leave the repository when looking for its skills ([3db0b93](https://github.com/maxgfr/secretgate/commit/3db0b9347ae89969011ec72203b8b1674270b62a))
+* **skills:** know PGPASSWORD and the other names written as one word ([3603a50](https://github.com/maxgfr/secretgate/commit/3603a502d8cea23e6b89910b90be9734e57da884))
+* **skills:** look at a repository's skills without recording anything ([025d407](https://github.com/maxgfr/secretgate/commit/025d407ff09536608a098b79c66d3569d4261ac9))
+* **skills:** say when config.json cannot be read, and keep blocking ([3b30abd](https://github.com/maxgfr/secretgate/commit/3b30abda55b5dac7353ad14d3ee13c529b769fe6))
+
+
+### Features
+
+* **scanner:** find Claude Code's sign-in tokens and OpenRouter keys ([6d4e673](https://github.com/maxgfr/secretgate/commit/6d4e673297420a70bd6df8164a7ecbe57241d016))
+* warn of, and close on request, two outputs no hook sees ([9b56f33](https://github.com/maxgfr/secretgate/commit/9b56f338f3cc42751207f6c17af945b8c11b5fca))
+
+
+### Performance Improvements
+
+* **engine:** tell a path unlike a glob without filling the match table ([1e49fbe](https://github.com/maxgfr/secretgate/commit/1e49fbe707e8d2e86efc72f1c2f98453ba874476))
+
 ## [1.13.1](https://github.com/maxgfr/secretgate/compare/v1.13.0...v1.13.1) (2026-12-13)
 
 
