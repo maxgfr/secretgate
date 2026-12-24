@@ -297,6 +297,8 @@ async function gitleaksExtra(bin: string, text: string, found: Finding[], allowl
   return extra;
 }
 
+const GITLEAKS_AT_ONCE = 8;
+
 async function cmdScan(args: string[], io: Io): Promise<number> {
   let json = false;
   let hybrid = true;
@@ -330,33 +332,40 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
   const allowlist = cfg.scanAllowlist;
   const gitleaks = hybrid && cfg.hybrid === "auto" ? gitleaksPath() : null;
   // One group per file, in walk order. The gitleaks pass spawns one process
-  // per file: queue them and run a few at a time, then merge what each adds
-  // into its own file's group by line (deterministic output).
+  // per file, a few at a time, and what each adds is merged into its own file's
+  // group by line (deterministic output). The next file is read only once there
+  // is room for its process: the texts of a whole tree do not fit in memory.
   const groups: ScanHit[][] = [];
-  const extra: Array<{ group: number; run: () => Promise<ScanHit[]> }> = [];
+  const running = new Set<Promise<void>>();
+  const merge = (group: number, added: ScanHit[]): void => {
+    if (added.length > 0) groups[group] = [...groups[group]!, ...added].sort((a, b) => a.finding.line - b.finding.line || a.finding.start - b.finding.start);
+  };
   const tooLarge: string[] = [];
   const unreadable: string[] = [];
   let gitleaksError: string | undefined;
-  const scanText = (text: string, sourcePath: string | undefined, label: string): void => {
+  const scanText = async (text: string, sourcePath: string | undefined, label: string): Promise<void> => {
     const found = scan(text, { sourcePath, allowlist });
     const group = groups.push(found.map((finding) => ({ finding, path: label }))) - 1;
-    if (gitleaks)
-      extra.push({
-        group,
-        run: async () => {
-          try {
-            return (await gitleaksExtra(gitleaks, text, found, allowlist)).map((finding) => ({ finding, path: label }));
-          } catch (err) {
-            // A broken gitleaks must not cost the JS engine's findings.
-            gitleaksError ??= err instanceof Error ? err.message.split("\n")[0] : String(err);
-            return [];
-          }
-        },
-      });
+    if (!gitleaks) return;
+    const task = (async () => {
+      try {
+        const added = await gitleaksExtra(gitleaks, text, found, allowlist);
+        merge(
+          group,
+          added.map((finding) => ({ finding, path: label })),
+        );
+      } catch (err) {
+        // A broken gitleaks must not cost the JS engine's findings.
+        gitleaksError ??= err instanceof Error ? err.message.split("\n")[0] : String(err);
+      }
+    })();
+    running.add(task);
+    void task.then(() => running.delete(task));
+    if (running.size >= GITLEAKS_AT_ONCE) await Promise.race(running);
   };
 
   if (target === "-") {
-    scanText(await readIoStdin(io), undefined, "stdin");
+    await scanText(await readIoStdin(io), undefined, "stdin");
   } else {
     const root = resolve(target);
     const stats = statSync(root, { throwIfNoEntry: false });
@@ -391,18 +400,10 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
         if (read.skipped === "unreadable") unreadable.push(rel);
         continue;
       }
-      scanText(read.text, fromCwd.startsWith("..") ? rel : fromCwd, rel);
+      await scanText(read.text, fromCwd.startsWith("..") ? rel : fromCwd, rel);
     }
   }
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < extra.length) {
-      const { group, run } = extra[next++]!;
-      const added = await run();
-      if (added.length > 0) groups[group] = [...groups[group]!, ...added].sort((a, b) => a.finding.line - b.finding.line || a.finding.start - b.finding.start);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(8, extra.length) }, worker));
+  await Promise.all(running);
   const hits = groups.flat();
   if (gitleaksError) io.stderr(`secretgate: gitleaks failed (${gitleaksError}) — these results come from the JS engine only\n`);
   if (tooLarge.length > 0)

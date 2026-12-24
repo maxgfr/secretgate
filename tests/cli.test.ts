@@ -82,6 +82,37 @@ describe("scan — gitleaks hybrid findings", () => {
     }
   });
 
+  it("reads a file only once there is room for its process, not the whole tree first", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sg-hybrid-"));
+    const bin = join(dir, "bin");
+    const repo = join(dir, "repo");
+    const savedPath = process.env.PATH;
+    const savedCwd = process.cwd();
+    try {
+      for (const d of [bin, repo]) mkdirSync(d, { recursive: true });
+      // The first process to run writes the last file: a scan that read it before then finds nothing.
+      writeFileSync(
+        join(bin, "gitleaks"),
+        `#!/bin/sh\ncat > /dev/null\necho 'token ${FAKE.githubPat}' > "$8.z"\nmv "$8.z" '${join(repo, "z.txt")}'\necho '[]' > "$8"\n`,
+      );
+      chmodSync(join(bin, "gitleaks"), 0o755);
+      for (let i = 10; i < 34; i++) writeFileSync(join(repo, `f${i}.txt`), "nothing\n");
+      writeFileSync(join(repo, "z.txt"), "nothing\n");
+      process.env.PATH = `${bin}:${savedPath}`;
+      process.chdir(repo);
+      vi.resetModules();
+      const { run: freshRun } = await import("../src/cli.js");
+      const { io, out } = capture();
+      await freshRun(["scan", ".", "--json"], io);
+      const findings = JSON.parse(out.join("")).findings as Array<{ path: string }>;
+      expect(findings.map((f) => f.path)).toEqual(["z.txt"]);
+    } finally {
+      process.env.PATH = savedPath;
+      process.chdir(savedCwd);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // gitleaks' own generic rule flags what the JS engine drops on purpose: the
   // second engine must not bring those back.
   it("leave out what the JS engine drops by context", async () => {
