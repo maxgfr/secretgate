@@ -110,11 +110,34 @@ interface CompiledRule {
   postMatch?: (secret: string, match: string) => boolean;
 }
 
+// An allowlist's pattern is only asked whether it matches somewhere. Several
+// start on a run (`[\w.-]+:`), tried again from each of its characters: against
+// a value of 64 KB after `key:` (a certificate, a kubeconfig), 15 seconds.
+// Whatever a run holds, its last character is enough to say yes, and what has
+// to stand before `:jar:` is looked for from there: the same answer, sooner.
+const RUN_AT_START = /^(\[(?:\\.|[^\]\\])+\]|\.)\+(?!\?)/;
+const RUNS_WITHIN: Array<[string, string]> = [
+  ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|(?<=api[a-z0-9-]*):jar:|"],
+  ...["[A-Z_]", "[a-z_]", "[A-Z.]", "[a-z.]"].map((c): [string, string] => [`${c}+=\\n${c}+=`, `${c}=\\n${c}+=`]),
+];
+function askedOnly(source: string): string {
+  return RUNS_WITHIN.reduce((s, [run, asked]) => s.replace(run, () => asked), source.replace(RUN_AT_START, "$1"));
+}
+
+/** Every allowlist pattern, as the rules have it and as the engine asks it, for the tests. */
+export function allowlistPatterns(): Array<{ id: string; upstream: RegExp; asked: RegExp }> {
+  return RULES.flatMap((r) =>
+    (r.allowlists ?? []).flatMap((a) =>
+      (a.regexes ?? []).map((x) => ({ id: r.id, upstream: new RegExp(x.source, x.flags), asked: new RegExp(askedOnly(x.source), x.flags) })),
+    ),
+  );
+}
+
 function compileAllowlist(a: GenAllowlist): CompiledAllowlist {
   return {
     condition: a.condition === "AND" ? "AND" : "OR",
     regexTarget: a.regexTarget ?? "secret",
-    regexes: (a.regexes ?? []).map((r) => new RegExp(r.source, r.flags)),
+    regexes: (a.regexes ?? []).map((r) => new RegExp(askedOnly(r.source), r.flags)),
     stopwords: a.stopwords ?? [],
     paths: (a.paths ?? []).map((r) => new RegExp(r.source, r.flags)),
   };

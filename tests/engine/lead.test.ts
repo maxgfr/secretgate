@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RULES } from "../../src/engine/rules.gen.js";
-import { rulePatterns, scan } from "../../src/engine/scanner.js";
+import { allowlistPatterns, rulePatterns, scan } from "../../src/engine/scanner.js";
 
 // A hundred rules start on what may stand before a name. The engine looks for
 // the name and takes that in afterwards (matchesOf): it must make the matches
@@ -14,6 +14,33 @@ function sequence(seed: number): () => number {
     return (s >>> 8) / 2 ** 24;
   };
 }
+
+describe("allowlist patterns that start on a run of characters", () => {
+  it("give the answer of the upstream pattern", () => {
+    const next = sequence(7);
+    const rewritten = allowlistPatterns().filter((p) => p.asked.source !== p.upstream.source);
+    expect(rewritten.map((p) => p.id)).toContain("generic-api-key");
+    const bits = ["api", "jar", ":jar:", ":", "=", "\n", "a", "B", "_", ".", "-", "key", "EXAMPLE", "{{", "}}", '"', "'", "|", ">-", "[", "]", " "];
+    bits.push("password", "token", "x", "*", "\\", "\t", "é", "Api", "A.b=\nC.d=", "aa=\nbb=\n", "$");
+    let yes = 0;
+    for (let i = 0; i < 20_000; i++) {
+      const text = Array.from({ length: 1 + Math.floor(next() * 12) }, () => bits[Math.floor(next() * bits.length)]).join("");
+      for (const p of rewritten) {
+        const answer = p.upstream.test(text);
+        if (p.asked.test(text) !== answer) expect.fail(`${p.id}: ${JSON.stringify(text)}`);
+        if (answer) yes++;
+      }
+    }
+    expect(yes).toBeGreaterThan(1000);
+  });
+
+  it("read a long value after a credential's name well within a hook's budget", () => {
+    const next = sequence(3);
+    const value = Array.from({ length: 64 * 1024 }, () => Math.floor(next() * 36).toString(36)).join("");
+    for (const text of [`key: ${value}api${value}\n`, `apiVersion: v1\ndata:\n  tls.key: ${value}\nkind: Secret\n`])
+      expect(() => scan(text, { deadlineMs: 2500 })).not.toThrow();
+  });
+});
 
 describe("rules that start on what stands before a name", () => {
   it("make the matches of their whole pattern", () => {
