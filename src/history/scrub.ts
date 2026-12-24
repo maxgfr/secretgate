@@ -1444,6 +1444,38 @@ function* maskOpen(file: Opened, all: KnownValue[], opts: ScrubOptions): Steps<F
   };
 }
 
+// A vault of a thousand values is searched for a thousand times in each
+// window, nearly always for nothing: that took longer than detection. One pass
+// over the window first marks which sequences of four bytes it holds (hashed
+// into a table, as the engine's keyword gate does); a value with a sequence the
+// window lacks is not in it. What passes is still searched for.
+const GATE_MIN_NEEDLES = 16;
+const GATE_BITS = 18;
+class NeedleGate {
+  private readonly seen = new Uint8Array(1 << GATE_BITS);
+  private static slot(word: number): number {
+    return Math.imul(word, 0x9e3779b1) >>> (32 - GATE_BITS);
+  }
+
+  read(text: Buffer): void {
+    this.seen.fill(0);
+    let word = 0;
+    for (let i = 0; i < text.length; i++) {
+      word = (word << 8) | text[i]!;
+      if (i >= 3) this.seen[NeedleGate.slot(word)] = 1;
+    }
+  }
+
+  mayHold(needle: Buffer): boolean {
+    let word = 0;
+    for (let i = 0; i < needle.length; i++) {
+      word = (word << 8) | needle[i]!;
+      if (i >= 3 && this.seen[NeedleGate.slot(word)] === 0) return false;
+    }
+    return true;
+  }
+}
+
 // Mask every value over buf[from, end), window by window (about
 // SEARCH_WINDOW bytes each, cut where no escape or UTF-8 sequence is, a huge
 // record included, decoded one at a time), and write each window's spans
@@ -1456,6 +1488,7 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
     .map(([s, { assignedOnly, alone, listed }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone, listed }))
     .filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
+  const gate = needles.length >= GATE_MIN_NEEDLES ? new NeedleGate() : undefined;
   // How far past its start a match can run, in raw bytes (every byte \u-escaped).
   const reach = needles.reduce((n, k) => Math.max(n, k.bytes.length * 6), 0);
   let start = yield* boundaryBefore(buf, lines, from);
@@ -1467,7 +1500,9 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences: Occurrence[] = [];
+    gate?.read(text);
     for (const { bytes: needle, assignedOnly, alone, listed } of needles) {
+      if (gate && !gate.mayHold(needle)) continue;
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);
