@@ -114,10 +114,11 @@ interface CompiledRule {
 // start on a run (`[\w.-]+:`), tried again from each of its characters: against
 // a value of 64 KB after `key:` (a certificate, a kubeconfig), 15 seconds.
 // Whatever a run holds, its last character is enough to say yes, and what has
-// to stand before `:jar:` is looked for from there: the same answer, sooner.
+// to stand before `:jar:` is looked for once it is found (Node 20 looks behind at
+// every character when that comes first): the same answer, sooner.
 const RUN_AT_START = /^(\[(?:\\.|[^\]\\])+\]|\.)\+(?!\?)/;
 const RUNS_WITHIN: Array<[string, string]> = [
-  ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|(?<=api[a-z0-9-]*):jar:|"],
+  ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|:jar:(?<=api[a-z0-9-]*:jar:)|"],
   ...["[A-Z_]", "[a-z_]", "[A-Z.]", "[a-z.]"].map((c): [string, string] => [`${c}+=\\n${c}+=`, `${c}=\\n${c}+=`]),
 ];
 function askedOnly(source: string): string {
