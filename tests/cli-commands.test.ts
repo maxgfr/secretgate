@@ -118,6 +118,16 @@ describe("secretgate scan", () => {
     }
   });
 
+  it("reads a UTF-16 file (PowerShell redirection) as the text it is", async () => {
+    const le = Buffer.from(`\ufeffid=1\r\ntoken=${FAKE.githubPat}\r\n`, "utf16le");
+    writeFileSync(join(work, "le.txt"), le);
+    writeFileSync(join(work, "be.txt"), Buffer.from(le).swap16());
+    const c = capture();
+    expect(await run(["scan", work, "--no-gitleaks"], c.io)).toBe(1);
+    expect(c.text()).toContain("le.txt:2  github-pat");
+    expect(c.text()).toContain("be.txt:2  github-pat");
+  });
+
   it("scans stdin with '-'", async () => {
     const { io, text } = capture(`token=${FAKE.githubPat}`);
     const code = await run(["scan", "-"], io);

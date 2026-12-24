@@ -246,6 +246,9 @@ function readTextFile(path: string): { text: string } | { skipped: "empty" | "bi
   } catch {
     return { skipped: "unreadable" };
   }
+  // UTF-16 is full of NULs, yet it is text: what PowerShell's `>` writes.
+  const utf16 = buf[0] === 0xff && buf[1] === 0xfe ? "utf-16le" : buf[0] === 0xfe && buf[1] === 0xff ? "utf-16be" : undefined;
+  if (utf16) return { text: new TextDecoder(utf16).decode(buf) };
   const probe = buf.subarray(0, 8192);
   if (probe.includes(0)) return { skipped: "binary" };
   return { text: buf.toString("utf8") };
