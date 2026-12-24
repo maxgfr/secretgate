@@ -591,7 +591,15 @@ function nextFeatureRemoval(doc: TomlDoc, markedOnly: boolean): Splice[] | undef
     if (!endComment) continue;
     const inside = doc.top.filter((st) => st.startLine > startComment.line && st.endLine < endComment.line);
     const header = inside[0];
-    if (inside.length === 2 && header?.kind === "header" && !header.array && samePath(header.path, FEATURES) && isOurs(inside[1]!)) {
+    // (A key written right after the block's end is in its table too: then the header stays.)
+    if (
+      inside.length === 2 &&
+      header?.kind === "header" &&
+      !header.array &&
+      samePath(header.path, FEATURES) &&
+      isOurs(inside[1]!) &&
+      tableBody(doc, header).length === 1
+    ) {
       return [removeLines(doc, startComment.line, endComment.line, true)];
     }
     if (markedOnly) continue;

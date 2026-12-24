@@ -88,6 +88,16 @@ command = "/usr/local/bin/node_repl"
     expect(r.content).toContain('[mcp_servers.node_repl]\ncommand = "/usr/local/bin/node_repl"');
   });
 
+  it("keeps a feature the user wrote right after the managed block, and its table", () => {
+    const written = `${enableHooksFeature('model = "o4"\n').content}web_search = true\n`;
+    const r = disableHooksFeature(written);
+    expect(r.changed).toBe(true);
+    expect(r.content).not.toContain("secretgate");
+    expect(parseToml(r.content)).toEqual({ model: "o4", features: { web_search: true } });
+    // The marks go, the gate and the feature stay.
+    expect(parseToml(unmarkHooksFeature(written).content)).toEqual(parseToml(written));
+  });
+
   it("removes only OUR line from a shared [features] table", () => {
     const installed = enableHooksFeature("[features]\nweb_search = true\n").content;
     const r = disableHooksFeature(installed);
