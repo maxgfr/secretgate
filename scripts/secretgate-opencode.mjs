@@ -3175,11 +3175,25 @@ var Vault = class _Vault {
       sources: e.sources
     }));
   }
+  /**
+   * Empty the vault. One that cannot be opened (its key is lost, or is another
+   * one) is set aside rather than overwritten: with its key found again, it
+   * still holds its mappings. Returns whether that is what happened.
+   */
   clear() {
     this.ensureHome();
-    withLock(`${this.vaultPath}.lock`, () => {
-      this.read();
+    return withLock(`${this.vaultPath}.lock`, () => {
+      let unreadable = false;
+      try {
+        this.read();
+      } catch {
+        unreadable = true;
+        this.setAside();
+        const keyPath = join2(this.home, "vault.key");
+        if ((statSync3(keyPath, { throwIfNoEntry: false })?.size ?? 32) !== 32) unlinkSync(keyPath);
+      }
       this.write({ version: 1, entries: {} });
+      return unreadable;
     });
   }
 };
@@ -8208,11 +8222,19 @@ function alreadyRedacted(secret) {
   const rest = secret.replace(PLACEHOLDER, "");
   return rest.length < secret.length && !hasMaterial(rest);
 }
+var RUN_AT_START = /^(\[(?:\\.|[^\]\\])+\]|\.)\+(?!\?)/;
+var RUNS_WITHIN = [
+  ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|(?<=api[a-z0-9-]*):jar:|"],
+  ...["[A-Z_]", "[a-z_]", "[A-Z.]", "[a-z.]"].map((c) => [`${c}+=\\n${c}+=`, `${c}=\\n${c}+=`])
+];
+function askedOnly(source) {
+  return RUNS_WITHIN.reduce((s, [run, asked]) => s.replace(run, () => asked), source.replace(RUN_AT_START, "$1"));
+}
 function compileAllowlist(a) {
   return {
     condition: a.condition === "AND" ? "AND" : "OR",
     regexTarget: a.regexTarget ?? "secret",
-    regexes: (a.regexes ?? []).map((r) => new RegExp(r.source, r.flags)),
+    regexes: (a.regexes ?? []).map((r) => new RegExp(askedOnly(r.source), r.flags)),
     stopwords: a.stopwords ?? [],
     paths: (a.paths ?? []).map((r) => new RegExp(r.source, r.flags))
   };
@@ -8458,21 +8480,41 @@ function namedAnywhere(source) {
   if (!source.includes(VALUE_START) || !source.endsWith(TOKEN_END)) return source;
   return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["']|${ESC}\\[)`.replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']|${COLOUR}){0,3}`).replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']|${COLOUR}){0,5}`);
 }
+var LEAD = "[\\w.-]{0,50}?";
+var LEAD_CHAR = /[\w.-]/;
+function splitLead(source) {
+  if (source.startsWith(`${LEAD}(?:${LEAD}`)) return { source: `(?:${source.slice(LEAD.length * 2 + 3)}`, lead: 100 };
+  if (source.startsWith(LEAD)) return { source: source.slice(LEAD.length), lead: 50 };
+  return { source, lead: 0 };
+}
+function compiled(source, flags) {
+  const { source: search, lead } = splitLead(source);
+  return { source, re: new RegExp(search, flags), lead };
+}
+function* matchesOf(rule, text) {
+  let from = 0;
+  for (const match of text.matchAll(rule.re)) {
+    let index = match.index;
+    for (const first = Math.max(from, index - rule.lead); index > first && LEAD_CHAR.test(text[index - 1]); ) index--;
+    from = match.index + match[0].length;
+    yield { match, index };
+  }
+}
 var COMPILED = [
   ...RULES.map((r) => ({
     id: r.id,
-    re: new RegExp(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+    ...compiled(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
     entropy: r.entropy,
     secretGroup: r.secretGroup,
     keywords: r.keywords,
     allowlists: (r.allowlists ?? []).map(compileAllowlist),
     scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : void 0
   })),
-  ...BUILTIN_RULES.map((r) => ({ ...r, re: new RegExp(anywhere(r.id, r.re.source), r.re.flags) }))
+  ...BUILTIN_RULES.map((r) => ({ ...r, ...compiled(anywhere(r.id, r.re.source), r.re.flags) }))
 ];
 var RULE_SOURCE_BLOB;
 function isRuleSourceText(secret) {
-  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\0");
+  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.source, JSON.stringify(r.source).slice(1, -1)]).join("\0");
   return !secret.includes("\0") && RULE_SOURCE_BLOB.includes(secret);
 }
 var PATH_RULES_COMPILED = PATH_RULES.map((r) => ({ id: r.id, re: new RegExp(r.path.source, r.path.flags.replaceAll(/[gy]/g, "")) }));
@@ -8579,11 +8621,12 @@ function scanRaw(text, cfg, deadline, merge = true) {
     if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
     if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
     rule.re.lastIndex = 0;
-    for (const match of subject.matchAll(rule.re)) {
+    for (const { match, index } of matchesOf(rule, subject)) {
       const { start, end } = pickSecret(match, rule.secretGroup);
       const secret = text.slice(start, end);
-      const fullMatch = text.slice(match.index, match.index + match[0].length);
-      const matchContext = subject === text ? fullMatch : subject.slice(match.index, start) + secret + subject.slice(end, match.index + match[0].length);
+      const matchEnd = match.index + match[0].length;
+      const fullMatch = text.slice(index, matchEnd);
+      const matchContext = subject === text ? fullMatch : subject.slice(index, start) + secret + subject.slice(end, matchEnd);
       if (secret.length === 0) continue;
       if (alreadyRedacted(secret)) continue;
       if (rule.post && !rule.post(secret)) continue;
@@ -9093,18 +9136,27 @@ function follow(spans, edits) {
 }
 var WINDOW_CHARS = 64 * 1024;
 var WINDOW_OVERLAP = 4 * 1024;
+function besidePlaceholder(text, at) {
+  const reach = PLACEHOLDER_PREFIX.length + PLACEHOLDER_LENGTHS[0];
+  const from = Math.max(0, at - reach);
+  for (const m of text.slice(from, at + reach).matchAll(PLACEHOLDER_RE)) {
+    const start = from + m.index;
+    if (start < at && at < start + m[0].length) return start;
+  }
+  return at;
+}
 function windowEnd(text, nominal) {
   if (nominal >= text.length) return text.length;
   const nl = text.lastIndexOf("\n", nominal - 1);
   let end = nl >= nominal - WINDOW_OVERLAP / 2 && nl > 0 ? nl + 1 : nominal;
   const c = text.charCodeAt(end - 1);
   if (c >= 55296 && c <= 56319) end--;
-  return end;
+  return besidePlaceholder(text, end);
 }
 function windowStart(text, previousEnd, previousStart) {
   const nominal = Math.max(previousStart + 1, previousEnd - WINDOW_OVERLAP);
   const nl = text.lastIndexOf("\n", nominal - 1);
-  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : nominal;
+  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : Math.max(previousStart + 1, besidePlaceholder(text, nominal));
 }
 function openPemStart(text, from, to) {
   const begin = text.lastIndexOf("-----BEGIN ", to - 11);
@@ -9317,7 +9369,7 @@ function understood(line, state) {
     const [s, e] = m.indices[1];
     spans.push({ start: s, end: e });
   }
-  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/)/.test(line)) {
+  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/|[[{]*")/.test(line)) {
     const p = PGPASS.exec(line);
     if (p) {
       known = true;
@@ -9329,16 +9381,19 @@ function understood(line, state) {
     const j = jsonValues(line);
     if (known || j.only) {
       known = true;
-      spans.push(...j.spans);
+      for (const s of j.spans) spans.push(s);
     }
   }
   if (!known) return void 0;
-  const values = spans.length;
+  const values = [...spans].sort((x, y) => x.start - y.start);
+  let begun = 0;
+  let reach = 0;
   for (const m of line.matchAll(TOKEN)) {
     const t = m[0];
     const start = m.index;
     const end = start + t.length;
-    if (t.includes(PLACEHOLDER_PREFIX) || spans.slice(0, values).some((s) => s.start < end && start < s.end)) continue;
+    for (; begun < values.length && values[begun].start < end; begun++) reach = Math.max(reach, values[begun].end);
+    if (start < reach || t.includes(PLACEHOLDER_PREFIX)) continue;
     if (/\d/.test(t) && /[A-Za-z]/.test(t) && shannonEntropy(t) >= 3.2) spans.push({ start, end });
   }
   return spans;
@@ -9908,8 +9963,8 @@ function* tokenize2(buf, start, end, structural) {
   const nextSlash = (from) => {
     if (slash === Number.POSITIVE_INFINITY) return slash;
     if (slash !== -1 && slash >= from) return slash;
-    slash = buf.indexOf(92, from);
-    if (slash === -1) slash = Number.POSITIVE_INFINITY;
+    slash = buf.subarray(from, end).indexOf(92);
+    slash = slash === -1 ? Number.POSITIVE_INFINITY : slash + from;
     return slash;
   };
   function* gap(a, b) {
@@ -10301,8 +10356,8 @@ function* decodeRegion(buf, lines, from, to) {
   let pos = from;
   let decodedEscapes = 0;
   while (pos < to) {
-    const slash = buf.indexOf(92, pos);
-    if (slash === -1 || slash >= to) {
+    const slash = pos + buf.subarray(pos, to).indexOf(92);
+    if (slash < pos) {
       copy(pos, to);
       break;
     }
@@ -10341,19 +10396,20 @@ function insidePlaceholder(buf, start, end) {
 function spansOf(buf, occurrences) {
   occurrences.sort((a, b) => a.start - b.start || b.end - a.end);
   const spans = [];
-  let group = [];
-  const flush = () => {
-    if (group.length === 0) return;
-    const start = group[0].start;
-    const end2 = Math.max(...group.map((o) => o.end));
-    spans.push({ start, raw: Buffer.from(buf.subarray(start, end2)), count: group.length });
-    group = [];
-  };
+  let start = 0;
   let end = -1;
+  let count = 0;
+  const flush = () => {
+    if (count > 0) spans.push({ start, raw: Buffer.from(buf.subarray(start, end)), count });
+  };
   for (const o of occurrences) {
-    if (o.start >= end) flush();
-    group.push(o);
+    if (o.start >= end) {
+      flush();
+      start = o.start;
+      count = 0;
+    }
     end = Math.max(end, o.end);
+    count++;
   }
   flush();
   return spans;
@@ -10576,11 +10632,36 @@ function* maskOpen(file, all, opts) {
     vaultHash: vaultHashOf(all, covered.vaultCount)
   };
 }
+var GATE_MIN_NEEDLES = 16;
+var GATE_BITS2 = 18;
+var NeedleGate = class _NeedleGate {
+  seen = new Uint8Array(1 << GATE_BITS2);
+  static slot(word) {
+    return Math.imul(word, 2654435761) >>> 32 - GATE_BITS2;
+  }
+  read(text) {
+    this.seen.fill(0);
+    let word = 0;
+    for (let i = 0; i < text.length; i++) {
+      word = word << 8 | text[i];
+      if (i >= 3) this.seen[_NeedleGate.slot(word)] = 1;
+    }
+  }
+  mayHold(needle) {
+    let word = 0;
+    for (let i = 0; i < needle.length; i++) {
+      word = word << 8 | needle[i];
+      if (i >= 3 && this.seen[_NeedleGate.slot(word)] === 0) return false;
+    }
+    return true;
+  }
+};
 function* maskRegion(file, lines, from, values, opts, deadline) {
   const { buf } = file;
   const size = buf.length;
   const needles = [...new Map(values.map((v) => [v.secret, v]))].map(([s, { assignedOnly, alone, listed }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone, listed })).filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
+  const gate = needles.length >= GATE_MIN_NEEDLES ? new NeedleGate() : void 0;
   const reach = needles.reduce((n, k) => Math.max(n, k.bytes.length * 6), 0);
   let start = yield* boundaryBefore(buf, lines, from);
   while (start < size) {
@@ -10590,7 +10671,9 @@ function* maskRegion(file, lines, from, values, opts, deadline) {
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences = [];
+    gate?.read(text);
     for (const { bytes: needle, assignedOnly, alone, listed } of needles) {
+      if (gate && !gate.mayHold(needle)) continue;
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);

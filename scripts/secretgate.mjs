@@ -3784,11 +3784,25 @@ var init_vault = __esm({
           sources: e.sources
         }));
       }
+      /**
+       * Empty the vault. One that cannot be opened (its key is lost, or is another
+       * one) is set aside rather than overwritten: with its key found again, it
+       * still holds its mappings. Returns whether that is what happened.
+       */
       clear() {
         this.ensureHome();
-        withLock(`${this.vaultPath}.lock`, () => {
-          this.read();
+        return withLock(`${this.vaultPath}.lock`, () => {
+          let unreadable = false;
+          try {
+            this.read();
+          } catch {
+            unreadable = true;
+            this.setAside();
+            const keyPath = join2(this.home, "vault.key");
+            if ((statSync3(keyPath, { throwIfNoEntry: false })?.size ?? 32) !== 32) unlinkSync(keyPath);
+          }
           this.write({ version: 1, entries: {} });
+          return unreadable;
         });
       }
     };
@@ -8899,11 +8913,14 @@ function alreadyRedacted(secret) {
   const rest = secret.replace(PLACEHOLDER, "");
   return rest.length < secret.length && !hasMaterial(rest);
 }
+function askedOnly(source) {
+  return RUNS_WITHIN.reduce((s, [run2, asked]) => s.replace(run2, () => asked), source.replace(RUN_AT_START, "$1"));
+}
 function compileAllowlist(a) {
   return {
     condition: a.condition === "AND" ? "AND" : "OR",
     regexTarget: a.regexTarget ?? "secret",
-    regexes: (a.regexes ?? []).map((r) => new RegExp(r.source, r.flags)),
+    regexes: (a.regexes ?? []).map((r) => new RegExp(askedOnly(r.source), r.flags)),
     stopwords: a.stopwords ?? [],
     paths: (a.paths ?? []).map((r) => new RegExp(r.source, r.flags))
   };
@@ -8982,8 +8999,26 @@ function namedAnywhere(source) {
   if (!source.includes(VALUE_START) || !source.endsWith(TOKEN_END)) return source;
   return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["']|${ESC}\\[)`.replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']|${COLOUR}){0,3}`).replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']|${COLOUR}){0,5}`);
 }
+function splitLead(source) {
+  if (source.startsWith(`${LEAD}(?:${LEAD}`)) return { source: `(?:${source.slice(LEAD.length * 2 + 3)}`, lead: 100 };
+  if (source.startsWith(LEAD)) return { source: source.slice(LEAD.length), lead: 50 };
+  return { source, lead: 0 };
+}
+function compiled(source, flags) {
+  const { source: search, lead } = splitLead(source);
+  return { source, re: new RegExp(search, flags), lead };
+}
+function* matchesOf(rule, text) {
+  let from = 0;
+  for (const match of text.matchAll(rule.re)) {
+    let index = match.index;
+    for (const first = Math.max(from, index - rule.lead); index > first && LEAD_CHAR.test(text[index - 1]); ) index--;
+    from = match.index + match[0].length;
+    yield { match, index };
+  }
+}
 function isRuleSourceText(secret) {
-  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.re.source, JSON.stringify(r.re.source).slice(1, -1)]).join("\0");
+  RULE_SOURCE_BLOB ??= COMPILED.flatMap((r) => [r.source, JSON.stringify(r.source).slice(1, -1)]).join("\0");
   return !secret.includes("\0") && RULE_SOURCE_BLOB.includes(secret);
 }
 function isNonSecret(secret) {
@@ -9091,11 +9126,12 @@ function scanRaw(text, cfg, deadline, merge = true) {
     if (rule.keywords.length > 0 && !rule.keywords.some(holds)) continue;
     if (performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs);
     rule.re.lastIndex = 0;
-    for (const match of subject.matchAll(rule.re)) {
+    for (const { match, index } of matchesOf(rule, subject)) {
       const { start, end } = pickSecret(match, rule.secretGroup);
       const secret = text.slice(start, end);
-      const fullMatch = text.slice(match.index, match.index + match[0].length);
-      const matchContext = subject === text ? fullMatch : subject.slice(match.index, start) + secret + subject.slice(end, match.index + match[0].length);
+      const matchEnd = match.index + match[0].length;
+      const fullMatch = text.slice(index, matchEnd);
+      const matchContext = subject === text ? fullMatch : subject.slice(index, start) + secret + subject.slice(end, matchEnd);
       if (secret.length === 0) continue;
       if (alreadyRedacted(secret)) continue;
       if (rule.post && !rule.post(secret)) continue;
@@ -9343,7 +9379,7 @@ function scan(text, cfg = {}) {
   }
   return mapped.length === 0 ? plain3 : dedupe([...plain3, ...mapped], text);
 }
-var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, ESC, COLOUR, NAME_TO_VALUE, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, TOKEN_END, AFTER_ESCAPE, WEAK_PREFIX, TOKEN_START, NAME_END, VALUE_START, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
+var ScanBudgetError, PLACEHOLDER, SEPARATORS_ONLY, hasMaterial, blanked, RUN_AT_START, RUNS_WITHIN, IIN, PLACEHOLDER_WORDS, NAME_TRUSTING_RULES, ESC, COLOUR, NAME_TO_VALUE, alnum, nameKeywords, namesACredential, PUBLIC_NAME, GITHUB_TOKEN_RULES, EIGHT_IN_A_ROW, BUILTIN_RULES, TOKEN_END, AFTER_ESCAPE, WEAK_PREFIX, TOKEN_START, NAME_END, VALUE_START, LEAD, LEAD_CHAR, COMPILED, RULE_SOURCE_BLOB, PATH_RULES_COMPILED, GLOBAL_PATHS, GLOBAL_REGEXES, GLOBAL_STOPWORDS, GATE_MIN_TEXT, GATE_BITS, gateSeen, gateGeneration, trigram, keywordTrigrams, AWS_SECRET_RULE, AWS_KEY_ID_RULE, AWS_SECRET_AFTER_ID, AWS_SECRET_ENTROPY, specificity, RUN_CLASS, SEXTET, NIBBLE, UTF8, isControl, HAS_ESCAPE, NOT_HEX, BASE64_ONLY, BASE64URL_ONLY;
 var init_scanner2 = __esm({
   "src/engine/scanner.ts"() {
     "use strict";
@@ -9362,6 +9398,11 @@ var init_scanner2 = __esm({
     SEPARATORS_ONLY = /^[\s"'`.,;:=_\-()[\]{}<>|/\\]{0,3}$/;
     hasMaterial = (text) => !SEPARATORS_ONLY.test(text);
     blanked = (text) => text.includes("SECRETGATE_") ? text.replace(PLACEHOLDER, (p) => "_".repeat(p.length)) : text;
+    RUN_AT_START = /^(\[(?:\\.|[^\]\\])+\]|\.)\+(?!\?)/;
+    RUNS_WITHIN = [
+      ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|(?<=api[a-z0-9-]*):jar:|"],
+      ...["[A-Z_]", "[a-z_]", "[A-Z.]", "[a-z.]"].map((c) => [`${c}+=\\n${c}+=`, `${c}=\\n${c}+=`])
+    ];
     IIN = /^(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|3[47]\d{13}|6(?:011|5\d{2})\d{12})$/;
     PLACEHOLDER_WORDS = /* @__PURE__ */ new Set([
       "password",
@@ -9528,17 +9569,19 @@ var init_scanner2 = __esm({
     TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\)|\(\?<!\[a-z0-9\+\.-\]\))/;
     NAME_END = `[\\s'"]{0,3}`;
     VALUE_START = `[\\x60'"\\s=]{0,5}`;
+    LEAD = "[\\w.-]{0,50}?";
+    LEAD_CHAR = /[\w.-]/;
     COMPILED = [
       ...RULES.map((r) => ({
         id: r.id,
-        re: new RegExp(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+        ...compiled(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
         entropy: r.entropy,
         secretGroup: r.secretGroup,
         keywords: r.keywords,
         allowlists: (r.allowlists ?? []).map(compileAllowlist),
         scope: r.scopePath ? new RegExp(r.scopePath.source, r.scopePath.flags) : void 0
       })),
-      ...BUILTIN_RULES.map((r) => ({ ...r, re: new RegExp(anywhere(r.id, r.re.source), r.re.flags) }))
+      ...BUILTIN_RULES.map((r) => ({ ...r, ...compiled(anywhere(r.id, r.re.source), r.re.flags) }))
     ];
     PATH_RULES_COMPILED = PATH_RULES.map((r) => ({ id: r.id, re: new RegExp(r.path.source, r.path.flags.replaceAll(/[gy]/g, "")) }));
     GLOBAL_PATHS = GLOBAL_ALLOWLIST.paths.map((p) => new RegExp(p));
@@ -9797,18 +9840,27 @@ function follow(spans, edits) {
   spans.length = 0;
   for (const s of out) spans.push(s);
 }
+function besidePlaceholder(text, at) {
+  const reach = PLACEHOLDER_PREFIX.length + PLACEHOLDER_LENGTHS[0];
+  const from = Math.max(0, at - reach);
+  for (const m of text.slice(from, at + reach).matchAll(PLACEHOLDER_RE)) {
+    const start = from + m.index;
+    if (start < at && at < start + m[0].length) return start;
+  }
+  return at;
+}
 function windowEnd(text, nominal) {
   if (nominal >= text.length) return text.length;
   const nl = text.lastIndexOf("\n", nominal - 1);
   let end = nl >= nominal - WINDOW_OVERLAP / 2 && nl > 0 ? nl + 1 : nominal;
   const c = text.charCodeAt(end - 1);
   if (c >= 55296 && c <= 56319) end--;
-  return end;
+  return besidePlaceholder(text, end);
 }
 function windowStart(text, previousEnd, previousStart) {
   const nominal = Math.max(previousStart + 1, previousEnd - WINDOW_OVERLAP);
   const nl = text.lastIndexOf("\n", nominal - 1);
-  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : nominal;
+  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : Math.max(previousStart + 1, besidePlaceholder(text, nominal));
 }
 function openPemStart(text, from, to) {
   const begin = text.lastIndexOf("-----BEGIN ", to - 11);
@@ -9996,7 +10048,7 @@ function understood(line, state) {
     const [s, e] = m.indices[1];
     spans.push({ start: s, end: e });
   }
-  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/)/.test(line)) {
+  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/|[[{]*")/.test(line)) {
     const p = PGPASS.exec(line);
     if (p) {
       known = true;
@@ -10008,16 +10060,19 @@ function understood(line, state) {
     const j = jsonValues(line);
     if (known || j.only) {
       known = true;
-      spans.push(...j.spans);
+      for (const s of j.spans) spans.push(s);
     }
   }
   if (!known) return void 0;
-  const values = spans.length;
+  const values = [...spans].sort((x, y) => x.start - y.start);
+  let begun = 0;
+  let reach = 0;
   for (const m of line.matchAll(TOKEN)) {
     const t = m[0];
     const start = m.index;
     const end = start + t.length;
-    if (t.includes(PLACEHOLDER_PREFIX) || spans.slice(0, values).some((s) => s.start < end && start < s.end)) continue;
+    for (; begun < values.length && values[begun].start < end; begun++) reach = Math.max(reach, values[begun].end);
+    if (start < reach || t.includes(PLACEHOLDER_PREFIX)) continue;
     if (/\d/.test(t) && /[A-Za-z]/.test(t) && shannonEntropy(t) >= 3.2) spans.push({ start, end });
   }
   return spans;
@@ -11034,7 +11089,9 @@ ${MARKER_NOTICE}
         }
         const open2 = openPemStart(this.pending, 0, cut);
         if (open2 !== void 0 && open2 > 0) cut = open2;
-        return Math.max(1, cut);
+        cut = Math.max(1, cut);
+        if (/^[\ud800-\udbff][\udc00-\udfff]$/.test(this.pending.slice(cut - 1, cut + 1))) return cut === 1 ? 2 : cut - 1;
+        return cut;
       }
       emit(raw, end = "") {
         const { mode = "rules", write } = this.opts;
@@ -17229,7 +17286,18 @@ var init_job = __esm({
 // src/cli.ts
 init_config2();
 import { execFileSync as execFileSync5, spawnSync as spawnSync3 } from "child_process";
-import { copyFileSync as copyFileSync5, existsSync as existsSync20, mkdirSync as mkdirSync17, mkdtempSync as mkdtempSync2, readFileSync as readFileSync25, readdirSync as readdirSync8, realpathSync as realpathSync9, rmSync as rmSync13, statSync as statSync14, writeFileSync as writeFileSync2 } from "fs";
+import {
+  copyFileSync as copyFileSync5,
+  existsSync as existsSync20,
+  mkdirSync as mkdirSync17,
+  mkdtempSync as mkdtempSync2,
+  readFileSync as readFileSync25,
+  readdirSync as readdirSync8,
+  realpathSync as realpathSync9,
+  rmSync as rmSync13,
+  statSync as statSync14,
+  writeFileSync as writeFileSync2
+} from "fs";
 import { homedir as homedir15, tmpdir as tmpdir5 } from "os";
 import { delimiter as delimiter3, dirname as dirname20, isAbsolute as isAbsolute11, join as join30, relative as relative9, resolve as resolve20 } from "path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL as pathToFileURL2 } from "url";
@@ -18447,8 +18515,8 @@ function* tokenize2(buf, start, end, structural) {
   const nextSlash = (from) => {
     if (slash === Number.POSITIVE_INFINITY) return slash;
     if (slash !== -1 && slash >= from) return slash;
-    slash = buf.indexOf(92, from);
-    if (slash === -1) slash = Number.POSITIVE_INFINITY;
+    slash = buf.subarray(from, end).indexOf(92);
+    slash = slash === -1 ? Number.POSITIVE_INFINITY : slash + from;
     return slash;
   };
   function* gap(a, b) {
@@ -18840,8 +18908,8 @@ function* decodeRegion(buf, lines, from, to) {
   let pos = from;
   let decodedEscapes = 0;
   while (pos < to) {
-    const slash = buf.indexOf(92, pos);
-    if (slash === -1 || slash >= to) {
+    const slash = pos + buf.subarray(pos, to).indexOf(92);
+    if (slash < pos) {
       copy(pos, to);
       break;
     }
@@ -18880,19 +18948,20 @@ function insidePlaceholder(buf, start, end) {
 function spansOf(buf, occurrences) {
   occurrences.sort((a, b) => a.start - b.start || b.end - a.end);
   const spans = [];
-  let group = [];
-  const flush = () => {
-    if (group.length === 0) return;
-    const start = group[0].start;
-    const end2 = Math.max(...group.map((o) => o.end));
-    spans.push({ start, raw: Buffer.from(buf.subarray(start, end2)), count: group.length });
-    group = [];
-  };
+  let start = 0;
   let end = -1;
+  let count = 0;
+  const flush = () => {
+    if (count > 0) spans.push({ start, raw: Buffer.from(buf.subarray(start, end)), count });
+  };
   for (const o of occurrences) {
-    if (o.start >= end) flush();
-    group.push(o);
+    if (o.start >= end) {
+      flush();
+      start = o.start;
+      count = 0;
+    }
     end = Math.max(end, o.end);
+    count++;
   }
   flush();
   return spans;
@@ -19115,11 +19184,36 @@ function* maskOpen(file, all, opts) {
     vaultHash: vaultHashOf(all, covered.vaultCount)
   };
 }
+var GATE_MIN_NEEDLES = 16;
+var GATE_BITS2 = 18;
+var NeedleGate = class _NeedleGate {
+  seen = new Uint8Array(1 << GATE_BITS2);
+  static slot(word) {
+    return Math.imul(word, 2654435761) >>> 32 - GATE_BITS2;
+  }
+  read(text) {
+    this.seen.fill(0);
+    let word = 0;
+    for (let i = 0; i < text.length; i++) {
+      word = word << 8 | text[i];
+      if (i >= 3) this.seen[_NeedleGate.slot(word)] = 1;
+    }
+  }
+  mayHold(needle) {
+    let word = 0;
+    for (let i = 0; i < needle.length; i++) {
+      word = word << 8 | needle[i];
+      if (i >= 3 && this.seen[_NeedleGate.slot(word)] === 0) return false;
+    }
+    return true;
+  }
+};
 function* maskRegion(file, lines, from, values, opts, deadline) {
   const { buf } = file;
   const size = buf.length;
   const needles = [...new Map(values.map((v) => [v.secret, v]))].map(([s, { assignedOnly, alone, listed }]) => ({ bytes: Buffer.from(s, "utf8"), assignedOnly, alone, listed })).filter((n) => n.bytes.length >= MIN_VALUE_BYTES);
   if (needles.length === 0 || file.moved) return size;
+  const gate = needles.length >= GATE_MIN_NEEDLES ? new NeedleGate() : void 0;
   const reach = needles.reduce((n, k) => Math.max(n, k.bytes.length * 6), 0);
   let start = yield* boundaryBefore(buf, lines, from);
   while (start < size) {
@@ -19129,7 +19223,9 @@ function* maskRegion(file, lines, from, values, opts, deadline) {
     const text = decoded.bytes;
     const limit = decoded.decodedAt(end);
     const occurrences = [];
+    gate?.read(text);
     for (const { bytes: needle, assignedOnly, alone, listed } of needles) {
+      if (gate && !gate.mayHold(needle)) continue;
       if (spent(deadline)) return start;
       for (let at = text.indexOf(needle); at !== -1 && at < limit; at = text.indexOf(needle, at + 1)) {
         const s = decoded.mapStart(at);
@@ -23795,7 +23891,7 @@ async function handleCodex(event, rawStdin) {
   if (event === "post-tool-use") {
     const replacement = output.hookSpecificOutput?.updatedToolOutput;
     if (replacement === void 0) return { stdout: "", exit: r.exit };
-    const shell = replacement;
+    const shell = isMcpTool(rawStdin) ? null : replacement;
     const text = typeof replacement === "string" ? replacement : shell && typeof shell === "object" && typeof shell.stdout === "string" ? `${shell.stdout}${typeof shell.stderr === "string" && shell.stderr ? `
 [stderr]
 ${shell.stderr}` : ""}` : JSON.stringify(replacement);
@@ -23810,6 +23906,14 @@ ${text}`
     };
   }
   return Object.keys(output).length > 0 ? { ...r, stdout: JSON.stringify(output) } : { stdout: "", exit: r.exit };
+}
+function isMcpTool(rawStdin) {
+  try {
+    const name = JSON.parse(rawStdin).tool_name;
+    return typeof name === "string" && name.startsWith("mcp__");
+  } catch {
+    return false;
+  }
 }
 
 // src/cli.ts
@@ -25393,7 +25497,7 @@ function nextFeatureRemoval(doc, markedOnly) {
     if (!endComment) continue;
     const inside3 = doc.top.filter((st) => st.startLine > startComment.line && st.endLine < endComment.line);
     const header = inside3[0];
-    if (inside3.length === 2 && header?.kind === "header" && !header.array && samePath2(header.path, FEATURES) && isOurs(inside3[1])) {
+    if (inside3.length === 2 && header?.kind === "header" && !header.array && samePath2(header.path, FEATURES) && isOurs(inside3[1]) && tableBody(doc, header).length === 1) {
       return [removeLines(doc, startComment.line, endComment.line, true)];
     }
     if (markedOnly) continue;
@@ -27712,22 +27816,36 @@ var SKIP_DIRS = /* @__PURE__ */ new Set([
   ".vercel"
 ]);
 var MAX_FILE_BYTES = 2 * 1024 * 1024;
-function* walkFiles(root) {
-  for (const entry of readdirSync8(root, { withFileTypes: true })) {
+function* walkFiles(root, unreadable) {
+  let entries;
+  try {
+    entries = readdirSync8(root, { withFileTypes: true });
+  } catch {
+    unreadable.push(root);
+    return;
+  }
+  for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const full = join30(root, entry.name);
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(full);
+      if (!SKIP_DIRS.has(entry.name)) yield* walkFiles(full, unreadable);
     } else if (entry.isFile()) {
       yield full;
     }
   }
 }
 function readTextFile(path) {
-  const stats = statSync14(path);
-  if (stats.size === 0) return { skipped: "empty" };
-  if (stats.size > MAX_FILE_BYTES) return { skipped: "too-large" };
-  const buf = readFileSync25(path);
+  let buf;
+  try {
+    const stats = statSync14(path);
+    if (stats.size === 0) return { skipped: "empty" };
+    if (stats.size > MAX_FILE_BYTES) return { skipped: "too-large" };
+    buf = readFileSync25(path);
+  } catch {
+    return { skipped: "unreadable" };
+  }
+  const utf16 = buf[0] === 255 && buf[1] === 254 ? "utf-16le" : buf[0] === 254 && buf[1] === 255 ? "utf-16be" : void 0;
+  if (utf16) return { text: new TextDecoder(utf16).decode(buf) };
   const probe = buf.subarray(0, 8192);
   if (probe.includes(0)) return { skipped: "binary" };
   return { text: buf.toString("utf8") };
@@ -27761,6 +27879,7 @@ async function gitleaksExtra(bin, text, found, allowlist) {
   }
   return extra;
 }
+var GITLEAKS_AT_ONCE = 8;
 async function cmdScan(args, io) {
   let json = false;
   let hybrid = true;
@@ -27792,27 +27911,34 @@ async function cmdScan(args, io) {
   const allowlist = cfg.scanAllowlist;
   const gitleaks = hybrid && cfg.hybrid === "auto" ? gitleaksPath() : null;
   const groups = [];
-  const extra = [];
+  const running2 = /* @__PURE__ */ new Set();
+  const merge = (group, added) => {
+    if (added.length > 0) groups[group] = [...groups[group], ...added].sort((a, b) => a.finding.line - b.finding.line || a.finding.start - b.finding.start);
+  };
   const tooLarge = [];
+  const unreadable = [];
   let gitleaksError;
-  const scanText = (text, sourcePath, label) => {
+  const scanText = async (text, sourcePath, label) => {
     const found = scan(text, { sourcePath, allowlist });
     const group = groups.push(found.map((finding2) => ({ finding: finding2, path: label }))) - 1;
-    if (gitleaks)
-      extra.push({
-        group,
-        run: async () => {
-          try {
-            return (await gitleaksExtra(gitleaks, text, found, allowlist)).map((finding2) => ({ finding: finding2, path: label }));
-          } catch (err) {
-            gitleaksError ??= err instanceof Error ? err.message.split("\n")[0] : String(err);
-            return [];
-          }
-        }
-      });
+    if (!gitleaks) return;
+    const task = (async () => {
+      try {
+        const added = await gitleaksExtra(gitleaks, text, found, allowlist);
+        merge(
+          group,
+          added.map((finding2) => ({ finding: finding2, path: label }))
+        );
+      } catch (err) {
+        gitleaksError ??= err instanceof Error ? err.message.split("\n")[0] : String(err);
+      }
+    })();
+    running2.add(task);
+    void task.then(() => running2.delete(task));
+    if (running2.size >= GITLEAKS_AT_ONCE) await Promise.race(running2);
   };
   if (target === "-") {
-    scanText(await readIoStdin(io), void 0, "stdin");
+    await scanText(await readIoStdin(io), void 0, "stdin");
   } else {
     const root = resolve20(target);
     const stats = statSync14(root, { throwIfNoEntry: false });
@@ -27821,12 +27947,18 @@ async function cmdScan(args, io) {
 `);
       return 2;
     }
-    const files = stats.isDirectory() ? [...walkFiles(root)] : [root];
+    const unlisted = [];
+    const files = stats.isDirectory() ? [...walkFiles(root, unlisted)] : [root];
+    const relOf = (file) => stats.isDirectory() ? relative9(root, file) || target : file;
+    const excluded = (rel, fromCwd) => [...excludes, ...allowlist.paths ?? []].some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g));
+    for (const dir of unlisted) {
+      const rel = relOf(dir);
+      if (!excluded(`${rel}/x`, `${relative9(process.cwd(), dir)}/x`)) unreadable.push(`${rel}/`);
+    }
     for (const file of files) {
-      const rel = stats.isDirectory() ? relative9(root, file) : file;
+      const rel = relOf(file);
       const fromCwd = relative9(process.cwd(), file);
-      if (excludes.some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g))) continue;
-      if (allowlist.paths?.some((g) => pathMatchesGlob(rel, g) || pathMatchesGlob(fromCwd, g))) continue;
+      if (excluded(rel, fromCwd)) continue;
       const nameRule = sensitiveFileNameRule(rel);
       if (nameRule) {
         groups.push([{ finding: { ruleId: nameRule, match: rel, secret: "", start: 0, end: 0, entropy: 0, line: 0 }, path: rel }]);
@@ -27835,26 +27967,24 @@ async function cmdScan(args, io) {
       const read2 = readTextFile(file);
       if ("skipped" in read2) {
         if (read2.skipped === "too-large") tooLarge.push(rel);
+        if (read2.skipped === "unreadable") unreadable.push(rel);
         continue;
       }
-      scanText(read2.text, fromCwd.startsWith("..") ? rel : fromCwd, rel);
+      await scanText(read2.text, fromCwd.startsWith("..") ? rel : fromCwd, rel);
     }
   }
-  let next = 0;
-  const worker = async () => {
-    while (next < extra.length) {
-      const { group, run: run2 } = extra[next++];
-      const added = await run2();
-      if (added.length > 0) groups[group] = [...groups[group], ...added].sort((a, b) => a.finding.line - b.finding.line || a.finding.start - b.finding.start);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(8, extra.length) }, worker));
+  await Promise.all(running2);
   const hits = groups.flat();
   if (gitleaksError) io.stderr(`secretgate: gitleaks failed (${gitleaksError}) \u2014 these results come from the JS engine only
 `);
   if (tooLarge.length > 0)
     io.stderr(
       `secretgate: ${tooLarge.length} file(s) over ${MAX_FILE_BYTES / 1024 / 1024} MB NOT scanned: ${tooLarge.slice(0, 5).join(", ")}${tooLarge.length > 5 ? ", \u2026" : ""} \u2014 scan each with \`secretgate scan - < FILE\` (stdin has no size limit) or exclude them explicitly
+`
+    );
+  if (unreadable.length > 0)
+    io.stderr(
+      `secretgate: ${unreadable.length} path(s) could not be read and were NOT scanned: ${unreadable.slice(0, 5).join(", ")}${unreadable.length > 5 ? ", \u2026" : ""}
 `
     );
   if (json) {
@@ -27888,7 +28018,8 @@ async function cmdScan(args, io) {
     io.stdout(`secretgate: ${hits.length} finding(s). Allow a value with \`secretgate allow\` (prompts for it, hidden) or \`secretgate allow -\` (stdin).
 `);
   }
-  return hits.length > 0 ? 1 : 0;
+  if (hits.length > 0) return 1;
+  return unreadable.length > 0 ? 2 : 0;
 }
 async function cmdPipe(_args, io) {
   const text = await readIoStdin(io);
@@ -28021,10 +28152,23 @@ async function cmdScope(args, io) {
   if (cfg.scopes.length > 1) io.stdout("Every scope above applies: a path must be inside all of them.\n");
   return 0;
 }
+var VAULT_KEY_LOST = "its vault.key is missing, or is not the one it was written with";
+function vaultListing(vault) {
+  try {
+    return vault.list();
+  } catch {
+    return void 0;
+  }
+}
 async function cmdVault(args, io) {
   const vault = new Vault();
   if (args[0] === "list") {
-    const entries = vault.list();
+    const entries = vaultListing(vault);
+    if (entries === void 0) {
+      io.stderr(`vault list: the vault cannot be opened (${VAULT_KEY_LOST}). Put the key back, or start a new vault with \`secretgate vault clear\`
+`);
+      return 1;
+    }
     if (entries.length === 0) {
       io.stdout("secretgate: vault is empty\n");
       return 0;
@@ -28044,17 +28188,20 @@ async function cmdVault(args, io) {
     }
     const terminal = process.stdin.isTTY === true && process.stderr.isTTY === true;
     const confirm = io.confirm ?? (terminal ? (prompt) => confirmOnTerminal(prompt, { word: "clear" }) : void 0);
-    const held = vault.list().length;
-    if (confirm && held > 0 && !args.includes("--yes")) {
-      const prompt = `The vault maps ${held} placeholder(s) to the real values: once it is cleared, placeholders already written can never be restored.
+    const held = vaultListing(vault)?.length;
+    if (confirm && held !== 0 && !args.includes("--yes")) {
+      const what = held === void 0 ? `The vault cannot be opened (${VAULT_KEY_LOST}). A new one takes its place, and the old file is kept beside it.` : `The vault maps ${held} placeholder(s) to the real values: once it is cleared, placeholders already written can never be restored.`;
+      const prompt = `${what}
 Type "clear" to clear it: `;
       if (!await confirm(prompt)) {
         io.stderr("vault clear: not confirmed, the vault is kept\n");
         return 1;
       }
     }
-    vault.clear();
-    io.stdout("secretgate: vault cleared\n");
+    const aside = vault.clear();
+    io.stdout(
+      aside ? "secretgate: new vault started; the one that could not be opened is kept beside it (vault.json.corrupt-\u2026)\n" : "secretgate: vault cleared\n"
+    );
     return 0;
   }
   io.stderr("vault: expected 'list' or 'clear'\n");
@@ -29170,34 +29317,38 @@ async function cmdUninstall(args, io) {
   }
   const flags = parseAgentFlags(rest, io, true);
   if (!flags) return 2;
-  try {
-    if (flags.claudeCode) {
+  let failed = false;
+  const attempt = (uninstallOne) => {
+    try {
+      uninstallOne();
+    } catch (err) {
+      io.stderr(`${err instanceof Error ? err.message : String(err)}
+`);
+      failed = true;
+    }
+  };
+  if (flags.claudeCode)
+    attempt(() => {
       if (flags.project && projectSettingsAliasesGlobal()) {
         io.stdout("claude-code: note \u2014 the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
       }
       const r = uninstallClaudeCode({ settingsPath: claudeSettingsPath(flags.project) });
       io.stdout(`claude-code: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})
 `);
-    }
-    if (flags.opencode) {
+    });
+  if (flags.opencode)
+    attempt(() => {
       const r = uninstallOpencode({ configDir: opencodeConfigDir() });
       io.stdout(`opencode: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})
 `);
       if (r.failed) throw r.failed;
-    }
-    if (flags.codex) {
+    });
+  if (flags.codex)
+    attempt(() => {
       const r = uninstallCodex({ codexDir: codexHome2() });
       io.stdout(`codex: ${r.hooks.changed || r.configChanged ? "unwired" : "nothing to remove"} (${codexHome2()})
 `);
-    }
-  } catch (err) {
-    if (err instanceof SettingsParseError || err instanceof SettingsLinkError) {
-      io.stderr(`${err.message}
-`);
-      return 2;
-    }
-    throw err;
-  }
+    });
   if (flags.shell) {
     const shell = loginShell();
     const path = flags.rc ?? (shell && rcPath(shell));
@@ -29213,7 +29364,7 @@ async function cmdUninstall(args, io) {
     }
   }
   io.stdout("secretgate: the vault (~/.secretgate) is kept \u2014 `secretgate uninstall --purge` removes it, with every other trace.\n");
-  return 0;
+  return failed ? 2 : 0;
 }
 function readJsonSafe(path) {
   try {
@@ -29412,7 +29563,14 @@ async function cmdStatus(args, io) {
 `
     );
   const vault = new Vault();
-  const entries = vault.list();
+  const entries = vaultListing(vault);
+  if (entries === void 0) {
+    io.stdout(
+      `vault     ${defaultVaultHome()} \u2014 WARNING: cannot be opened (${VAULT_KEY_LOST}): secrets are masked as [secretgate:masked] and no placeholder is restored. Put the key back, or start a new vault with \`secretgate vault clear\`
+`
+    );
+    return 0;
+  }
   io.stdout(`vault     ${defaultVaultHome()} \u2014 ${entries.length} placeholder(s)`);
   try {
     const mode = statSync14(join30(defaultVaultHome(), "vault.json")).mode & 511;
