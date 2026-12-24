@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { maskSensitiveText, maskSensitiveValues, restorePlaceholders, SENSITIVE_LATE_NOTICE, sensitiveSpans } from "../../src/redact.js";
 import { Vault } from "../../src/vault/vault.js";
+import { medianCpuMs } from "../timing.js";
 
 // Sensitive mode: the output of a read of a sensitive file. Every value goes,
 // whatever the format, and what is not understood is masked whole: none of
@@ -243,5 +244,14 @@ describe("sensitive mode: no value survives (property)", () => {
     const out = mask('{"user":"bob","pass":"Xk29fj!Q","host":"db1","port":5432,"tls":true,"name":"prod"}\n');
     expect(out).not.toMatch(/bob|Xk29fj|db1|5432|prod/);
     expect(out.replaceAll(/SECRETGATE_[0-9a-f]{12}/g, "*")).toBe('{"user":"*","pass":"*","host":"*","port":*,"tls":*,"name":"*"}\n');
+  });
+
+  it("reads one long line in time that grows with its length", () => {
+    // Names long enough to be looked at as tokens: each was compared with every value of the line.
+    const line = (n: number): string => `{${Array.from({ length: n }, (_, i) => `"key${i}Abcdefgh12345678":${i}`).join(",")}}`;
+    const [short, long] = [line(5000), line(40_000)];
+    expect(sensitiveSpans(short).spans).toHaveLength(10_000);
+    const base = medianCpuMs(() => sensitiveSpans(short), 5);
+    expect(medianCpuMs(() => sensitiveSpans(long), 3)).toBeLessThan(Math.max(base, 5) * 8 * 4);
   });
 });

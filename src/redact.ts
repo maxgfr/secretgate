@@ -738,17 +738,21 @@ function understood(line: string, state: LineState): Span[] | undefined {
     // JSON strings alone make a line understood only when nothing else is on it.
     if (known || j.only) {
       known = true;
-      spans.push(...j.spans);
+      for (const s of j.spans) spans.push(s);
     }
   }
   if (!known) return undefined;
   // A high-entropy token left where no value was found (a key, a word).
-  const values = spans.length;
+  // Tokens come in order: the values that begin before the end of one, and how far the longest of them goes.
+  const values = [...spans].sort((x, y) => x.start - y.start);
+  let begun = 0;
+  let reach = 0;
   for (const m of line.matchAll(TOKEN)) {
     const t = m[0];
     const start = m.index;
     const end = start + t.length;
-    if (t.includes(PLACEHOLDER_PREFIX) || spans.slice(0, values).some((s) => s.start < end && start < s.end)) continue;
+    for (; begun < values.length && values[begun]!.start < end; begun++) reach = Math.max(reach, values[begun]!.end);
+    if (start < reach || t.includes(PLACEHOLDER_PREFIX)) continue;
     if (/\d/.test(t) && /[A-Za-z]/.test(t) && shannonEntropy(t) >= 3.2) spans.push({ start, end });
   }
   return spans;
