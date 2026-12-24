@@ -191,6 +191,12 @@ describe("secretgate allow + vault", () => {
     expect(after).toContain("jwt");
   });
 
+  it("allow adds to a list that holds an entry twice", async () => {
+    writeFileSync(join(home, "allowlist.json"), '{ "paths": ["docs/**", "docs/**"] }\n');
+    expect(await run(["allow", "--path", "fixtures/**"], capture().io)).toBe(0);
+    expect(JSON.parse(readFileSync(join(home, "allowlist.json"), "utf8")).paths).toEqual(["docs/**", "fixtures/**"]);
+  });
+
   it.each([
     ['{ "rules": [', /not valid JSON/],
     ['{ "rules": "abc" }', /"rules" must be an array of strings/],

@@ -45,7 +45,7 @@ export function writeAllow(add: UserAllowlist): UserAllowlist {
     const list = (before ?? []) as string[];
     const next = [...new Set([...list, ...(add[key] ?? [])])];
     merged[key] = next;
-    if (next.length !== list.length) {
+    if (next.some((v) => !list.includes(v))) {
       text = applyEdits(text, modify(text, [key], next, { formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" } }));
     }
   }
