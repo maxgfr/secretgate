@@ -284,6 +284,34 @@ describe("secretgate allow + vault", () => {
   });
 });
 
+describe("vault clear on a terminal", () => {
+  it("asks first, and keeps the vault on a no", async () => {
+    await run(["pipe"], capture(`t=${FAKE.githubPat}`).io);
+    const asked: string[] = [];
+    const answer = (yes: boolean) => ({
+      ...capture().io,
+      confirm: async (prompt: string) => {
+        asked.push(prompt);
+        return yes;
+      },
+    });
+    expect(await run(["vault", "clear"], answer(false))).toBe(1);
+    expect(new Vault().list()).toHaveLength(1);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("never be restored");
+    expect(await run(["vault", "clear"], answer(true))).toBe(0);
+    expect(new Vault().list()).toHaveLength(0);
+  });
+
+  it("--yes asks nothing", async () => {
+    await run(["pipe"], capture(`t=${FAKE.githubPat}`).io);
+    const confirm = vi.fn(async () => false);
+    expect(await run(["vault", "clear", "--yes"], { ...capture().io, confirm })).toBe(0);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(new Vault().list()).toHaveLength(0);
+  });
+});
+
 describe("asking for help", () => {
   // `vault clear --help` emptied the vault, and `allow --help` allowed the text "--help".
   it.each([

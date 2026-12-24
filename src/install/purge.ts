@@ -812,12 +812,12 @@ export function homebrewInstall(): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Ask on the terminal; only the word `purge` confirms. Ctrl-C, Ctrl-D or the
+ * Ask on the terminal; only the word (`purge`) confirms. Ctrl-C, Ctrl-D or the
  * input closing is a no.
  */
 export async function confirmOnTerminal(
   prompt: string,
-  io: { input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream; terminal?: boolean } = {},
+  io: { input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream; terminal?: boolean; word?: string } = {},
 ): Promise<boolean> {
   const rl = createInterface({
     input: io.input ?? process.stdin,
@@ -827,7 +827,7 @@ export async function confirmOnTerminal(
   // A question pending when the input ends is never answered: the close is the answer.
   const closed = new Promise<string>((done) => rl.once("close", () => done("")));
   try {
-    return (await Promise.race([rl.question(prompt), closed])).trim() === "purge";
+    return (await Promise.race([rl.question(prompt), closed])).trim() === (io.word ?? "purge");
   } catch {
     return false;
   } finally {

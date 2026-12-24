@@ -26553,7 +26553,7 @@ async function confirmOnTerminal(prompt, io = {}) {
   });
   const closed = new Promise((done) => rl.once("close", () => done("")));
   try {
-    return (await Promise.race([rl.question(prompt), closed])).trim() === "purge";
+    return (await Promise.race([rl.question(prompt), closed])).trim() === (io.word ?? "purge");
   } catch {
     return false;
   } finally {
@@ -27652,7 +27652,7 @@ Commands:
   allow       Stop masking a value (kept as a hash; bare \`allow\` prompts for it hidden, \`allow -\` reads stdin, \`allow --placeholder SECRETGATE_\u2026\` takes it from the vault), a rule id (--rule) or a path glob (--path)
   trust       Let the hooks honor this repo's .secretgate.json allowlist (--revoke to undo)
   scope       Show the project scope; \`scope check <path\u2026>\` exits 1 if a path is outside it
-  vault       Manage the placeholder vault \u2014 never prints secrets (list | clear: cannot be undone, placeholders already written can never be restored)
+  vault       Manage the placeholder vault \u2014 never prints secrets (list | clear [--yes]: cannot be undone, placeholders already written can never be restored)
   scrub-history  Mask secrets in the agents' local prompt history, Claude Code transcripts and OpenCode logs (--claude-code | --codex | --opencode | --all, --dry-run; --sweep: in a low-priority background process)
   verifier    The experimental, opt-in ML verifier (status | fetch | on [--threshold f1|f05|f2] | off)
   disable     Turn the firewall off for this run (--minutes N | --forever | --session, --project, --session <id>; --scope also lifts the project scope)
@@ -28036,10 +28036,22 @@ async function cmdVault(args, io) {
     return 0;
   }
   if (args[0] === "clear") {
-    if (args.length > 1) {
-      io.stderr(`vault clear: unknown argument ${args[1]}
+    const unknown = args.slice(1).find((a) => a !== "--yes");
+    if (unknown !== void 0) {
+      io.stderr(`vault clear: unknown argument ${unknown}
 `);
       return 2;
+    }
+    const terminal = process.stdin.isTTY === true && process.stderr.isTTY === true;
+    const confirm = io.confirm ?? (terminal ? (prompt) => confirmOnTerminal(prompt, { word: "clear" }) : void 0);
+    const held = vault.list().length;
+    if (confirm && held > 0 && !args.includes("--yes")) {
+      const prompt = `The vault maps ${held} placeholder(s) to the real values: once it is cleared, placeholders already written can never be restored.
+Type "clear" to clear it: `;
+      if (!await confirm(prompt)) {
+        io.stderr("vault clear: not confirmed, the vault is kept\n");
+        return 1;
+      }
     }
     vault.clear();
     io.stdout("secretgate: vault cleared\n");

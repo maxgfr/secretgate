@@ -837,7 +837,7 @@ secretgate scrub-history  [--claude-code|--codex|--opencode|--all] [--dry-run | 
 secretgate allow      [<value> | - | --placeholder SECRETGATE_…] | --rule <id> | --path <glob>   no value: hidden prompt
 secretgate trust      [--revoke]   let the hooks honor this repo's .secretgate.json allowlist
 secretgate scope      [check <path…>]   show the project scope / exit 1 if a path is outside it
-secretgate vault      list | clear   (clear is irreversible: placeholders already written can no longer be restored)
+secretgate vault      list | clear [--yes]   (clear is irreversible: placeholders already written can no longer be restored; on a terminal it asks first)
 secretgate verifier   [status] | fetch | on [--threshold f1|f05|f2] | off   the experimental ML verifier (docs/verifier.md)
 secretgate disable    [--minutes N | --forever | --session] [--project] [--session <id>] [--scope]
 secretgate enable     [--project] [--session [id]] [--all]
