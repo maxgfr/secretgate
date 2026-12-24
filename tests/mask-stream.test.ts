@@ -98,6 +98,18 @@ describe("StreamMasker", () => {
     expect(out()).toMatch(PLACEHOLDER);
   });
 
+  it("never cuts a character outside the BMP in two: each piece is encoded on its own", () => {
+    for (const shift of [0, 1]) {
+      const pieces: Buffer[] = [];
+      const m = new StreamMasker({ vault: new Vault(), source: "test", write: (s) => pieces.push(Buffer.from(s, "utf8")) });
+      const text = " ".repeat(shift) + "\u{1f98a}".repeat(WINDOW_CHARS) + " ";
+      m.push(text);
+      m.end();
+      expect(pieces.length).toBeGreaterThan(1);
+      expect(Buffer.concat(pieces).toString("utf8") === text).toBe(true);
+    }
+  });
+
   it("holds an open key back on a quiet pause, until it closes", () => {
     const { m, out } = masker();
     const lines = longKey.split("\n");

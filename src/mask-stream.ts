@@ -338,7 +338,10 @@ export class StreamMasker {
     // A PEM block longer than LOOKBACK, open at the cut, goes whole to the next round.
     const open = openPemStart(this.pending, 0, cut);
     if (open !== undefined && open > 0) cut = open;
-    return Math.max(1, cut);
+    cut = Math.max(1, cut);
+    // Each piece is encoded on its own: half of a pair would come out as U+FFFD.
+    if (/^[\ud800-\udbff][\udc00-\udfff]$/.test(this.pending.slice(cut - 1, cut + 1))) return cut === 1 ? 2 : cut - 1;
+    return cut;
   }
 
   private emit(raw: string, end = ""): void {
