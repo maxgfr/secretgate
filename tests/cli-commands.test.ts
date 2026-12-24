@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { disableState, recordSession } from "../src/disable.js";
 import { historyFiles } from "../src/history/agents.js";
@@ -862,6 +862,28 @@ describe("secretgate status", () => {
     expect(text()).toContain(`opencode  wired (plugin file)  ${ocDir}`);
     expect(await run(["uninstall", "--opencode"], capture().io)).toBe(0);
     expect(existsSync(join(ocDir, "plugins", "secretgate.js"))).toBe(false);
+  });
+
+  it("uninstall --all goes on past an agent whose settings cannot be edited", async () => {
+    process.env.HOME = home;
+    process.chdir(work);
+    onTestFinished(() => void vi.unstubAllEnvs());
+    vi.stubEnv("CODEX_HOME", join(home, ".codex"));
+    process.env.OPENCODE_CONFIG_DIR = join(work, "oc-config");
+    expect(await run(["install", "--codex", "--opencode"], capture().io)).toBe(0);
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    writeFileSync(join(home, ".claude", "settings.json"), "{ // mine\n}");
+    const { io, errText } = capture();
+    expect(await run(["uninstall", "--all"], io)).toBe(2);
+    expect(errText()).toContain("not valid JSON");
+    expect(existsSync(join(work, "oc-config", "plugins", "secretgate.js"))).toBe(false);
+    expect(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).not.toContain("secretgate");
+    // A config.toml that does not parse is said the same way, not thrown.
+    expect(await run(["install", "--codex"], capture().io)).toBe(0);
+    writeFileSync(join(home, ".codex", "config.toml"), `${readFileSync(join(home, ".codex", "config.toml"), "utf8")}\n[broken\n`);
+    const toml = capture();
+    expect(await run(["uninstall", "--codex"], toml.io)).toBe(2);
+    expect(toml.errText()).toContain("config.toml line");
   });
 
   it("does not ask to refresh an outdated pinned copy that no wired hook runs", async () => {

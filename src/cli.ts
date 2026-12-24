@@ -85,7 +85,6 @@ import {
   uninstallClaudeCode,
 } from "./install/claude-code.js";
 import { CODEX_HOOK_COUNT, codexHome, codexWiringStatus, installCodex, uninstallCodex } from "./install/codex.js";
-import { SettingsLinkError, SettingsParseError } from "./install/json-merge.js";
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
 import { confirmOnTerminal, purge } from "./install/purge.js";
@@ -1991,30 +1990,35 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
   }
   const flags = parseAgentFlags(rest, io, true);
   if (!flags) return 2;
-  try {
-    if (flags.claudeCode) {
+  let failed = false;
+  // One agent whose settings cannot be edited must not leave the others wired.
+  const attempt = (uninstallOne: () => void): void => {
+    try {
+      uninstallOne();
+    } catch (err) {
+      io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);
+      failed = true;
+    }
+  };
+  if (flags.claudeCode)
+    attempt(() => {
       if (flags.project && projectSettingsAliasesGlobal()) {
         io.stdout("claude-code: note — the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
       }
       const r = uninstallClaudeCode({ settingsPath: claudeSettingsPath(flags.project) });
       io.stdout(`claude-code: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})\n`);
-    }
-    if (flags.opencode) {
+    });
+  if (flags.opencode)
+    attempt(() => {
       const r = uninstallOpencode({ configDir: opencodeConfigDir() });
       io.stdout(`opencode: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})\n`);
       if (r.failed) throw r.failed;
-    }
-    if (flags.codex) {
+    });
+  if (flags.codex)
+    attempt(() => {
       const r = uninstallCodex({ codexDir: codexHome() });
       io.stdout(`codex: ${r.hooks.changed || r.configChanged ? "unwired" : "nothing to remove"} (${codexHome()})\n`);
-    }
-  } catch (err) {
-    if (err instanceof SettingsParseError || err instanceof SettingsLinkError) {
-      io.stderr(`${err.message}\n`);
-      return 2;
-    }
-    throw err;
-  }
+    });
   if (flags.shell) {
     const shell = loginShell();
     const path = flags.rc ?? (shell && rcPath(shell));
@@ -2028,7 +2032,7 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
     }
   }
   io.stdout("secretgate: the vault (~/.secretgate) is kept — `secretgate uninstall --purge` removes it, with every other trace.\n");
-  return 0;
+  return failed ? 2 : 0;
 }
 
 function readJsonSafe(path: string): Record<string, any> | undefined {
