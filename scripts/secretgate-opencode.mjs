@@ -8224,7 +8224,7 @@ function alreadyRedacted(secret) {
 }
 var RUN_AT_START = /^(\[(?:\\.|[^\]\\])+\]|\.)\+(?!\?)/;
 var RUNS_WITHIN = [
-  ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|(?<=api[a-z0-9-]*):jar:|"],
+  ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|:jar:(?<=api[a-z0-9-]*:jar:)|"],
   ...["[A-Z_]", "[a-z_]", "[A-Z.]", "[a-z.]"].map((c) => [`${c}+=\\n${c}+=`, `${c}=\\n${c}+=`])
 ];
 function askedOnly(source) {

@@ -9400,7 +9400,7 @@ var init_scanner2 = __esm({
     blanked = (text) => text.includes("SECRETGATE_") ? text.replace(PLACEHOLDER, (p) => "_".repeat(p.length)) : text;
     RUN_AT_START = /^(\[(?:\\.|[^\]\\])+\]|\.)\+(?!\?)/;
     RUNS_WITHIN = [
-      ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|(?<=api[a-z0-9-]*):jar:|"],
+      ["|[a-z0-9-]*?api[a-z0-9-]*?:jar:|", "|:jar:(?<=api[a-z0-9-]*:jar:)|"],
       ...["[A-Z_]", "[a-z_]", "[A-Z.]", "[a-z.]"].map((c) => [`${c}+=\\n${c}+=`, `${c}=\\n${c}+=`])
     ];
     IIN = /^(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|3[47]\d{13}|6(?:011|5\d{2})\d{12})$/;
