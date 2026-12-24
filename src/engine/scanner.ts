@@ -236,9 +236,14 @@ function looksLikeFilesystemPath(raw: string): boolean {
 // `"private_key"` next to it.
 const NAME_TRUSTING_RULES = new Set(["generic-api-key", "password-assignment"]);
 
+// A terminal's colour code, as printed or as a JSON string or a source writes it.
+const ESC = "(?:\\x1b|\\\\(?:u001b|x1b|033|e))";
+const COLOUR = `${ESC}\\[[\\d;]{0,20}[A-Za-z]`;
+const NAME_TO_VALUE = new RegExp(`(?:[\\s"'\`=:>,|?\\\\]|${COLOUR})+$`);
+
 function assignedName(text: string, lineStart: number, valueStart: number): string[] {
   const before = text.slice(Math.max(lineStart, valueStart - 160), valueStart);
-  const head = before.replace(/[\s"'`=:>,|?\\]+$/, "");
+  const head = before.replace(NAME_TO_VALUE, "");
   const phrase = /[\w.\- \t]*$/.exec(head)![0];
   return phrase.split(/[ \t]+/).filter((w) => w !== "");
 }
@@ -354,10 +359,14 @@ const BUILTIN_RULES: CompiledRule[] = [
   // code (`secret === undefined`, `apiKey = getKey()`), which floods false
   // positives — quoted values after a secret keyword are almost always literals.
   // Entropy-gated and placeholder-filtered. In a JSON string, a backslash stands
-  // before each of the quotes (see quotedAnywhere).
+  // before each of the quotes; colour codes may stand around the operator (see
+  // namedAnywhere).
   {
     id: "password-assignment",
-    re: /(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)(?:\\{0,7}["'])?\s*(?:[:=]|:=|=>)\s*(?:"([^"\n]{6,200})"|'([^'\n]{6,200})'|`([^`\n]{6,200})`|\\{1,7}"([^"\n]{6,200}?)\\{1,7}")/dgi,
+    re: new RegExp(
+      `(?:password|passwd|pwd|secret|access[_-]?key|api[_-]?key|auth[_-]?token)(?:\\\\{0,7}["'])?(?:\\s|${COLOUR})*(?:[:=]|:=|=>)(?:\\s|${COLOUR})*(?:"([^"\\n]{6,200})"|'([^'\\n]{6,200})'|\`([^\`\\n]{6,200})\`|\\\\{1,7}"([^"\\n]{6,200}?)\\\\{1,7}")`,
+      "dgi",
+    ),
     keywords: ["password", "passwd", "pwd", "secret", "key", "token"],
     entropy: 3,
     allowlists: [],
@@ -431,9 +440,10 @@ const BUILTIN_RULES: CompiledRule[] = [
 // token has no such prefix (`s.` and 24 letters is any method call, 40 hex
 // digits any commit), nor those that read a whole `curl` command.
 const TOKEN_END = "(?:[\\x60'\"\\s;]|\\\\[nr]|$)";
-const AFTER_ESCAPE = "(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|(?:\\x1b|\\\\(?:u001b|x1b|033|e))\\[[\\d;]{0,20}[A-Za-z])";
+const AFTER_ESCAPE = `(?<=\\\\(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|${COLOUR})`;
 const WEAK_PREFIX = new Set(["vault-service-token", "sourcegraph-access-token", "facebook-access-token", "maxmind-license-key"]);
-const TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\))/;
+// (A URL's scheme too, for the password in a connection string.)
+const TOKEN_START = /^(?:\\b(?!curl)|\(\?<!\[A-Za-z0-9_-?\]\)|\(\?<!\[a-z0-9\+\.-\]\))/;
 function anywhere(id: string, source: string): string {
   const boundary = WEAK_PREFIX.has(id) ? undefined : TOKEN_START.exec(source)?.[0];
   if (boundary === undefined) return source;
@@ -444,20 +454,21 @@ function anywhere(id: string, source: string): string {
 // The rules that tell a value by its name take the quotes around both as a file
 // has them. In a document written in a JSON string (what `aws secretsmanager
 // get-secret-value` prints, an API's answer, an MCP result) each quote has a
-// backslash before it, or three, or seven.
+// backslash before it, or three, or seven. In a coloured output (`jq -C`, a
+// server's log) colour codes stand around the name, the operator and the value.
 const NAME_END = "[\\s'\"]{0,3}";
 const VALUE_START = "[\\x60'\"\\s=]{0,5}";
-function quotedAnywhere(source: string): string {
+function namedAnywhere(source: string): string {
   if (!source.includes(VALUE_START) || !source.endsWith(TOKEN_END)) return source;
-  return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["'])`
-    .replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']){0,3}`)
-    .replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']){0,5}`);
+  return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["']|${ESC}\\[)`
+    .replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']|${COLOUR}){0,3}`)
+    .replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']|${COLOUR}){0,5}`);
 }
 
 const COMPILED: CompiledRule[] = [
   ...RULES.map((r) => ({
     id: r.id,
-    re: new RegExp(quotedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
+    re: new RegExp(namedAnywhere(anywhere(r.id, r.regex.source)), r.regex.flags.includes("g") ? r.regex.flags + "d" : r.regex.flags + "dg"),
     entropy: r.entropy,
     secretGroup: r.secretGroup,
     keywords: r.keywords,

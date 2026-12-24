@@ -148,6 +148,25 @@ describe("scan — a value told by its name, inside a JSON string", () => {
   });
 });
 
+describe("scan — a value in a coloured output", () => {
+  const ESC = "\u001b";
+  const cases: Record<string, [string, string]> = {
+    "a connection string": [`listening on ${ESC}[36mpostgres://app:${FAKE.genericSecret}@db.internal:5432/app${ESC}[39m`, FAKE.genericSecret],
+    "jq -C": [`{\n  ${ESC}[34;1m"password"${ESC}[0m${ESC}[1;39m:${ESC}[0m ${ESC}[0;32m"${FAKE.genericSecret}"${ESC}[0m\n}`, FAKE.genericSecret],
+    "a coloured value": [`API_KEY=${ESC}[33m${FAKE.genericSecret}${ESC}[0m`, FAKE.genericSecret],
+    "a name found by grep --color": [`.envrc:3:${ESC}[01;31m${ESC}[KAPI_KEY${ESC}[m${ESC}[K=${FAKE.genericSecret}`, FAKE.genericSecret],
+    "a password with punctuation": [`${ESC}[1mpassword${ESC}[22m: ${ESC}[32m'tR9$k${"Lm2!xQz"}'${ESC}[39m`, `tR9$k${"Lm2!xQz"}`],
+  };
+  for (const [what, [text, value]] of Object.entries(cases))
+    it(`is found in ${what}, with its exact span`, () => {
+      expect(scan(text).map((f) => text.slice(f.start, f.end))).toEqual([value]);
+    });
+
+  it("still leaves a public key", () => {
+    expect(scan(`${ESC}[34mpublic_key${ESC}[0m: ${ESC}[32m"${FAKE.genericSecret}"${ESC}[0m`)).toEqual([]);
+  });
+});
+
 describe("scan — suppression", () => {
   it("suppresses findings on gitleaks:allow lines", () => {
     expect(scan(`key = ${FAKE.awsKeyId} # gitleaks:allow`)).toEqual([]);
