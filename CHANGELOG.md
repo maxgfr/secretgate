@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+## [1.14.1](https://github.com/maxgfr/secretgate/compare/v1.14.0...v1.14.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **allow:** add to a list that already holds an entry twice ([ac9840e](https://github.com/maxgfr/secretgate/commit/ac9840e6c5cff3207fc081355e62ce85ec29d227))
+* **codex:** keep every field of a masked MCP result ([de12fd9](https://github.com/maxgfr/secretgate/commit/de12fd9cb9639024b43b836c17e89a8ea230f5f0))
+* **codex:** uninstall when a feature follows the managed block ([9d0cd13](https://github.com/maxgfr/secretgate/commit/9d0cd13793cdb9abb8c1953abd6c2e82720c0ec7))
+* **engine:** find a named value in a document written in a JSON string ([65223e6](https://github.com/maxgfr/secretgate/commit/65223e6e087cc9a8e4c23966dd601c8b14719412))
+* **engine:** find a value whose name or start stands next to a colour code ([353a8c3](https://github.com/maxgfr/secretgate/commit/353a8c353f6d4f14d521a7a0d9786979042dfaad))
+* **history:** leave the directory and the branch of a session alone ([4973851](https://github.com/maxgfr/secretgate/commit/4973851df4127b9467650d2cd3fe4efb9d21186f))
+* **history:** mask a file in which a value overlaps itself many times ([768715e](https://github.com/maxgfr/secretgate/commit/768715e4e9447205ab66f57c1284f4891bd910b8))
+* **mask-stream:** never cut an emoji in two at a window's edge ([607ffff](https://github.com/maxgfr/secretgate/commit/607ffff1563d0bba8affa443961f6c1f3ff6f13f))
+* never replace a file by the start of its text ([514df99](https://github.com/maxgfr/secretgate/commit/514df99aadc1f7ff18b51c1c259194934eee922f))
+* **patch:** give each line of a value its marker in a patch the shell applies ([ec1c60c](https://github.com/maxgfr/secretgate/commit/ec1c60c0cdc36b6a7cea3365c9a4ed7a7a543540))
+* **redact:** keep the names of compact JSON read from a sensitive file ([abdb3e6](https://github.com/maxgfr/secretgate/commit/abdb3e6437b459dde73387923ec0dd9d72857fc3))
+* **redact:** never cut a placeholder at a window's edge ([d44ed1c](https://github.com/maxgfr/secretgate/commit/d44ed1ca2ac9b94817ebcc918cc842d5e4cac0af))
+* **scan:** go on past a file or a directory that cannot be read ([5910e58](https://github.com/maxgfr/secretgate/commit/5910e582b499fb523b6a1f67a14b9f0948aa2134))
+* **scan:** read a UTF-16 file as text, not as a binary to skip ([bad0174](https://github.com/maxgfr/secretgate/commit/bad0174ef3eb5bde511991a9fd1f64671b27ee8a))
+* **uninstall:** unwire the other agents when one's settings cannot be edited ([e70d648](https://github.com/maxgfr/secretgate/commit/e70d648ece7ce43694159ea203bba640866e40bc))
+* **vault:** ask on a terminal before vault clear deletes the vault ([cecada2](https://github.com/maxgfr/secretgate/commit/cecada25da95c3d48718c0ac78d2eb9d459b56ec))
+* **vault:** say that the vault cannot be opened, and let clear start a new one ([c71ba7a](https://github.com/maxgfr/secretgate/commit/c71ba7a4b4b38f02523f2e521952bd4a1d56a02e))
+
+
+### Performance Improvements
+
+* **engine:** answer an allowlist without reading a long value over and over ([d057ce7](https://github.com/maxgfr/secretgate/commit/d057ce7b5d69364ecf88dfa777e16ae36907fbef))
+* **engine:** look for a jar address before what stands in front of it ([62f2b51](https://github.com/maxgfr/secretgate/commit/62f2b51e623792f3e11cd202a12619b600ad2ac6))
+* **engine:** look for a rule's name before what stands in front of it ([8e7a037](https://github.com/maxgfr/secretgate/commit/8e7a0375254c35948eff32fef7062595f405e5f7))
+* **history:** look for a line's next escape in that line only ([19e4425](https://github.com/maxgfr/secretgate/commit/19e44251d3cb4135ee9afc5b25d83126278f7c84))
+* **history:** search a window only for the values it may hold ([ba75c8a](https://github.com/maxgfr/secretgate/commit/ba75c8a1d3816b80089f2b683b17d39aaea7f466))
+* **redact:** read a long line of a sensitive file in linear time ([69ca777](https://github.com/maxgfr/secretgate/commit/69ca7779552b4b591c4d673bdefda149e780e35e))
+* **scan:** keep eight files in memory with gitleaks, not the whole tree ([5571e0d](https://github.com/maxgfr/secretgate/commit/5571e0d403f3cdc97b3d01f348d4d13464869479))
+
 # [1.14.0](https://github.com/maxgfr/secretgate/compare/v1.13.1...v1.14.0) (2026-12-24)
 
 

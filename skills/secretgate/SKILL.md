@@ -3,7 +3,7 @@ name: secretgate
 description: Install, verify, and manage Secretgate protections or scan text, files, and repositories for exposed credentials. Also when a tool output shows SECRETGATE_ placeholders or a [secretgate …] note, a file is out of the project scope, or the user types /secretgate off or on.
 license: MIT
 metadata:
-  version: 1.14.0
+  version: 1.14.1
 ---
 
 # Secretgate
