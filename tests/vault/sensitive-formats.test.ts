@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { maskSensitiveText, maskSensitiveValues, restorePlaceholders, SENSITIVE_LATE_NOTICE, sensitiveSpans } from "../../src/redact.js";
 import { Vault } from "../../src/vault/vault.js";
 import { medianCpuMs } from "../timing.js";
+import { withoutPlaceholders } from "../placeholders.js";
 
 // Sensitive mode: the output of a read of a sensitive file. Every value goes,
 // whatever the format, and what is not understood is masked whole: none of
@@ -242,7 +243,7 @@ describe("sensitive mode: no value survives (property)", () => {
   it("keeps the names of a compact JSON object, whatever its number of fields", () => {
     // With no space and four colons, it once passed for a .pgpass line, whose password is all that follows the fourth.
     const out = mask('{"user":"bob","pass":"Xk29fj!Q","host":"db1","port":5432,"tls":true,"name":"prod"}\n');
-    expect(out).not.toMatch(/bob|Xk29fj|db1|5432|prod/);
+    expect(withoutPlaceholders(out)).not.toMatch(/bob|Xk29fj|db1|5432|prod/);
     expect(out.replaceAll(/SECRETGATE_[0-9a-f]{12}/g, "*")).toBe('{"user":"*","pass":"*","host":"*","port":*,"tls":*,"name":"*"}\n');
   });
 

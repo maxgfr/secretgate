@@ -11,6 +11,7 @@ import * as pendingPrompt from "../../src/pending-prompt.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { setNestedCheck } from "../../src/run/signal.js";
+import { withoutPlaceholders } from "../placeholders.js";
 
 // The runner's own process tree is no agent's: under a launcher that starts a
 // new process group (`timeout`), the hook would look like a nested headless
@@ -334,7 +335,7 @@ describe("PreToolUse — sensitive files: the call runs, its output is masked", 
     expect(out.file.numLines).toBe(3);
     expect(out.file.content).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}\nGITHUB_TOKEN=SECRETGATE_[0-9a-f]{12,16}\n$/);
     expect(r.stdout).not.toContain("postgres");
-    expect(r.stdout).not.toContain("5432");
+    expect(withoutPlaceholders(r.stdout)).not.toContain("5432");
     expect(r.stdout).not.toContain(FAKE.githubPat);
     // The placeholders are the vault's: written back, they restore.
     const placeholder = /PORT=(SECRETGATE_[0-9a-f]+)/.exec(out.file.content)![1]!;
@@ -1076,7 +1077,7 @@ describe("@mentions of sensitive and out-of-scope files", () => {
     const context = JSON.parse(replay.stdout).hookSpecificOutput.additionalContext as string;
     expect(context).toMatch(/DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}/);
     expect(replay.stdout).not.toContain("postgres");
-    expect(replay.stdout).not.toContain("5432");
+    expect(withoutPlaceholders(replay.stdout)).not.toContain("5432");
   });
 
   it("[allow-secret] sends a sensitive mention as it is", async () => {

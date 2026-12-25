@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { handleCodex } from "../../src/hooks/codex.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { withoutPlaceholders } from "../placeholders.js";
 
 // The Codex adapter: same scanner as Claude Code, Codex-shaped answers.
 
@@ -77,7 +78,7 @@ describe("Codex PreToolUse", () => {
     expect(out.decision).toBe("block");
     expect(out.reason).toMatch(/DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}/);
     expect(r.stdout).not.toContain("postgres");
-    expect(r.stdout).not.toContain("5432");
+    expect(withoutPlaceholders(r.stdout)).not.toContain("5432");
   });
 
   it("restores placeholders in apply_patch with the allow Codex requires", async () => {

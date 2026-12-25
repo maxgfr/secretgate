@@ -13,6 +13,7 @@ import {
 } from "../../src/redact.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { withoutPlaceholders } from "../placeholders.js";
 
 let home: string;
 let vault: Vault;
@@ -86,7 +87,7 @@ describe("sensitive mode", () => {
     expect(out).toContain("# local settings");
     expect(out).not.toContain("postgres");
     expect(out).not.toContain("https://api.internal");
-    expect(out).not.toContain("5432");
+    expect(withoutPlaceholders(out)).not.toContain("5432");
     expect(out).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}$/m);
     expect(out).toMatch(/^export API_URL='SECRETGATE_[0-9a-f]{12,16}'$/m);
     expect(out).toContain("EMPTY=");

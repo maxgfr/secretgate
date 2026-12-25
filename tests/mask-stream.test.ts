@@ -16,6 +16,7 @@ import { WINDOW_CHARS, WINDOW_OVERLAP } from "../src/redact.js";
 import { Vault } from "../src/vault/vault.js";
 import { FAKE } from "./fixtures/fake-tokens.js";
 import { streamCase } from "./fixtures/stream-texts.js";
+import { withoutPlaceholders } from "./placeholders.js";
 
 // The streaming masker behind `secretgate mask-stream`, in process.
 
@@ -350,7 +351,7 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
     }
     m.end();
     expect({ told, opened }).toEqual({ told: 0, opened: 0 });
-    expect(out()).not.toContain("ab" + "c9");
+    expect(withoutPlaceholders(out())).not.toContain("ab" + "c9");
     expect(out().match(PLACEHOLDER)).toHaveLength(8);
   });
 

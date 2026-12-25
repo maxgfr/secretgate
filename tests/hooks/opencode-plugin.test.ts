@@ -10,6 +10,7 @@ import { canonical } from "../../src/paths.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { type OpenCodeHooks, openCodeHooks } from "../fixtures/opencode-context.js";
+import { withoutPlaceholders } from "../placeholders.js";
 
 let home: string;
 let hooks: OpenCodeHooks;
@@ -171,7 +172,7 @@ describe("execute.before — decide + restore (never refuse)", () => {
     expect(result.content[0].type).toBe("text");
     expect(result.content[0].text).toMatch(/^DB_PASSWORD=SECRETGATE_[0-9a-f]{12,16}\nPORT=SECRETGATE_[0-9a-f]{12,16}\n$/);
     expect(JSON.stringify(result)).not.toContain("postgres");
-    expect(JSON.stringify(result)).not.toContain("5432");
+    expect(withoutPlaceholders(JSON.stringify(result))).not.toContain("5432");
   });
 
   it("allows reading .env.example", async () => {
@@ -549,7 +550,7 @@ describe("OpenCode 2 events", () => {
     expect(input.patchText).toContain(code);
     const record = join(home, "opencode-calls.jsonl");
     expect(statSync(record).mode & 0o777).toBe(0o600);
-    expect(readFileSync(record, "utf8")).not.toMatch(/4829|RECOVERY|write/);
+    expect(readFileSync(record, "utf8")).not.toMatch(/4829-|RECOVERY|write/);
     // A line cut by a crash, one that is not a record.
     appendFileSync(record, '{"id":"toolu_1","at":[[["patchText"],"x"]]}\n{"id":"tool');
     const again: OpenCodeHooks = {};
