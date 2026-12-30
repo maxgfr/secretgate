@@ -373,28 +373,32 @@ it("keeps an outer wrapper's run id from a run inside its session", async () => 
   expect(JSON.parse(readFileSync(output, "utf8")).id).toBeNull();
 });
 
-it.each(["SIGHUP", "SIGINT"] as const)("bounds shutdown when the plain child ignores %s", async (signal) => {
-  const { child, exited, stdout } = realChild(`process.on("${signal}", () => {}); console.log("ready " + process.pid); setInterval(() => {}, 1000);`);
-  let pid: number | undefined;
-  try {
-    child.stdin.end();
-    await vi.waitFor(() => expect(stdout()).toMatch(/ready \d+/), { timeout: 10_000 });
-    pid = Number(stdout().match(/ready (\d+)/)![1]);
-    const start = Date.now();
-    child.kill(signal);
-    // Killed after the wrapper's 2 s, not left to hang: the margin over them
-    // is for a loaded runner's timers and process exits, not the wrapper's.
-    expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 5000))])).toBe(128 + constants.signals.SIGKILL);
-    expect(Date.now() - start).toBeGreaterThanOrEqual(1900);
-    expect(() => process.kill(pid!, 0)).toThrow();
-  } finally {
-    if (pid)
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {}
-    child.kill("SIGKILL");
-  }
-}, 20_000);
+it.each(["SIGHUP", "SIGINT"] as const)(
+  "bounds shutdown when the plain child ignores %s",
+  async (signal) => {
+    const { child, exited, stdout } = realChild(`process.on("${signal}", () => {}); console.log("ready " + process.pid); setInterval(() => {}, 1000);`);
+    let pid: number | undefined;
+    try {
+      child.stdin.end();
+      await vi.waitFor(() => expect(stdout()).toMatch(/ready \d+/), { timeout: 10_000 });
+      pid = Number(stdout().match(/ready (\d+)/)![1]);
+      const start = Date.now();
+      child.kill(signal);
+      // Killed after the wrapper's 2 s, not left to hang: the margin over them
+      // is for a loaded runner's timers and process exits, not the wrapper's.
+      expect(await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 5000))])).toBe(128 + constants.signals.SIGKILL);
+      expect(Date.now() - start).toBeGreaterThanOrEqual(1900);
+      expect(() => process.kill(pid!, 0)).toThrow();
+    } finally {
+      if (pid)
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      child.kill("SIGKILL");
+    }
+  },
+  20_000,
+);
 
 describe("the final history pass", () => {
   // A stand-in agent that saves the prompt as typed, the way Codex does, then exits.
@@ -534,6 +538,32 @@ it.skipIf(!BUN || !PYTHON || process.platform === "win32" || process.getuid?.() 
       chmodSync(home, 0o700);
       rmSync(homeFallbackDir(home), { recursive: true, force: true });
     }
+  },
+  40_000,
+);
+
+// As Claude Code and OpenCode do on Ctrl-Z: they put the terminal back, stop, and draw again once continued.
+const SUSPENDS = `process.stdin.setRawMode(true); process.stdin.on("data", (b) => { if (String(b) === "\\x1a") process.stdout.write("SUSPENDED "); });
+process.on("SIGCONT", () => { process.stdout.write("AWAKE"); process.exit(0); }); process.stdout.write("READY "); setTimeout(() => process.exit(3), 15000);`;
+const PRESS_CTRL_Z = `import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0: os.execvp(sys.argv[1], sys.argv[1:])
+out = b""
+while True:
+    try: chunk = os.read(fd, 4096)
+    except OSError: break
+    if not chunk: break
+    if b"READY" in out + chunk and b"READY" not in out: os.write(fd, b"\\x1a")
+    out += chunk
+sys.stdout.buffer.write(out); sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))`;
+
+it.skipIf(!BUN || !PYTHON || process.platform === "win32")(
+  "wakes up an agent that suspended itself on Ctrl-Z",
+  () => {
+    const argv = ["-c", PRESS_CTRL_Z, BUN!, "src/main.ts", "run", "--", process.execPath, "-e", SUSPENDS];
+    const r = spawnSync(PYTHON!, argv, { env: { ...process.env, SECRETGATE_HOME: home, SECRETGATE_DISABLE: "0" }, encoding: "utf8", timeout: 30_000 });
+    expect(r.stdout + r.stderr).toMatch(/READY.*SUSPENDED.*AWAKE/s);
+    expect(r.status).toBe(0);
   },
   40_000,
 );

@@ -17,6 +17,9 @@ import { watchPendingPrompt } from "./signal.js";
 import { createWindowMasker } from "./windows.js";
 
 const SHUTDOWN_MS = 2000;
+// Ctrl-Z, as a terminal sends it: plain, or in the two extended key formats.
+const CTRL_Z = new Set(["\x1a", "\x1b[122;5u", "\x1b[27;5;122~"]);
+const WAKE_MS = 300;
 // Time a window the rules could not cover in one pass gets, scanned in smaller windows.
 const WINDOWED_DEADLINE_MS = 20_000;
 
@@ -301,6 +304,7 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
   }
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let pasteTimer: ReturnType<typeof setTimeout> | undefined;
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   const schedulePasteTimeout = () => {
     if (filter.inPaste) {
       pasteTimer = setTimeout(
@@ -323,6 +327,13 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
       if (filter.userInput) watcher.userInput(filter.userEnter);
       schedulePasteTimeout();
       if (out) terminal.write(out);
+      // An agent that suspends itself on Ctrl-Z hands the terminal back and
+      // waits for `fg`, and no shell stands above it here to run one: it is
+      // woken up at once, rather than left frozen.
+      if (CTRL_Z.has(out)) {
+        clearTimeout(wakeTimer);
+        wakeTimer = setTimeout(() => guard(() => proc.kill("SIGCONT")), WAKE_MS);
+      }
       if (filter.releaseDelay !== undefined) {
         releaseTimer = setTimeout(
           () =>
@@ -381,6 +392,7 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
     clearTimeout(shutdown);
     clearTimeout(releaseTimer);
     clearTimeout(pasteTimer);
+    clearTimeout(wakeTimer);
     try {
       watcher.stop();
     } catch {
