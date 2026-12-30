@@ -2,6 +2,7 @@ import { readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { SecretgateConfig } from "../config.js";
 import {
+  CheckLateError,
   canonical,
   expandHome,
   isDirectory,
@@ -9,6 +10,7 @@ import {
   sensitivePathMatch,
   sensitiveShellRead,
   TREE_LIMIT,
+  VAULT_HIT,
   walkReaches,
   withPathCache,
 } from "../paths.js";
@@ -113,10 +115,6 @@ function patternLooksSensitive(pattern: string, root: string, allowlist: Secretg
 // --hidden), not what a .gitignore leaves out.
 const GREP_WALK = { hidden: true, ignore: true, include: [], exclude: [], excludeDir: [] };
 
-// secretgate's own vault (and its key) maps every placeholder back to its
-// value: nothing of it is the model's to read, masked or not.
-const VAULT_HIT = "secretgate vault";
-
 function sensitiveDecision(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, analysis: ShellAnalysis | undefined): PreDecision | undefined {
   const copied = (target: string): PreDecision => ({
     action: "mask-output",
@@ -133,17 +131,20 @@ function sensitiveDecision(call: NormalizedToolCall, cfg: SecretgateConfig, cwd:
   const masked = (reason: string): PreDecision => ({ action: "mask-output", reason });
   switch (call.kind) {
     case "read":
-    case "other":
-      for (const p of call.paths) {
-        const hit = sensitivePathMatch(p, cfg.allowlist, cwd);
-        if (hit) return deny(p, hit);
-      }
+    case "other": {
+      // secretgate's own vault (and its key) maps every placeholder back to its
+      // value: nothing of it is the model's to read, masked or not, whatever
+      // else the call reads.
+      const hits = call.paths.map((p) => ({ p, hit: sensitivePathMatch(p, cfg.allowlist, cwd) }));
+      const found = hits.find((h) => h.hit === VAULT_HIT) ?? hits.find((h) => h.hit);
+      if (found?.hit) return deny(found.p, found.hit);
       for (const p of call.paths) if (copyOf(p)) return copied(p);
       for (const p of call.paths) {
         const values = restoredValuesIn(canonical(resolve(cwd, expandHome(p))));
         if (values) return restoredInto(p, values);
       }
       return undefined;
+    }
     case "search": {
       // Glob lists names; only a content search (Grep) can print a file.
       if (!call.content) return undefined;
@@ -184,6 +185,7 @@ function sensitiveDecision(call: NormalizedToolCall, cfg: SecretgateConfig, cwd:
       const base = shellCwd(call, cwd);
       const hit = sensitiveShellRead(analysis, cfg.allowlist, base);
       if (!hit) return copiedShellRead(analysis, base);
+      if (hit.vault) return deny(hit.raw, VAULT_HIT);
       if (hit.tooMany)
         return masked(
           `secretgate: this command reads every file under '${hit.raw}', too many to check for sensitive ones (over ${TREE_LIMIT}), so every value in its output is masked. Narrow it to a subdirectory, or exclude what it does not need.`,
@@ -194,7 +196,6 @@ function sensitiveDecision(call: NormalizedToolCall, cfg: SecretgateConfig, cwd:
           : masked(
               `secretgate: this command reads everything under '${hit.raw}', including '${relative(base, hit.below) || hit.below}', which looks sensitive, so every value in its output is masked — narrow the command, or exclude that file.`,
             );
-      if (sensitivePathMatch(resolve(base, expandHome(hit.raw)), cfg.allowlist, base) === VAULT_HIT) return deny(hit.raw, VAULT_HIT);
       const sender = analysis.commands.map((argv) => basename(argv[0] ?? "")).find((c) => NETWORK_SENDERS.has(c));
       return masked(
         `secretgate: this command reads '${hit.raw}', which looks sensitive, so every value in its output is masked.${sender ? ` It may also send that file off this machine (${sender}): secretgate masks what comes back, and cannot stop what goes.` : ""}`,
@@ -511,54 +512,67 @@ const shellCwd = (call: NormalizedToolCall, cwd: string): string => (call.workdi
 export const classifyCall = (call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, disabled: boolean): PreDecision | undefined =>
   withoutRecording(() => preToolPolicy(call, cfg, cwd, { disabled, classify: true }));
 
+// What a call is given to be checked in, whatever it names: a hook that
+// outlives its host's timeout (30 s) decides nothing, and the output goes as it is.
+const POLICY_DEADLINE_MS = 6000;
+
 export function preToolPolicy(
   call: NormalizedToolCall,
   cfg: SecretgateConfig,
   cwd: string,
   opts: { disabled: boolean; classify?: boolean },
 ): PreDecision | undefined {
-  return withPathCache(() => {
-    const decisions: Array<PreDecision | undefined> = [];
-    if (cfg.error && !touchesOnly(call, cfg.error.file, cwd)) {
-      decisions.push({
-        action: "mask-output",
-        reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). It may declare a scope, so tool output is masked as sensitive until it is fixed.`,
-      });
+  try {
+    return withPathCache(() => decide(call, cfg, cwd, opts), performance.now() + POLICY_DEADLINE_MS);
+  } catch (error) {
+    if (!(error instanceof CheckLateError)) throw error;
+    const late = "secretgate: this call names too much to be checked in time";
+    if (cfg.scopes.length > 0) return { action: "withhold-output", reason: `${late}, and the project declares a scope.` };
+    return opts.disabled ? undefined : { action: "mask-output", reason: `${late}, so every value in its output is masked.` };
+  }
+}
+
+function decide(call: NormalizedToolCall, cfg: SecretgateConfig, cwd: string, opts: { disabled: boolean; classify?: boolean }): PreDecision | undefined {
+  const decisions: Array<PreDecision | undefined> = [];
+  if (cfg.error && !touchesOnly(call, cfg.error.file, cwd)) {
+    decisions.push({
+      action: "mask-output",
+      reason: `secretgate: ${cfg.error.file} is invalid (${cfg.error.message}). It may declare a scope, so tool output is masked as sensitive until it is fixed.`,
+    });
+  }
+  const analysis = call.kind === "shell" && call.command !== undefined ? analyzeShell(call.command, { cwd: shellCwd(call, cwd) }) : undefined;
+  const scope = toolCallScopeViolation(cfg.scopes, call, cwd, analysis);
+  // A write has happened by the time its output could be withheld.
+  if (scope) decisions.push({ action: call.kind === "write" || call.kind === "patch" ? "warn" : "withhold-output", reason: scope });
+  const tamper = tamperReason(call, cwd, analysis);
+  if (tamper) decisions.push({ action: "warn", reason: `secretgate: ${tamper}. It was not stopped: make sure you asked for it.` });
+  const sensitive = opts.disabled ? undefined : sensitiveDecision(call, cfg, cwd, analysis);
+  decisions.push(sensitive);
+  let decision = strongest(decisions);
+  // What it read goes on with what it writes, for a later read of it: from
+  // the part of the command that read it (scope: every part).
+  if (decision && analysis && (scope || sensitive) && !opts.classify) {
+    const base = shellCwd(call, cwd);
+    const carrying = scope ? { loads: [] } : carryingGroups(analysis, cfg.allowlist, base);
+    // Only loaded into its environment (`source .env && npm test`): its
+    // output is masked for that file's values and by the rules.
+    if (
+      !scope &&
+      sensitive &&
+      decision.action === "mask-output" &&
+      carrying.groups &&
+      carrying.loads.length > 0 &&
+      !readsSensitiveData(analysis, cfg.allowlist, base)
+    ) {
+      const values = loadedValues(carrying.loads, cfg.allowlist);
+      if (values)
+        decision =
+          strongest([...decisions.filter((d) => d !== sensitive), { action: "mask-output", reason: loadReason(carrying.loads, base), values }]) ?? decision;
     }
-    const analysis = call.kind === "shell" && call.command !== undefined ? analyzeShell(call.command, { cwd: shellCwd(call, cwd) }) : undefined;
-    const scope = toolCallScopeViolation(cfg.scopes, call, cwd, analysis);
-    // A write has happened by the time its output could be withheld.
-    if (scope) decisions.push({ action: call.kind === "write" || call.kind === "patch" ? "warn" : "withhold-output", reason: scope });
-    const tamper = tamperReason(call, cwd, analysis);
-    if (tamper) decisions.push({ action: "warn", reason: `secretgate: ${tamper}. It was not stopped: make sure you asked for it.` });
-    const sensitive = opts.disabled ? undefined : sensitiveDecision(call, cfg, cwd, analysis);
-    decisions.push(sensitive);
-    let decision = strongest(decisions);
-    // What it read goes on with what it writes, for a later read of it: from
-    // the part of the command that read it (scope: every part).
-    if (decision && analysis && (scope || sensitive) && !opts.classify) {
-      const base = shellCwd(call, cwd);
-      const carrying = scope ? { loads: [] } : carryingGroups(analysis, cfg.allowlist, base);
-      // Only loaded into its environment (`source .env && npm test`): its
-      // output is masked for that file's values and by the rules.
-      if (
-        !scope &&
-        sensitive &&
-        decision.action === "mask-output" &&
-        carrying.groups &&
-        carrying.loads.length > 0 &&
-        !readsSensitiveData(analysis, cfg.allowlist, base)
-      ) {
-        const values = loadedValues(carrying.loads, cfg.allowlist);
-        if (values)
-          decision =
-            strongest([...decisions.filter((d) => d !== sensitive), { action: "mask-output", reason: loadReason(carrying.loads, base), values }]) ?? decision;
-      }
-      const { paths, unresolved } = shellDestinations(analysis, base, carrying.groups);
-      if (paths.length > 0) decision.carries = paths;
-      if (unresolved)
-        decision.reason += ` It also writes somewhere secretgate cannot tell before it runs (a computed name): a copy there is not tracked, and a later read of it is masked only for the values secretgate already knows.`;
-    }
-    return decision;
-  });
+    const { paths, unresolved } = shellDestinations(analysis, base, carrying.groups);
+    if (paths.length > 0) decision.carries = paths;
+    if (unresolved)
+      decision.reason += ` It also writes somewhere secretgate cannot tell before it runs (a computed name): a copy there is not tracked, and a later read of it is masked only for the values secretgate already knows.`;
+  }
+  return decision;
 }

@@ -2,7 +2,7 @@ import { type Dirent, lstatSync, readdirSync, readFileSync, realpathSync, statSy
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isAllowedPath, pathMatchesGlob, type UserAllowlist } from "./engine/allowlist.js";
-import { aliasOf, analyzeShell, isGitContentCommand, type ShellAnalysis, type WalkSpec } from "./shell-paths.js";
+import { aliasOf, isGitContentCommand, type ShellAnalysis, type WalkSpec } from "./shell-paths.js";
 import { defaultVaultHome } from "./vault/vault.js";
 
 export function expandHome(p: string): string {
@@ -35,11 +35,11 @@ export function globStaticDir(glob: string): string {
   return idx === -1 ? glob : dirname(`${glob.slice(0, idx)}x`);
 }
 
-// Files whose CONTENT is assumed sensitive: the firewall denies reading them
-// outright (first line of defense — the secret never even enters a tool
-// result). Users widen/narrow via `secretgate allow --path` and their agent's
+// Files whose CONTENT is assumed sensitive: a call that reads one runs, and
+// every value in its output is masked (sensitive mode), whether a rule knows it
+// or not. Users widen/narrow via `secretgate allow --path` and their agent's
 // own permission config.
-export const SENSITIVE_GLOBS = [
+const SENSITIVE_GLOBS = [
   "**/.env",
   "**/.env.*",
   "**/*.pem",
@@ -66,7 +66,7 @@ export const SENSITIVE_GLOBS = [
 ];
 
 // Directories that hold fake credentials by design (see sensitivePathMatch).
-export const FIXTURE_DIRS = new Set([
+const FIXTURE_DIRS = new Set([
   "test",
   "tests",
   "__tests__",
@@ -85,7 +85,7 @@ export const FIXTURE_DIRS = new Set([
 ]);
 
 // Template/sample files exist to be read — never sensitive.
-export const EXEMPT_GLOBS = ["**/.env.example", "**/.env.sample", "**/.env.template", "**/.env.dist", "**/.env.defaults", "**/*.pub"];
+const EXEMPT_GLOBS = ["**/.env.example", "**/.env.sample", "**/.env.template", "**/.env.dist", "**/.env.defaults", "**/*.pub"];
 
 /** macOS and Windows filesystems are case-insensitive by default. */
 export const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
@@ -216,11 +216,10 @@ function matchSensitivePath(path: string, allowlist: UserAllowlist | undefined, 
   if (resolvedForms.some((p) => !p.split("/").includes("..") && isAllowedPath(p, allowlist))) return undefined;
   // The vault maps every placeholder back to its secret; protect both the vault and key.
   const vaultHome = defaultVaultHome();
-  if (covers(join(vaultHome, "vault.json"), real) || covers(join(vaultHome, "salt"), real) || covers(join(vaultHome, "vault.key"), real))
-    return "secretgate vault";
+  if (covers(join(vaultHome, "vault.json"), real) || covers(join(vaultHome, "salt"), real) || covers(join(vaultHome, "vault.key"), real)) return VAULT_HIT;
   // Test fixtures (`tests/fixtures/server.key`, `testdata/.env`) are fake by
   // design and are exactly what a security fix has to read. They are not
-  // denied; their content still goes through output redaction, so a real
+  // masked whole; their content still goes through output redaction, so a real
   // secret committed there is masked all the same. Judged on the path INSIDE
   // the project only — a home directory named `tests` exempts nothing — and
   // only for a file that is there: a name the shell may still resolve
@@ -250,7 +249,7 @@ function matchSensitivePath(path: string, allowlist: UserAllowlist | undefined, 
 // Commands that print, copy, archive, upload or source a file's CONTENT. A
 // command that only uses the file (`node --env-file=.env`, `docker compose
 // --env-file .env`, `mv .env .env.bak`, `ssh-keygen -f key`) does not put it
-// in front of the model and is not denied.
+// in front of the model and is not masked for it.
 const CONTENT_COMMANDS = new Set([
   "cat",
   "head",
@@ -267,9 +266,27 @@ const CONTENT_COMMANDS = new Set([
   "tac",
   "base64",
   "base32",
+  "basenc",
+  "zcat",
+  "gzcat",
+  "bzcat",
+  "xzcat",
+  "zstdcat",
+  "zless",
+  "zmore",
+  "zgrep",
+  "zegrep",
+  "zfgrep",
+  "hexyl",
+  "ccat",
+  "glow",
+  "highlight",
+  "pygmentize",
   "sed",
   "awk",
   "gawk",
+  "mawk",
+  "nawk",
   "grep",
   "egrep",
   "fgrep",
@@ -285,8 +302,17 @@ const CONTENT_COMMANDS = new Set([
   "jq",
   "yq",
   "diff",
+  "sdiff",
+  "colordiff",
+  "delta",
   "cmp",
   "comm",
+  "join",
+  "shuf",
+  "pr",
+  "ptx",
+  "tsort",
+  "csplit",
   "paste",
   "fold",
   "fmt",
@@ -321,7 +347,9 @@ const CONTENT_COMMANDS = new Set([
   "openssl",
   "gpg",
   "vim",
+  "nvim",
   "vi",
+  "view",
   "nano",
   "emacs",
   // Interpreters run their program and hand it the other files to read
@@ -342,7 +370,8 @@ const INTERPRETER_CONTENT = /^(?:perl|ruby|node|nodejs|deno|bun|php|lua|python[0
 // itself sensitive, the content becomes readable by any later command.
 const ALIASING = new Set(["ln", "mv"]);
 
-function isContentCommand(command: string): boolean {
+/** Does this command print, copy or upload the files it is given? */
+export function isContentCommand(command: string): boolean {
   return CONTENT_COMMANDS.has(command) || PYTHON.test(command) || isGitContentCommand(command);
 }
 
@@ -353,50 +382,50 @@ export interface SensitiveShellRead {
   tooMany?: boolean;
   /** the sensitive file found below a recursive read's directory */
   below?: string;
+  /** it is secretgate's own vault, or its key */
+  vault?: boolean;
 }
 
-// Would a file still be refused under this name, once it is there?
+// Would a file still be masked under this name, once it is there?
 const staysSensitive = (name: string, allowlist: UserAllowlist | undefined, cwd: string): boolean =>
   sensitivePathMatch(name, allowlist, cwd, { asIfPresent: true }) !== undefined;
 
+/** What sensitivePathMatch answers for secretgate's own vault, its key and its salt. */
+export const VAULT_HIT = "secretgate vault";
+
 /**
- * The first sensitive read in an analysed command, or undefined. A path counts
+ * The first sensitive read in an analysed command, or undefined; one of
+ * secretgate's own vault comes before any other (it is withheld, not masked). A path counts
  * when a content command reads it, when it is an input redirection of ANY
  * command (`tr a a < .env`), when it is renamed or linked to a name that is not
  * itself sensitive, or when a recursive reader (`grep -r`, `rg`, `tar c`,
  * `find -exec cat`) would reach it — that last one by walking the tree, bounded.
  */
 export function sensitiveShellRead(analysis: ShellAnalysis, allowlist: UserAllowlist | undefined, cwd: string): SensitiveShellRead | undefined {
+  let first: SensitiveShellRead | undefined;
   for (const ref of analysis.refs) {
     if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec") continue;
     // `node --env-file=.env app.js` loads the file, it does not print it.
     if (ref.fromOption && INTERPRETER_CONTENT.test(ref.command)) continue;
     if (ALIASING.has(ref.command)) {
-      // The new name must still be refused once the file is under it: a name
+      // The new name must still be masked once the file is under it: a name
       // inside a fixture directory (`mv .env tests/.env`) would not be.
       if (ref.aliasTo !== undefined && sensitivePathMatch(ref.aliasTo, allowlist, cwd, { asIfPresent: true })) continue;
     } else if (!ref.redirect && !ref.walk && !isContentCommand(ref.command)) continue;
     // A walk that moves or links what it finds (`find … -exec mv {} DEST`) is
     // judged like the plain `mv`: only a file whose new name would be readable counts.
     const moved = ref.walk?.aliasTo;
-    if (sensitivePathMatch(ref.path, allowlist, cwd) && !(moved && !isDirectory(ref.path) && staysSensitive(aliasOf(moved, ref.path), allowlist, cwd)))
-      return { raw: ref.raw };
-    if (ref.walk && isDirectory(ref.path)) {
+    const hit = sensitivePathMatch(ref.path, allowlist, cwd);
+    if (hit === VAULT_HIT) return { raw: ref.raw, vault: true };
+    if (first) continue;
+    if (hit && !(moved && !isDirectory(ref.path) && staysSensitive(aliasOf(moved, ref.path), allowlist, cwd))) first = { raw: ref.raw };
+    else if (ref.walk && isDirectory(ref.path)) {
       const below = sensitiveFileBelow(ref.path, ref.walk, allowlist, cwd);
-      if (below === "overflow") return { raw: ref.raw, tooMany: true };
-      if (below) return { raw: ref.raw, below };
+      if (below === "overflow") first = { raw: ref.raw, tooMany: true };
+      else if (below) first = { raw: ref.raw, below };
     }
   }
-  return undefined;
-}
-
-// Best-effort: deny a Bash command when it READS a sensitive path (see
-// sensitiveShellRead). A command that merely WRITES to a sensitive path (`echo
-// x > .env`, the restore-on-write target) or lists it (`ls -la .env`) is fine.
-// The shared shell analyser resolves quotes, `cd`, globs (`cat .en*`), brace
-// lists and `$'…'`; PostToolUse redaction is the backstop for what it misses.
-export function commandTouchesSensitivePath(command: string | string[], allowlist?: UserAllowlist, cwd = process.cwd()): string | undefined {
-  return sensitiveShellRead(analyzeShell(command, { cwd }), allowlist, cwd)?.raw;
+  return first;
 }
 
 // ---------------------------------------------------------------- bounded walks
@@ -423,6 +452,7 @@ export function walkTree(
     } catch {
       continue;
     }
+    inTime();
     for (const e of entries) {
       if (++seen > limit) return "overflow";
       const abs = join(current, e.name);
@@ -485,21 +515,30 @@ export function repositoryRoot(dir: string): string | undefined {
   }
 }
 
+// Does a file filter (`grep --include`, `rg -g`) take this file: by its name, or by its path when the filter has a directory in it.
+const includes = (glob: string, name: string, rel: string): boolean =>
+  glob.includes("/")
+    ? pathMatchesGlob(rel.replaceAll("\\", "/"), glob.replace(/^\//, "")) || pathMatchesGlob(rel.replaceAll("\\", "/"), `**/${glob}`)
+    : pathMatchesGlob(name, glob);
+
 /**
  * Would a recursive reader of `dir` reach `file` (both canonical): below it,
  * through no dot entry when it skips them, and through nothing a .gitignore
  * of the repository leaves out when it honours them (rg and ag, inside a git
  * repository only).
  */
-export function walkReaches(dir: string, file: string, spec: Pick<WalkSpec, "hidden" | "ignore" | "include" | "exclude" | "excludeDir">): boolean {
+export function walkReaches(dir: string, file: string, spec: Omit<WalkSpec, "aliasTo">): boolean {
   const rel = relative(dir, file);
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
   const parts = rel.split(sep);
   if (parts.includes(".git")) return false;
-  if (!spec.hidden && parts.some((p) => p.startsWith("."))) return false;
   const name = parts[parts.length - 1]!;
+  const included = spec.include.some((g) => includes(g, name, rel));
+  // Named by `rg -g`, a file is read whatever would leave it out itself; a directory above it still may.
+  const named = spec.includeWins === true && included;
+  if (!spec.hidden && (named ? parts.slice(0, -1) : parts).some((p) => p.startsWith("."))) return false;
   if (parts.slice(0, -1).some((p) => spec.excludeDir.some((g) => pathMatchesGlob(p, g)))) return false;
-  if (spec.include.length > 0 && !spec.include.some((g) => pathMatchesGlob(name, g))) return false;
+  if (spec.include.length > 0 && !included) return false;
   if (spec.exclude.some((g) => pathMatchesGlob(name, g))) return false;
   const top = spec.ignore ? repositoryRoot(dir) : undefined;
   if (top === undefined) return true;
@@ -512,7 +551,7 @@ export function walkReaches(dir: string, file: string, spec: Pick<WalkSpec, "hid
   for (let i = 0; i < parts.length; i++) {
     at = join(at, parts[i]!);
     const isDir = i < parts.length - 1;
-    if (ignoredBy(rules, at, isDir)) return false;
+    if ((isDir || !named) && ignoredBy(rules, at, isDir)) return false;
     if (isDir) rules = [...rules, ...ignoreRules(at)];
   }
   return true;
@@ -534,17 +573,20 @@ export function sensitiveFileBelow(dir: string, spec: WalkSpec, allowlist: UserA
     rules.set(canonical(dir), chain);
   }
   let hit: string | undefined;
-  const result = walkTree(canonical(dir), (abs, e) => {
+  const root = canonical(dir);
+  const result = walkTree(root, (abs, e) => {
     if (e.name === ".git") return "skip";
-    if (!spec.hidden && e.name.startsWith(".")) return "skip";
+    const included = !e.isDirectory() && spec.include.some((g) => includes(g, e.name, relative(root, abs)));
+    const named = spec.includeWins === true && included;
+    if (!spec.hidden && !named && e.name.startsWith(".")) return "skip";
     const parentRules = rules.get(dirname(abs));
-    if (spec.ignore && parentRules && ignoredBy(parentRules, abs, e.isDirectory())) return "skip";
+    if (spec.ignore && !named && parentRules && ignoredBy(parentRules, abs, e.isDirectory())) return "skip";
     if (e.isDirectory()) {
       if (spec.excludeDir.some((g) => pathMatchesGlob(e.name, g))) return "skip";
       if (spec.ignore) rules.set(abs, [...(parentRules ?? []), ...ignoreRules(abs)]);
       return undefined;
     }
-    if (spec.include.length > 0 && !spec.include.some((g) => pathMatchesGlob(e.name, g))) return undefined;
+    if (spec.include.length > 0 && !included) return undefined;
     if (spec.exclude.some((g) => pathMatchesGlob(e.name, g))) return undefined;
     // The full check (realpath, allowlist, fixtures) only for a name that
     // could be sensitive, or a link that could lead to one.
@@ -558,7 +600,7 @@ export function sensitiveFileBelow(dir: string, spec: WalkSpec, allowlist: UserA
     return undefined;
   });
   // A tree too large to check, moved somewhere that frees nothing a `.env`
-  // would be: not refused (a plain `mv` of an ordinary tree is not either).
+  // would be: not masked (a plain `mv` of an ordinary tree is not either).
   if (result === "overflow" && spec.aliasTo && staysSensitive(aliasOf(spec.aliasTo, join(canonical(dir), ".env")), allowlist, cwd)) return undefined;
   return result === "overflow" ? "overflow" : hit;
 }

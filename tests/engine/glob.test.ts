@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { pathMatchesGlob } from "../../src/engine/allowlist.js";
-import { commandTouchesSensitivePath, sensitivePathMatch } from "../../src/paths.js";
+import { sensitivePathMatch, sensitiveShellRead } from "../../src/paths.js";
+import { analyzeShell } from "../../src/shell-paths.js";
 
 describe("pathMatchesGlob — **/ matches whole segments, not filename prefixes", () => {
   it("**/.env matches the file .env at any depth but NOT restored.env", () => {
@@ -74,22 +75,24 @@ describe("sensitivePathMatch — real .env only", () => {
   });
 });
 
-describe("commandTouchesSensitivePath — read commands only", () => {
+const sensitiveRead = (command: string) => sensitiveShellRead(analyzeShell(command, { cwd: process.cwd() }), undefined, process.cwd())?.raw;
+
+describe("sensitiveShellRead — read commands only", () => {
   it("denies reads of sensitive files", () => {
-    expect(commandTouchesSensitivePath("cat .env")).toBe(".env");
-    expect(commandTouchesSensitivePath("head -n5 ~/.aws/credentials")).toBeDefined();
-    expect(commandTouchesSensitivePath("ls src && cat /proj/.env | grep KEY")).toBeDefined();
+    expect(sensitiveRead("cat .env")).toBe(".env");
+    expect(sensitiveRead("head -n5 ~/.aws/credentials")).toBeDefined();
+    expect(sensitiveRead("ls src && cat /proj/.env | grep KEY")).toBeDefined();
   });
 
   it("does NOT deny WRITING to an env-suffixed file (restore target)", () => {
-    expect(commandTouchesSensitivePath("echo 'CI_TOKEN=x' > restored.env")).toBeUndefined();
-    expect(commandTouchesSensitivePath("printf 'K=v\\n' > production.env")).toBeUndefined();
+    expect(sensitiveRead("echo 'CI_TOKEN=x' > restored.env")).toBeUndefined();
+    expect(sensitiveRead("printf 'K=v\\n' > production.env")).toBeUndefined();
   });
 
   it("does NOT deny innocuous commands", () => {
-    expect(commandTouchesSensitivePath("ls -la src/")).toBeUndefined();
-    expect(commandTouchesSensitivePath("git status")).toBeUndefined();
-    expect(commandTouchesSensitivePath("npm run build")).toBeUndefined();
+    expect(sensitiveRead("ls -la src/")).toBeUndefined();
+    expect(sensitiveRead("git status")).toBeUndefined();
+    expect(sensitiveRead("npm run build")).toBeUndefined();
   });
 });
 
