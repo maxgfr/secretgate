@@ -119,10 +119,11 @@ export function uninstallOpencode({ configDir, dryRun = false }: { configDir: st
     const path = join(configDir, name);
     if (!existsSync(path)) continue;
     try {
+      const text = withoutNpmPin(path);
+      if (text === undefined) continue;
       // The user's own file: a link may lead into the home directory, no further.
       assertWithin(path, [homedir(), dirname(configDir)]);
-      const text = withoutNpmPin(path);
-      if (text !== undefined) edits.push({ path, text });
+      edits.push({ path, text });
     } catch (err) {
       failed ??= err instanceof Error ? err : new Error(String(err));
     }

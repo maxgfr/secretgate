@@ -78,7 +78,7 @@ const isLow = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff;
 /** Whether [start, end) is a span the parent can apply to `text`: inside it, not
  *  splitting a surrogate pair, not inside or across an existing placeholder
  *  (one it holds whole is fine: the restore resolves a nested one). */
-export function applicableSpan(text: string, start: number, end: number, placeholders: ReadonlyArray<{ start: number; end: number }>): boolean {
+function applicableSpan(text: string, start: number, end: number, placeholders: ReadonlyArray<{ start: number; end: number }>): boolean {
   if (!(Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= text.length)) return false;
   if (isLow(text.charCodeAt(start)) && start > 0 && isHigh(text.charCodeAt(start - 1))) return false;
   if (end < text.length && isLow(text.charCodeAt(end)) && isHigh(text.charCodeAt(end - 1))) return false;

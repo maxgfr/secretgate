@@ -625,7 +625,11 @@ describe("secretgate status", () => {
   const origHome = process.env.HOME;
   const origCwd = process.cwd();
 
+  // Claude Code's directory is the one below the HOME each test sets.
+  beforeEach(() => void vi.stubEnv("CLAUDE_CONFIG_DIR", undefined));
+
   afterEach(() => {
+    vi.unstubAllEnvs();
     if (origHome === undefined) delete process.env.HOME;
     else process.env.HOME = origHome;
     process.chdir(origCwd);
@@ -1139,5 +1143,66 @@ describe("secretgate __verify-opencode", () => {
     const c = capture();
     await run(["--help"], c.io);
     expect(c.text()).not.toContain("__verify-opencode");
+  });
+});
+
+describe("where secretgate is wired, and taken out", () => {
+  const origCwd = process.cwd();
+  const settings = (dir: string) => join(home, dir, "settings.json");
+  const wired = (dir: string) => existsSync(settings(dir)) && readFileSync(settings(dir), "utf8").includes("hook claude-code");
+
+  beforeEach(() => {
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("SHELL", "/bin/zsh");
+    vi.stubEnv("ZDOTDIR", undefined);
+    vi.stubEnv("CODEX_HOME", join(home, ".codex"));
+    vi.stubEnv("SECRETGATE_CLAUDE_CODE_VERSION", "2.1.358");
+    process.chdir(work);
+  });
+  afterEach(() => {
+    process.chdir(origCwd);
+    vi.unstubAllEnvs();
+  });
+
+  it("CLAUDE_CONFIG_DIR is where Claude Code reads its settings: install, status and uninstall follow it", async () => {
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, "work-profile"));
+    expect(await run(["install", "--claude-code"], capture().io)).toBe(0);
+    expect([wired("work-profile"), wired(".claude")]).toEqual([true, false]);
+    const status = capture();
+    await run(["status"], status.io);
+    expect(status.text()).toContain(settings("work-profile"));
+    expect(await run(["uninstall", "--claude-code"], capture().io)).toBe(0);
+    expect(wired("work-profile")).toBe(false);
+  });
+
+  it("uninstall also cleans ~/.claude, where an earlier secretgate wired it whatever the variable said", async () => {
+    vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+    expect(await run(["install", "--claude-code"], capture().io)).toBe(0);
+    expect(wired(".claude")).toBe(true);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, "work-profile"));
+    expect(await run(["uninstall", "--claude-code"], capture().io)).toBe(0);
+    expect(wired(".claude")).toBe(false);
+  });
+
+  it("uninstall cleans one profile when the settings of the other cannot be read, and says so", async () => {
+    vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+    expect(await run(["install", "--claude-code"], capture().io)).toBe(0);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, "work-profile"));
+    mkdirSync(join(home, "work-profile"), { recursive: true });
+    writeFileSync(settings("work-profile"), "{");
+    expect(await run(["uninstall", "--claude-code"], capture().io)).toBe(2);
+    expect(wired(".claude")).toBe(false);
+    expect(readFileSync(settings("work-profile"), "utf8")).toBe("{");
+  });
+
+  it("uninstall --shell takes the block out of every rc file it was put in", async () => {
+    const block = `# >>> secretgate shell >>>\neval "$(secretgate shell-init zsh)"\n# <<< secretgate shell <<<\n`;
+    const rc = join(work, "work.zsh");
+    for (const file of [rc, join(home, ".zshrc")]) writeFileSync(file, `export A=1\n${block}`);
+    writeFileSync(join(home, "shell-rc.json"), JSON.stringify([rc, join(home, ".zshrc")]));
+    const out = capture();
+    expect(await run(["uninstall", "--shell"], out.io)).toBe(0);
+    for (const file of [rc, join(home, ".zshrc")]) expect(readFileSync(file, "utf8"), file).toBe("export A=1\n");
+    expect(out.text()).toContain(rc);
   });
 });

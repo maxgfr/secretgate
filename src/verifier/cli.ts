@@ -20,7 +20,7 @@ const USAGE = `usage: secretgate verifier [status]           what is on, whether
        secretgate verifier off
 `;
 
-export const VERIFIER_NOTICE = `EXPERIMENTAL. The verifier is the model ${MODEL_NAME}, which FAILED its pre-registered gate: on 221 real
+const VERIFIER_NOTICE = `EXPERIMENTAL. The verifier is the model ${MODEL_NAME}, which FAILED its pre-registered gate: on 221 real
 test repositories (CredData) its line F1 is 0.856 against 0.733 for the best rule scanner, +0.123 where the gate
 asked for +0.15; the system "rules or verifier" failed the same gate. It is published as a result, not as a
 validated detector. Read docs/verifier.md and ${RESULT_URL}
@@ -55,7 +55,7 @@ function configPath(): string {
 }
 
 /** Sets the `verifier` entry of ~/.secretgate/config.json, keeping the rest of the file (comments too). */
-export function writeVerifierConfig(value: { enabled: boolean; threshold: ThresholdPreset }): void {
+function writeVerifierConfig(value: { enabled: boolean; threshold: ThresholdPreset }): void {
   const path = configPath();
   mkdirSync(defaultVaultHome(), { recursive: true, mode: 0o700 });
   let text: string;

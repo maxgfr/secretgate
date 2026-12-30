@@ -28,6 +28,8 @@ const VALUED = new Map<string, RegExp>([
 ]);
 /** What runs the command after it (its options and assignments first). */
 const LAUNCHERS = new Set(["npx", "bunx", "pnpx", "env", "nohup", "time", "exec", "command", "sudo"]);
+/** What prints or searches its words: a `--watch` among them is text. */
+const TAKES_TEXT = /^(?:echo|printf|cat|git|rg|ag|ack|sed|awk|[ef]?grep)$/;
 const ASSIGNMENT = /^[A-Za-z_]\w*=/;
 
 /** The words of a program's arguments that are neither options nor their values. */
@@ -52,7 +54,7 @@ function goesOn(line: readonly string[]): boolean {
     const at = args.findIndex((a) => !a.startsWith("-"));
     return at >= 0 && goesOn(args.slice(at));
   }
-  if (ALWAYS.has(program) || args.some((a) => /^--watch(?:All)?$/.test(a))) return true;
+  if (ALWAYS.has(program) || (!TAKES_TEXT.test(program) && args.some((a) => /^--watch(?:All)?$/.test(a)))) return true;
   if (program === "tail" || program === "journalctl") return args.some((a) => FOLLOWS.test(a));
   if (program === "sleep") return args.some((a) => /[mhd]$/.test(a) || Number.parseFloat(a) >= 10);
   if (program === "tsc") return args.includes("-w");

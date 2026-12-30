@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -108,6 +108,19 @@ describe("uninstallOpencode", () => {
     chmodSync(file, 0o600);
     uninstallOpencode({ configDir: configDir() });
     expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it.runIf(process.platform !== "win32")("says nothing of a config that is a link out of the home when it holds no pin of ours", () => {
+    mkdirSync(configDir(), { recursive: true });
+    const elsewhere = mkdtempSync(join(tmpdir(), "secretgate-elsewhere-"));
+    const file = join(elsewhere, "opencode.json");
+    writeFileSync(file, '{ "theme": "dark" }');
+    symlinkSync(file, join(configDir(), "opencode.json"));
+    expect(uninstallOpencode({ configDir: configDir() }).failed).toBeUndefined();
+    // With one, it is still refused: the file is not the home's to edit.
+    writeFileSync(file, '{ "plugin": ["secretgate@1.0.0"] }');
+    expect(uninstallOpencode({ configDir: configDir() }).failed).toBeDefined();
+    rmSync(elsewhere, { recursive: true, force: true });
   });
 
   it("does not delete a foreign secretgate.js", () => {

@@ -56,7 +56,7 @@ export interface SecretgateConfig {
   untrusted: string[];
   /** Every scope declared from cwd up to the project root — all of them apply. */
   scopes: ScopeConfig[];
-  /** A project `.secretgate.json` that could not be used — tool calls fail closed. */
+  /** A project `.secretgate.json` that could not be used — tool output is masked as sensitive until it is fixed. */
   error?: { file: string; message: string };
   /** The user's own config.json when it cannot be read or is not valid JSON: every option in it is off, or at its default. */
   userError?: { file: string; message: string };

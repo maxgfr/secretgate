@@ -285,13 +285,12 @@ describe("toml-touch reads TOML structure, not lines", () => {
     expect(disableHooksFeature(enabled).content).toBe(original);
   });
 
-  it.each([
-    `[features]\n"hooks" = true # mine\n`,
-    `"features".'hooks' = true\n`,
-    `features = { "hooks" = true }\n`,
-  ])("sees the user's own hooks = true in any key form, and leaves it: %j", (original) => {
-    expect(hooksFeatureEnabled(original)).toBe(true);
-    expect(enableHooksFeature(original).changed).toBe(false);
-    expect(disableHooksFeature(original).changed).toBe(false);
-  });
+  it.each([`[features]\n"hooks" = true # mine\n`, `"features".'hooks' = true\n`, `features = { "hooks" = true }\n`])(
+    "sees the user's own hooks = true in any key form, and leaves it: %j",
+    (original) => {
+      expect(hooksFeatureEnabled(original)).toBe(true);
+      expect(enableHooksFeature(original).changed).toBe(false);
+      expect(disableHooksFeature(original).changed).toBe(false);
+    },
+  );
 });

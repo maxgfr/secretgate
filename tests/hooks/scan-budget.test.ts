@@ -6,6 +6,7 @@ import { eventRedactor, isAttachmentPayload, isBinaryField, SCAN_CAP, setScanDea
 import { mapStrings } from "../../src/hooks/walk.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
+import { medianCpuMs } from "../timing.js";
 
 let home: string;
 beforeEach(() => {
@@ -138,4 +139,15 @@ it("knows an attachment by its first bytes, whatever type it is filed under", ()
   ];
   for (const value of text) expect(isAttachmentPayload(value, "image/png"), value.slice(0, 12)).toBe(false);
   expect(isAttachmentPayload(`${payload(PNG, 60)} ${FAKE.awsKeyId}`, "image/png")).toBe(false);
+});
+
+it("a string that came back unchanged is not scanned twice, one with a secret always is", () => {
+  const redact = eventRedactor(new Vault(), "test", {});
+  const line = "all is well on this line of the log, nothing to see ".repeat(18);
+  expect(redact(line)).toBe(line);
+  const again = medianCpuMs(() => {
+    for (let i = 0; i < 2000; i++) redact(line);
+  }, 3);
+  expect(again).toBeLessThan(20);
+  for (let i = 0; i < 2; i++) expect(redact(`token ${FAKE.githubPat}`)).toMatch(/^token SECRETGATE_/);
 });

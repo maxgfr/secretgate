@@ -3,7 +3,7 @@ import { addPause, describeDisable, disableState, removePause } from "./disable.
 // Turning secretgate off from the conversation: the user invokes the skill by
 // name and THIS session is paused until it ends — no command for the agent to
 // run, so the agent itself never needs the power to switch its own firewall
-// off (an agent-run `secretgate disable` asks for approval instead, see
+// off (an agent-run `secretgate disable` is reported to the user, see
 // hooks/policy.ts).
 //
 //   /secretgate off | disable | pause | stop     ($secretgate … in Codex)

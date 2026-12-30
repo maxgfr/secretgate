@@ -1,6 +1,6 @@
 import { randomBytes, webcrypto } from "node:crypto";
 import { decrypt, encrypt } from "pqbox";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
@@ -75,7 +75,40 @@ const sleeper = new Int32Array(new SharedArrayBuffer(4));
 // to disk unrestored. An O_EXCL lock file serialises the cycle; a lock left
 // by a killed process is taken over once stale. On timeout it throws, and the
 // hook fails closed.
-function withLock<T>(lockPath: string, fn: () => T): T {
+const lockAge = (path: string): number => Date.now() - statSync(path).mtimeMs;
+
+// A lock whose owner is gone, removed. One process at a time does it, under a
+// guard of its own, and looks at the lock again once it holds it: several find
+// it stale at once, and the second would remove the fresh one the first took.
+function breakStaleLock(lockPath: string): void {
+  if (lockAge(lockPath) <= LOCK_STALE_MS) return;
+  const guard = `${lockPath}.stale`;
+  let fd: number;
+  try {
+    fd = openSync(guard, "wx", 0o600);
+  } catch {
+    // Another is at it, or died there.
+    if (lockAge(guard) > LOCK_STALE_MS) unlinkSync(guard);
+    return;
+  }
+  try {
+    if (lockAge(lockPath) > LOCK_STALE_MS) unlinkSync(lockPath);
+  } finally {
+    closeSync(fd);
+    unlinkSync(guard);
+  }
+}
+
+// Whether the lock is the one this process holds open: one that outlived its
+// turn (a machine asleep) finds another's there.
+function ownsLock(lockPath: string, fd: number): boolean {
+  const mine = fstatSync(fd);
+  const now = statSync(lockPath, { throwIfNoEntry: false });
+  return now !== undefined && now.ino === mine.ino && now.dev === mine.dev;
+}
+
+/** Exported for tests: one writer at a time, across processes. */
+export function withLock<T>(lockPath: string, fn: () => T): T {
   const deadline = Date.now() + LOCK_WAIT_MS;
   let fd: number | undefined;
   while (fd === undefined) {
@@ -84,7 +117,7 @@ function withLock<T>(lockPath: string, fn: () => T): T {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath);
+        breakStaleLock(lockPath);
       } catch {
         // released or taken over in between: retry
       }
@@ -95,12 +128,12 @@ function withLock<T>(lockPath: string, fn: () => T): T {
   try {
     return fn();
   } finally {
-    closeSync(fd);
     try {
-      unlinkSync(lockPath);
+      if (ownsLock(lockPath, fd)) unlinkSync(lockPath);
     } catch {
       // already gone
     }
+    closeSync(fd);
   }
 }
 

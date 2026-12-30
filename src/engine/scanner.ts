@@ -98,6 +98,8 @@ interface CompiledRule {
   re: RegExp;
   /** how many characters of a name `re` leaves out before its match */
   lead: number;
+  /** the command a match has to follow, for a pattern `re` holds without it (see splitCommand) */
+  command?: RegExp;
   entropy?: number;
   secretGroup?: number;
   keywords: string[];
@@ -336,7 +338,7 @@ function notASecretInContext(secret: string, name: string[]): boolean {
 const GITHUB_TOKEN_RULES = new Set(["github-pat", "github-fine-grained-pat", "github-oauth", "github-app-token", "github-refresh-token"]);
 const EIGHT_IN_A_ROW = /(.)\1{7}/;
 
-const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead">> = [
+const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = [
   {
     id: "credit-card-number",
     // The lookarounds exclude a DECIMAL context, not just an adjacent digit. On
@@ -362,7 +364,12 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead">> = [
     // The scheme is bounded and anchored on a non-scheme character: `\b` fired
     // after every `.`/`-`, making `x://a.a.a.…` quadratic (6 s on 160 KB), and
     // the scan deadline is only checked between rules.
-    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:([^\s:/@]{3,256})@[^\s]+/dgi,
+    // The password may hold an `@` or a `:` itself: as a URL parser does, it
+    // is read up to the last `@` before the host, as long as nothing that ends
+    // a URL in a list, a quote or a tag stands in between. The match stops at
+    // that `@`: the next URL may follow with no space (minified JSON, a list).
+    // Digits before a `?` or a `#` are a port, and the `@` one of the query's.
+    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:(?!\d{1,5}[?#])((?:[^\s:/@]{3,256}|[^\s:/@]{1,256}(?=[@:][^\s:/@"'`<>,;&\\]{1,256}@))(?:[@:][^\s:/@"'`<>,;&\\]{1,256}(?=[@:])){0,8})@(?=[^\s@])/dgi,
     keywords: ["://"],
     allowlists: [],
     post: (secret) => !looksLikePlaceholder(secret),
@@ -406,7 +413,7 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead">> = [
     // (`"password": "Client Secret"` in Airflow's connection-form metadata).
     // The cost is a spaced passphrase, which this rule now leaves to a real
     // password manager — the same trade-off the README already states.
-    post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret) && !alreadyRedacted(secret),
+    post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret),
   },
   // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
   // for (fed one by one to both engines, gitleaks 8.30 missed them all). The
@@ -484,11 +491,13 @@ function anywhere(id: string, source: string): string {
 // get-secret-value` prints, an API's answer, an MCP result) each quote has a
 // backslash before it, or three, or seven. In a coloured output (`jq -C`, a
 // server's log) colour codes stand around the name, the operator and the value.
+// In a URL's query the next parameter ends the value (`?api_key=…&page=2`, an
+// access log), in XML its closing tag.
 const NAME_END = "[\\s'\"]{0,3}";
 const VALUE_START = "[\\x60'\"\\s=]{0,5}";
 function namedAnywhere(source: string): string {
   if (!source.includes(VALUE_START) || !source.endsWith(TOKEN_END)) return source;
-  return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["']|${ESC}\\[)`
+  return `${source.slice(0, -TOKEN_END.length)}${TOKEN_END.slice(0, -1)}|\\\\{1,7}["']|${ESC}\\[|&(?=[\\w.-]+=)|<\\/)`
     .replace(NAME_END, () => `(?:[\\s'"]|\\\\{1,7}["']|${COLOUR}){0,3}`)
     .replace(VALUE_START, () => `(?:[\\x60'"\\s=]|\\\\{1,7}["']|${COLOUR}){0,5}`);
 }
@@ -507,13 +516,92 @@ function splitLead(source: string): { source: string; lead: number } {
   return { source, lead: 0 };
 }
 
-function compiled(source: string, flags: string): Pick<CompiledRule, "source" | "re" | "lead"> {
+// Two rules read a `curl` command up to its `-u` or its `-H`, over six lines at
+// most. Run as written, they read those lines again from every `curl` (256 KB
+// of `curl=` took 16 seconds), and the one for `-u` takes the last of a line
+// only. The engine looks for the option, then for the command before it.
+const COMMAND = /^\\bcurl\\b\(\?:\.\*(\??)\|\.\*\1\(\?:\[\\r\\n\]\{1,2\}\.\*\1\)\{1,5\}\)/;
+function splitCommand(source: string): string | undefined {
+  const whole = COMMAND.exec(source)?.[0];
+  return whole === undefined ? undefined : source.slice(whole.length);
+}
+
+function compiled(source: string, flags: string): Pick<CompiledRule, "source" | "re" | "lead" | "command"> {
+  const option = splitCommand(source);
+  if (option !== undefined) return { source, re: new RegExp(option, flags), lead: 0, command: new RegExp("\\bcurl\\b", flags) };
   const { source: search, lead } = splitLead(source);
   return { source, re: new RegExp(search, flags), lead };
 }
 
+/** Do at most five line breaks (one or two characters each) stand in `text[from, to)`? `breaks`: where every such character is. */
+function withinSixLines(breaks: readonly number[], from: number, to: number): boolean {
+  let lo = 0;
+  let hi = breaks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (breaks[mid]! < from) lo = mid + 1;
+    else hi = mid;
+  }
+  let groups = 0;
+  while (lo < breaks.length && breaks[lo]! < to && groups <= 5) {
+    groups++;
+    lo += breaks[lo + 1] === breaks[lo]! + 1 && breaks[lo + 1]! < to ? 2 : 1;
+  }
+  return groups <= 5;
+}
+
+// Whether the command read from `from` has ended, outside any quote: `; `, `| `,
+// `&& `, `|| `. A backslash may or may not stand for itself (a command in a
+// JSON string), so a quote is closed only when it is under both readings:
+// in doubt the option is still curl's.
+function commandFrom(text: string, from: number): (to: number) => boolean {
+  let at = from;
+  let double = false;
+  let bareDouble = false;
+  let single = false;
+  let ended = false;
+  /** Has it ended by `to`? (Asked with a `to` that only grows: the text is read once.) */
+  return (to) => {
+    for (; at < to && !ended; at++) {
+      const c = text.charCodeAt(at);
+      if (c === 34) {
+        double = !double;
+        if (text.charCodeAt(at - 1) !== 92) bareDouble = !bareDouble;
+      } else if (c === 39) single = !single;
+      else if (!double && !bareDouble && !single && text.charCodeAt(at + 1) === 32)
+        ended = c === 59 || c === 124 || (c === 38 && text.charCodeAt(at - 1) === 38);
+    }
+    return ended;
+  };
+}
+
+function* optionsOf(rule: CompiledRule, command: RegExp, text: string): Generator<{ match: RegExpExecArray; index: number }> {
+  let breaks: number[] | undefined;
+  let last: { index: number; end: number } | undefined;
+  const commands = text.matchAll(command);
+  let next = commands.next();
+  let ended: ((to: number) => boolean) | undefined;
+  for (const match of text.matchAll(rule.re)) {
+    // The last command before the option: the nearest one.
+    for (; !next.done && next.value.index + next.value[0].length <= match.index; next = commands.next()) {
+      last = { index: next.value.index, end: next.value.index + next.value[0].length };
+      ended = undefined;
+    }
+    if (last === undefined) continue;
+    // Past the end of that command, it is another one's (`curl …; docker run -u app:group`).
+    ended ??= commandFrom(text, last.end);
+    if (ended(match.index)) continue;
+    breaks ??= Array.from(text.matchAll(/[\r\n]/g), (m) => m.index);
+    if (withinSixLines(breaks, last.end, match.index)) yield { match: match as RegExpExecArray, index: last.index };
+  }
+}
+
 /** Every match of a rule in `text`, and where it starts. */
 function* matchesOf(rule: CompiledRule, text: string): Generator<{ match: RegExpExecArray; index: number }> {
+  if (rule.command) {
+    yield* optionsOf(rule, rule.command, text);
+    return;
+  }
   let from = 0;
   for (const match of text.matchAll(rule.re)) {
     let index = match.index;
@@ -1015,6 +1103,25 @@ function decodeRun(text: string, start: number, end: number, pad: number, seen: 
   return { value, encoding };
 }
 
+// The `n` of a `\n` written as an escape, the `32m` of a colour code and the
+// `0x` of a number are letters and digits too: the run they stand before begins
+// after them. Where that is in `text[start, end)`, or `end` for none.
+const COLOUR_OPEN = new RegExp(`${ESC}\\[[\\d;]{0,20}$`);
+const ESCAPE_TAIL = /(?:[abfnrtv]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})/y;
+const COLOUR_TAIL = /\d{0,20}[A-Za-z]/y;
+function pastEscape(text: string, start: number, end: number): number {
+  const before = text[start - 1];
+  let tail: RegExp | undefined;
+  if (before === "\\") tail = ESCAPE_TAIL;
+  else if ((before === "[" || before === ";") && COLOUR_OPEN.test(text.slice(Math.max(0, start - 32), start))) tail = COLOUR_TAIL;
+  if (tail) {
+    tail.lastIndex = start;
+    const m = tail.exec(text);
+    return m ? Math.min(start + m[0].length, end) : end;
+  }
+  return /^0[xX]/.test(text.slice(start, start + 2)) ? start + 2 : end;
+}
+
 interface DecodedRun {
   /** the decoded value's span in the synthetic text */
   from: number;
@@ -1050,7 +1157,7 @@ export function scan(text: string, cfg: ScanConfig = {}): Finding[] {
   let lineEnd = lineEndFrom(0);
   let open = false; // whether the current line is being copied
   let copied = 0; // up to where it is
-  const marked = text.includes("SECRETGATE_");
+  let marked: boolean | undefined;
   const isEscape = (i: number): boolean => text.charCodeAt(i) === 37 && NIBBLE[text.charCodeAt(i + 1)]! >= 0 && NIBBLE[text.charCodeAt(i + 2)]! >= 0;
   let runsSeen = 0;
   for (let i = 0; i < text.length; ) {
@@ -1088,9 +1195,14 @@ export function scan(text: string, cfg: ScanConfig = {}): Finding[] {
     // value needs.
     if (units < 8) continue;
     if ((++runsSeen & 0xff) === 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs!);
-    if (marked && alreadyRedacted(text.slice(start, i))) continue;
+    if ((marked ??= text.includes("SECRETGATE_")) && alreadyRedacted(text.slice(start, i))) continue;
     const decoded = decodeRun(text, start, i, pad, seen);
-    if (decoded === undefined || isAllowedValue(text.slice(start, i), cfg.allowlist)) continue;
+    if (decoded === undefined) {
+      // Not from its first character: from what follows an escape, if it starts on one.
+      i = pastEscape(text, start, i);
+      continue;
+    }
+    if (isAllowedValue(text.slice(start, i), cfg.allowlist)) continue;
     const end = i;
     if (start > lineEnd) {
       if (open) push(text.slice(copied, lineEnd));

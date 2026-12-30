@@ -11,7 +11,7 @@ export interface VerifierConfig {
   invalid?: string;
 }
 
-export const VERIFIER_OFF: VerifierConfig = { enabled: false, threshold: "f1" };
+const VERIFIER_OFF: VerifierConfig = { enabled: false, threshold: "f1" };
 
 /** The `verifier` entry of ~/.secretgate/config.json: `{ "enabled": true, "threshold": "f1" }`. */
 export function readVerifierConfig(raw: unknown): VerifierConfig {
