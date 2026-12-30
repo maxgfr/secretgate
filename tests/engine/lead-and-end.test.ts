@@ -23,6 +23,31 @@ describe("credentials in URLs", () => {
   });
 });
 
+describe("what only looks like credentials", () => {
+  it("a port, and an address in the query", () => {
+    for (const text of [
+      "https://localhost:8080?contact=mailto:dev@example.org",
+      "http://localhost:3000?email=dev@example.org",
+      "http://localhost:3000#dev@example.org",
+    ])
+      expect(secrets(text), text).toEqual([]);
+    expect(secrets(url("8080", "h1").replace("8080", `${first}?x`))).toHaveLength(1);
+  });
+
+  it("the -u of the command after curl's", () => {
+    const user = "app:developers";
+    for (const sep of [";", " |", " &&", " ||"]) {
+      expect(secrets(`curl -s localhost${sep} docker run -u ${user} first${sep} docker run -u 1000:1000 second`), sep).toEqual([]);
+      expect(secrets(`curl -s localhost${sep} curl -u app:${first} h1`), sep).toHaveLength(1);
+    }
+  });
+
+  it("a mark inside a quoted argument of curl's ends nothing", () => {
+    for (const data of [`-d 'a; b'`, `-d "a; b | c"`, `-d \\"a; b\\"`, `-d "{\\"a\\":\\"x; y\\"}"`, `-H "it's; on"`, "http://h1/?a=1&b=2"])
+      expect(secrets(`curl ${data} -u app:${first} http://h1`), data).toHaveLength(1);
+  });
+});
+
 describe("curl's own credentials", () => {
   it("finds the -u of each command of a line", () => {
     const text = `curl -u app:${first} http://h1 && curl -u app:${second} http://h2`;

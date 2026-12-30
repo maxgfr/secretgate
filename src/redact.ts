@@ -361,14 +361,21 @@ function besidePlaceholder(text: string, at: number): number {
   return at;
 }
 
+/** The last line break before `at`, at most `within` characters back; -1 when there is none. */
+function lineBreakBefore(text: string, at: number, within: number): number {
+  const from = Math.max(0, at - within);
+  const nl = text.slice(from, at).lastIndexOf("\n");
+  return nl === -1 ? -1 : from + nl;
+}
+
 // A window ends on a line break near its nominal end when there is one (an
 // encoded run then starts at a line start in the next window, where it decodes
 // as written), and never between the two halves of a surrogate pair nor inside
 // a placeholder.
 function windowEnd(text: string, nominal: number): number {
   if (nominal >= text.length) return text.length;
-  const nl = text.lastIndexOf("\n", nominal - 1);
-  let end = nl >= nominal - WINDOW_OVERLAP / 2 && nl > 0 ? nl + 1 : nominal;
+  const nl = lineBreakBefore(text, nominal, WINDOW_OVERLAP / 2);
+  let end = nl > 0 ? nl + 1 : nominal;
   const c = text.charCodeAt(end - 1);
   if (c >= 0xd800 && c <= 0xdbff) end--;
   return besidePlaceholder(text, end);
@@ -378,8 +385,8 @@ function windowEnd(text: string, nominal: number): number {
 // a line start when one is close: moving back only widens the overlap.
 function windowStart(text: string, previousEnd: number, previousStart: number): number {
   const nominal = Math.max(previousStart + 1, previousEnd - WINDOW_OVERLAP);
-  const nl = text.lastIndexOf("\n", nominal - 1);
-  return nl >= nominal - WINDOW_OVERLAP && nl + 1 > previousStart ? nl + 1 : Math.max(previousStart + 1, besidePlaceholder(text, nominal));
+  const nl = lineBreakBefore(text, nominal, WINDOW_OVERLAP);
+  return nl + 1 > previousStart ? nl + 1 : Math.max(previousStart + 1, besidePlaceholder(text, nominal));
 }
 
 /**

@@ -368,7 +368,8 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = 
     // is read up to the last `@` before the host, as long as nothing that ends
     // a URL in a list, a quote or a tag stands in between. The match stops at
     // that `@`: the next URL may follow with no space (minified JSON, a list).
-    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:((?:[^\s:/@]{3,256}|[^\s:/@]{1,256}(?=[@:][^\s:/@"'`<>,;&\\]{1,256}@))(?:[@:][^\s:/@"'`<>,;&\\]{1,256}(?=[@:])){0,8})@(?=[^\s@])/dgi,
+    // Digits before a `?` or a `#` are a port, and the `@` one of the query's.
+    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:(?!\d{1,5}[?#])((?:[^\s:/@]{3,256}|[^\s:/@]{1,256}(?=[@:][^\s:/@"'`<>,;&\\]{1,256}@))(?:[@:][^\s:/@"'`<>,;&\\]{1,256}(?=[@:])){0,8})@(?=[^\s@])/dgi,
     keywords: ["://"],
     allowlists: [],
     post: (secret) => !looksLikePlaceholder(secret),
@@ -412,7 +413,7 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = 
     // (`"password": "Client Secret"` in Airflow's connection-form metadata).
     // The cost is a spaced passphrase, which this rule now leaves to a real
     // password manager — the same trade-off the README already states.
-    post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret) && !alreadyRedacted(secret),
+    post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret),
   },
   // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
   // for (fed one by one to both engines, gitleaks 8.30 missed them all). The
@@ -549,16 +550,47 @@ function withinSixLines(breaks: readonly number[], from: number, to: number): bo
   return groups <= 5;
 }
 
+// Whether the command read from `from` has ended, outside any quote: `; `, `| `,
+// `&& `, `|| `. A backslash may or may not stand for itself (a command in a
+// JSON string), so a quote is closed only when it is under both readings:
+// in doubt the option is still curl's.
+function commandFrom(text: string, from: number): (to: number) => boolean {
+  let at = from;
+  let double = false;
+  let bareDouble = false;
+  let single = false;
+  let ended = false;
+  /** Has it ended by `to`? (Asked with a `to` that only grows: the text is read once.) */
+  return (to) => {
+    for (; at < to && !ended; at++) {
+      const c = text.charCodeAt(at);
+      if (c === 34) {
+        double = !double;
+        if (text.charCodeAt(at - 1) !== 92) bareDouble = !bareDouble;
+      } else if (c === 39) single = !single;
+      else if (!double && !bareDouble && !single && text.charCodeAt(at + 1) === 32)
+        ended = c === 59 || c === 124 || (c === 38 && text.charCodeAt(at - 1) === 38);
+    }
+    return ended;
+  };
+}
+
 function* optionsOf(rule: CompiledRule, command: RegExp, text: string): Generator<{ match: RegExpExecArray; index: number }> {
   let breaks: number[] | undefined;
   let last: { index: number; end: number } | undefined;
   const commands = text.matchAll(command);
   let next = commands.next();
+  let ended: ((to: number) => boolean) | undefined;
   for (const match of text.matchAll(rule.re)) {
     // The last command before the option: the nearest one.
-    for (; !next.done && next.value.index + next.value[0].length <= match.index; next = commands.next())
+    for (; !next.done && next.value.index + next.value[0].length <= match.index; next = commands.next()) {
       last = { index: next.value.index, end: next.value.index + next.value[0].length };
+      ended = undefined;
+    }
     if (last === undefined) continue;
+    // Past the end of that command, it is another one's (`curl …; docker run -u app:group`).
+    ended ??= commandFrom(text, last.end);
+    if (ended(match.index)) continue;
     breaks ??= Array.from(text.matchAll(/[\r\n]/g), (m) => m.index);
     if (withinSixLines(breaks, last.end, match.index)) yield { match: match as RegExpExecArray, index: last.index };
   }
@@ -1125,7 +1157,7 @@ export function scan(text: string, cfg: ScanConfig = {}): Finding[] {
   let lineEnd = lineEndFrom(0);
   let open = false; // whether the current line is being copied
   let copied = 0; // up to where it is
-  const marked = text.includes("SECRETGATE_");
+  let marked: boolean | undefined;
   const isEscape = (i: number): boolean => text.charCodeAt(i) === 37 && NIBBLE[text.charCodeAt(i + 1)]! >= 0 && NIBBLE[text.charCodeAt(i + 2)]! >= 0;
   let runsSeen = 0;
   for (let i = 0; i < text.length; ) {
@@ -1163,7 +1195,7 @@ export function scan(text: string, cfg: ScanConfig = {}): Finding[] {
     // value needs.
     if (units < 8) continue;
     if ((++runsSeen & 0xff) === 0 && performance.now() > deadline) throw new ScanBudgetError(cfg.deadlineMs!);
-    if (marked && alreadyRedacted(text.slice(start, i))) continue;
+    if ((marked ??= text.includes("SECRETGATE_")) && alreadyRedacted(text.slice(start, i))) continue;
     const decoded = decodeRun(text, start, i, pad, seen);
     if (decoded === undefined) {
       // Not from its first character: from what follows an escape, if it starts on one.

@@ -117,6 +117,8 @@ export const UNSCANNED_PROMPT_NOTICE = "[secretgate withheld this part of the pr
 const SHORT_CHARS = 1024;
 const GRACE_MS = 500;
 const SHORT_MS = 50;
+// Such strings that came back unchanged, remembered for one event.
+const CLEAN_MAX = 512;
 
 // One budget for the entire event, including nested MCP strings.
 // No source path is handed to the engine, although a Read names its file: a
@@ -146,7 +148,11 @@ export function eventRedactor(
 ): (text: string) => string {
   const deadline = performance.now() + scanDeadlineMs();
   let grace = GRACE_MS;
+  // The short strings a structured result repeats (a status, a type, a key):
+  // one that came back unchanged is not scanned again.
+  const clean = new Set<string>();
   return (text) => {
+    if (clean.has(text)) return text;
     const t0 = performance.now();
     let left = deadline - t0;
     // Scanned out of the grace pool, past the event's budget: kept from the
@@ -163,6 +169,7 @@ export function eventRedactor(
       if (left <= 0) return notice;
       const r = redactText(text, vault, source, { allowlist, deadlineMs: left });
       if (!late) seen?.(text, r, performance.now() - t0);
+      if (!seen && r.text === text && text.length <= SHORT_CHARS && clean.size < CLEAN_MAX) clean.add(text);
       return r.text;
     } catch (err) {
       if (err instanceof ScanBudgetError) return notice;
