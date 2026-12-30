@@ -83,10 +83,12 @@ export function takePendingCopy(session: string): { masked: string; scopeOnly: b
     fallback = undefined;
   }
   const spare = fallback ? takeAt(fallback) : undefined;
-  return copy ?? spare;
+  // Both: the home could not take the later one, or can again.
+  const last = copy && spare ? (spare.createdAt > copy.createdAt ? spare : copy) : (copy ?? spare);
+  return last && { masked: last.masked, scopeOnly: last.scopeOnly };
 }
 
-function takeAt(path: string): { masked: string; scopeOnly: boolean } | undefined {
+function takeAt(path: string): { masked: string; scopeOnly: boolean; createdAt: number } | undefined {
   try {
     const claimed = path + "." + randomUUID() + ".tmp";
     // Claim before reading: a concurrent save can create a new pending file
@@ -101,7 +103,7 @@ function takeAt(path: string): { masked: string; scopeOnly: boolean } | undefine
     const entry = JSON.parse(raw);
     if (typeof entry?.masked !== "string" || !Number.isFinite(entry.createdAt)) return undefined;
     if (Date.now() - entry.createdAt >= TTL_MS) return undefined;
-    return { masked: entry.masked, scopeOnly: entry.scopeOnly === true };
+    return { masked: entry.masked, scopeOnly: entry.scopeOnly === true, createdAt: entry.createdAt };
   } catch {
     // Missing or unreadable state is not a reason to block an ordinary "go".
     return undefined;

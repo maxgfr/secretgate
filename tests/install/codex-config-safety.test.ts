@@ -161,6 +161,23 @@ describe("uninstall after install gives the original config.toml back, byte for 
   });
 });
 
+describe("both files come back byte for byte", () => {
+  it.each([
+    ['{"hooks":{"Stop":[]},"id":9007199254740993}', '# mine\r\nmodel = "x"'],
+    ['{ "hooks": {} }\r\n', 'model = "x"\n\n\n'],
+    [undefined, '# mine\r\nmodel = "x"'],
+  ])("hooks.json %j, config.toml %j", (hooks, toml) => {
+    if (hooks !== undefined) writeFileSync(hooksPath(), hooks);
+    writeFileSync(configPath(), toml);
+    installCodex({ codexDir: dir, command });
+    if (hooks) expect(readFileSync(hooksPath(), "utf8").includes("9007199254740992")).toBe(false);
+    installCodex({ codexDir: dir, command: "node /elsewhere/.secretgate/bin/secretgate.mjs" });
+    uninstallCodex({ codexDir: dir });
+    if (hooks !== undefined) expect(readFileSync(hooksPath(), "utf8")).toBe(hooks);
+    expect(config()).toBe(toml);
+  });
+});
+
 describe("what cannot be edited safely is left as it is, with a clear error", () => {
   const untouched = (text: string, pattern: RegExp) => {
     writeFileSync(configPath(), text);

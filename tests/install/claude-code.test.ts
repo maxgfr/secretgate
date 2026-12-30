@@ -497,6 +497,41 @@ const LEGACY = [
   "Read(**/credentials.json)",
 ];
 
+describe("settings.json keeps the user's own text", () => {
+  const roundTrips = [
+    '{ "env" : {"X":"\\u0041"}, "hooks":{"Stop":[]} }\r\n',
+    '{\n    "id": 9007199254740993,\n    "permissions": { "allow": ["Bash(ls)", "Read"], "deny": [] },\n    "hooks": {}\n}',
+    '{\r\n\t"a": 1.0,\r\n\t"hooks": {\r\n\t\t"Stop": [ {"hooks": [{"type":"command","command":"/mine.sh"}]} ]\r\n\t}\r\n}\r\n',
+    " { } \n",
+  ];
+  it.each(roundTrips)("install, install again with another program, uninstall: %j", (text) => {
+    writeFileSync(settingsPath, text);
+    installClaudeCode({ settingsPath, command });
+    installClaudeCode({ settingsPath, command: "node /elsewhere/.secretgate/bin/secretgate.mjs", claudeVersion: "2.1.358" });
+    expect(uninstallClaudeCode({ settingsPath }).changed).toBe(true);
+    expect(readFileSync(settingsPath, "utf8")).toBe(text);
+  });
+
+  it("install changes no byte but its own entries, and uninstall keeps what was written since", () => {
+    const own = '    "id": 9007199254740993,\n    "allow": ["\\u0041", "b"]';
+    writeFileSync(settingsPath, `{\n${own}\n}\n`);
+    installClaudeCode({ settingsPath, command });
+    const installed = readFileSync(settingsPath, "utf8");
+    expect(installed.startsWith(`{\n${own},\n    "hooks": {\n        "UserPromptSubmit": [\n`)).toBe(true);
+    writeFileSync(settingsPath, installed.replace('"b"]', '"b",  "c"]'));
+    uninstallClaudeCode({ settingsPath });
+    expect(readFileSync(settingsPath, "utf8")).toBe(`{\n${own.replace('"b"]', '"b",  "c"]')}\n}\n`);
+  });
+
+  it("gives back no text that is not the one it replaced", () => {
+    writeFileSync(settingsPath, '{"a":1, "hooks":{}}');
+    const { backupPath } = installClaudeCode({ settingsPath, command });
+    writeFileSync(backupPath!, '{"a":2}');
+    uninstallClaudeCode({ settingsPath });
+    expect(read()).toEqual({ a: 1 });
+  });
+});
+
 describe("uninstallClaudeCode — leaves nothing behind", () => {
   it("drops a hooks object it emptied", () => {
     writeFileSync(settingsPath, JSON.stringify({ theme: "dark" }));

@@ -1,7 +1,9 @@
-import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { constants, copyFileSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { rewriteFileAtomic } from "../fs-atomic.js";
 import { canonical, covers } from "../paths.js";
+import { restoredText } from "./restore-point.js";
+import { editJsonText, sameJson } from "./source-edit.js";
 
 export class SettingsParseError extends Error {
   constructor(
@@ -61,25 +63,45 @@ export interface EditReport {
   path: string;
   changed: boolean;
   backupPath?: string;
+  /** The file's text before and after (before: undefined when there was no file). */
+  before?: string;
+  after?: string;
 }
 
-/** A copy with every object's keys sorted by code unit: the order Codex
- *  hashes hook identities in, and a key-order-insensitive form to compare. */
-export function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-        .map(([key, child]) => [key, canonicalize(child)]),
-    );
+/** A copy of the file next to it, under a name of its own; returns its path. */
+export function backUp(path: string): string {
+  for (let at = Date.now(); ; at++) {
+    const backup = `${path}.secretgate-backup-${new Date(at).toISOString().replaceAll(/[:.]/g, "-")}`;
+    try {
+      copyFileSync(path, backup, constants.COPYFILE_EXCL);
+      return backup;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
   }
-  return value;
 }
 
-// Key-order-insensitive comparison, so a re-run that rebuilds identical
-// entries in a different property order still counts as "no change".
-const stableStringify = (v: unknown): string => JSON.stringify(canonicalize(v));
+/** The object a settings file's text holds: none (no file, or an empty one) is `{}`. */
+export function parseSettings(path: string, text: string | undefined): Record<string, any> {
+  if (text === undefined || text.trim() === "") return {};
+  let obj: unknown;
+  try {
+    obj = JSON.parse(text);
+  } catch (err) {
+    throw new SettingsParseError(path, err instanceof Error ? err.message : "parse error");
+  }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) throw new SettingsParseError(path, "top level is not an object");
+  return obj as Record<string, any>;
+}
+
+/** The text with `mutate`'s changes in it, and nothing else changed; as it was when there is none. */
+export function mutateSettings(path: string, text: string | undefined, mutate: (obj: Record<string, any>) => void): string | undefined {
+  const obj = parseSettings(path, text);
+  const target = structuredClone(obj);
+  mutate(target);
+  if (sameJson(obj, target)) return text;
+  return text === undefined || text.trim() === "" ? `${JSON.stringify(target, null, 2)}\n` : editJsonText(text, target);
+}
 
 // Idempotent, corruption-safe settings editing shared by all installers:
 // parse (abort loudly on corrupt JSON — never overwrite what we can't read),
@@ -88,48 +110,29 @@ const stableStringify = (v: unknown): string => JSON.stringify(canonicalize(v));
 // bits and writes through a symlink — one that stays inside `within` (the
 // file's own directory when none is given; see assertWithin). `latestBackupOnly`
 // keeps just the newest backup — for files secretgate alone writes, rewritten
-// on every install.
+// on every install. `restore`: the restore point an install recorded, whose
+// text goes back in place of the edited one when nobody changed the file since.
 export function editJsonFile(
   path: string,
   mutate: (obj: Record<string, any>) => void,
-  opts: { latestBackupOnly?: boolean; within?: string[]; dryRun?: boolean } = {},
+  opts: { latestBackupOnly?: boolean; within?: string[]; dryRun?: boolean; restore?: unknown } = {},
 ): EditReport {
   assertWithin(path, opts.within ?? [dirname(path)]);
-  let original: string | undefined;
-  let obj: Record<string, any> = {};
-  if (existsSync(path)) {
-    original = readFileSync(path, "utf8");
-    if (original.trim() !== "") {
-      try {
-        obj = JSON.parse(original);
-      } catch (err) {
-        throw new SettingsParseError(path, err instanceof Error ? err.message : "parse error");
-      }
-      if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
-        throw new SettingsParseError(path, "top level is not an object");
-      }
-    }
-  }
-
-  const mutated = structuredClone(obj);
-  mutate(mutated);
-  const next = `${JSON.stringify(mutated, null, 2)}\n`;
-  if (stableStringify(obj) === stableStringify(mutated)) {
-    return { path, changed: false };
-  }
+  const before = existsSync(path) ? readFileSync(path, "utf8") : undefined;
+  const edited = mutateSettings(path, before, mutate);
+  const after = (before === undefined ? undefined : restoredText(path, before, opts.restore)) ?? edited;
+  if (after === undefined || after === before) return { path, changed: false, before, after };
   // Every check made, nothing written.
-  if (opts.dryRun) return { path, changed: true };
+  if (opts.dryRun) return { path, changed: true, before, after };
 
   let backupPath: string | undefined;
-  if (original !== undefined) {
-    const stamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
-    backupPath = `${path}.secretgate-backup-${stamp}`;
+  if (before !== undefined) {
     if (opts.latestBackupOnly) {
       const prefix = `${basename(path)}.secretgate-backup-`;
       for (const f of readdirSync(dirname(path))) if (f.startsWith(prefix)) rmSync(join(dirname(path), f), { force: true });
     }
-    copyFileSync(path, backupPath);
+    backupPath = backUp(path);
   }
-  rewriteFileAtomic(path, next);
-  return { path, changed: true, backupPath };
+  rewriteFileAtomic(path, after);
+  return { path, changed: true, backupPath, before, after };
 }

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
-import { StringDecoder } from "node:string_decoder";
+import { byteDecoder, encodeBytes } from "../bytes.js";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
@@ -18,8 +18,13 @@ import { createWindowMasker } from "./windows.js";
 
 const SHUTDOWN_MS = 2000;
 // Ctrl-Z, as a terminal sends it: plain, or in the two extended key formats.
-const CTRL_Z = new Set(["\x1a", "\x1b[122;5u", "\x1b[27;5;122~"]);
-const WAKE_MS = 300;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: keys are made of control characters.
+const CTRL_Z = /\x1a|\x1b\[122;5u|\x1b\[27;5;122~/;
+const CTRL_Z_LENGTH = 11;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: so are the marks around a paste.
+const PASTED = /\x1b\[200~[\s\S]*?(?:\x1b\[201~|$)/g;
+// An agent may take a while to stop after the key; waking one that runs does nothing.
+const WAKE_MS = [300, 1000, 2500, 5000];
 // Time a window the rules could not cover in one pass gets, scanned in smaller windows.
 const WINDOWED_DEADLINE_MS = 20_000;
 
@@ -102,7 +107,7 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
     });
     if (typeof input === "string") {
       child.stdin?.on("error", () => {});
-      child.stdin?.end(input);
+      child.stdin?.end(encodeBytes(input));
     } else if (input !== undefined) {
       const stdin = child.stdin;
       stdin?.on("error", () => {});
@@ -110,7 +115,7 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
         try {
           for await (const chunk of input.chunks) {
             if (!stdin || stdin.destroyed) break;
-            if (!stdin.write(chunk)) await new Promise((r) => stdin.once("drain", r).once("close", r));
+            if (!stdin.write(encodeBytes(chunk))) await new Promise((r) => stdin.once("drain", r).once("close", r));
           }
         } catch {
           // A read error ends it: what came is forwarded.
@@ -208,7 +213,7 @@ async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text
   try {
     if (io.stdin) out.push(masker.push(await io.stdin()));
     else {
-      const decoder = new StringDecoder("utf8");
+      const decoder = byteDecoder();
       const reader = process.stdin[Symbol.asyncIterator]();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const first = reader.next();
@@ -229,7 +234,7 @@ function lateInput(
   first: Promise<IteratorResult<unknown>>,
   reader: AsyncIterator<unknown>,
   masker: ReturnType<typeof createWindowMasker>,
-  decoder: StringDecoder,
+  decoder: ReturnType<typeof byteDecoder>,
 ): LateInput {
   async function* chunks(): AsyncGenerator<string> {
     try {
@@ -304,7 +309,8 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
   }
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   let pasteTimer: ReturnType<typeof setTimeout> | undefined;
-  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  let wakeTimers: Array<ReturnType<typeof setTimeout>> = [];
+  let lastKeys = "";
   const schedulePasteTimeout = () => {
     if (filter.inPaste) {
       pasteTimer = setTimeout(
@@ -330,9 +336,13 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
       // An agent that suspends itself on Ctrl-Z hands the terminal back and
       // waits for `fg`, and no shell stands above it here to run one: it is
       // woken up at once, rather than left frozen.
-      if (CTRL_Z.has(out)) {
-        clearTimeout(wakeTimer);
-        wakeTimer = setTimeout(() => guard(() => proc.kill("SIGCONT")), WAKE_MS);
+      // (The key may come with others, or cut in two.)
+      const keys = lastKeys + out.replace(PASTED, "");
+      const suspends = CTRL_Z.test(keys);
+      lastKeys = suspends ? "" : keys.slice(1 - CTRL_Z_LENGTH);
+      if (suspends) {
+        for (const t of wakeTimers) clearTimeout(t);
+        wakeTimers = WAKE_MS.map((ms) => setTimeout(() => guard(() => proc.kill("SIGCONT")), ms));
       }
       if (filter.releaseDelay !== undefined) {
         releaseTimer = setTimeout(
@@ -392,7 +402,7 @@ async function runPty(argv: string[], cwd: string, env: NodeJS.ProcessEnv, redac
     clearTimeout(shutdown);
     clearTimeout(releaseTimer);
     clearTimeout(pasteTimer);
-    clearTimeout(wakeTimer);
+    for (const t of wakeTimers) clearTimeout(t);
     try {
       watcher.stop();
     } catch {

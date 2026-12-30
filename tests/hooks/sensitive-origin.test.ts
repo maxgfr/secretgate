@@ -195,3 +195,41 @@ describe("what is not a sensitive file's", () => {
     expect(await shell("cat notes.txt", `it is ${VALUES[1]![2]} now\n`)).not.toContain(VALUES[1]![2]);
   });
 });
+
+describe("what a sensitive file holds beside its secrets", () => {
+  const lines = { APP_VERSION: "1.2.3-beta.1+build.284", ENTRYPOINT: "src/v2/main.ts", CONFIG: "apps/web2/next.config.mjs" };
+
+  it("stays readable elsewhere: a version, a file of the project", async () => {
+    const text = Object.entries(lines).map(([key, value]) => `${key}=${value}\n`);
+    expect(await shell("cat .env", text.join(""))).not.toContain("main.ts");
+    for (const value of Object.values(lines)) expect(await shell("npm start", `    at main (${value}:42:13)\n`), value).toContain(value);
+  });
+
+  it("not a password that has a slash and a dot in it", async () => {
+    const password = ["kT9x/", "Qz4mW8rL.", "ts"].join("");
+    await shell("cat .env", `PASS=${password}\n`);
+    expect(await shell("npm start", `using ${password}\n`)).not.toContain(password);
+  });
+});
+
+describe("a file named after a sensitive one", () => {
+  const read = async (name: string, text: string): Promise<string> => {
+    writeFileSync(join(proj, name), text);
+    const call = { tool_name: "Read", tool_use_id: `so${calls++}`, tool_input: { file_path: join(proj, name) } };
+    await handleClaudeCode("pre-tool-use", ev({ hook_event_name: "PreToolUse", ...call }));
+    const file = { filePath: join(proj, name), content: text, numLines: 1, startLine: 1, totalLines: 1 };
+    return (await handleClaudeCode("post-tool-use", ev({ hook_event_name: "PostToolUse", ...call, tool_response: { type: "text", file } }))).stdout;
+  };
+
+  it("is ordinary when it is a template, a document or source code", async () => {
+    for (const name of [".env.local.example", ".env.production.sample", ".env.development.template", ".env.test.dist"])
+      expect(await read(name, "PORT=8080\n"), name).not.toContain("SECRETGATE_");
+    for (const name of ["id_rsa.md", "id_ed25519.test.ts", "id_ecdsa_helpers.py"])
+      expect(await read(name, "export const algorithm = parse(name)\n"), name).not.toContain("SECRETGATE_");
+  });
+
+  it("is masked otherwise", async () => {
+    for (const name of [".env.local", ".env.example.local", ".env.sample.bak", "id_rsa", "id_rsa.bak", "id_ed25519_work", "id_rsa.old"])
+      expect(await read(name, "PORT=8080\n"), name).toContain("SECRETGATE_");
+  });
+});

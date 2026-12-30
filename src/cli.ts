@@ -15,6 +15,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { byteDecoder } from "./bytes.js";
 import { loadConfig, projectConfigFiles, readJsonFile, type SecretgateConfig, setTrust } from "./config.js";
 import { describeScope, pathOutOfScope } from "./scope.js";
 import {
@@ -108,7 +109,7 @@ import {
   trustedPackageVersion,
 } from "./self.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
-import { Vault, type VaultListing, defaultVaultHome } from "./vault/vault.js";
+import { HOOK_LOCK_WAIT_MS, Vault, type VaultListing, defaultVaultHome, setLockPatience } from "./vault/vault.js";
 import { VERSION } from "./version.js";
 
 export interface Io {
@@ -452,7 +453,13 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
 }
 
 async function cmdPipe(_args: string[], io: Io): Promise<number> {
-  const text = await readIoStdin(io);
+  let text = "";
+  if (io.stdin) text = await io.stdin();
+  else {
+    const decoder = byteDecoder();
+    for await (const chunk of process.stdin) text += decoder.write(chunk);
+    text += decoder.end();
+  }
   const cfg = loadConfig(process.cwd());
   const vault = new Vault();
   let r: ReturnType<typeof redactText>;
@@ -838,6 +845,7 @@ async function cmdHook(args: string[], io: Io): Promise<number> {
     io.stderr("hook: usage: secretgate hook <agent> <event>\n");
     return 2;
   }
+  setLockPatience(HOOK_LOCK_WAIT_MS);
   let raw: string;
   try {
     const read = await readIoStdinCapped(io, HARD_READ_CAP);

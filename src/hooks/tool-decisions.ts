@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
 import { canonical, expandHome } from "../paths.js";
@@ -55,7 +55,16 @@ function prune(dir: string): void {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     try {
-      if (now - statSync(path).mtimeMs > (name.startsWith(TOLD) ? TOLD_MAX_AGE_MS : MAX_AGE_MS)) rmSync(path, { force: true });
+      const old = (p: string): boolean => now - statSync(p).mtimeMs > (name.startsWith(TOLD) ? TOLD_MAX_AGE_MS : MAX_AGE_MS);
+      if (!old(path)) continue;
+      // Looked at again once it is out of the way: the same call may have been recorded anew in between.
+      const claimed = `${path}.${randomUUID()}.tmp`;
+      renameSync(path, claimed);
+      try {
+        if (!old(claimed)) linkSync(claimed, path);
+      } finally {
+        rmSync(claimed, { force: true });
+      }
     } catch {
       // Taken by its PostToolUse meanwhile.
     }

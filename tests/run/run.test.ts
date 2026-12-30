@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -566,4 +566,38 @@ it.skipIf(!BUN || !PYTHON || process.platform === "win32")(
     expect(r.status).toBe(0);
   },
   40_000,
+);
+
+// Stops itself for real, some time after the key, which may come with others or in two parts.
+const STOPS = `let keys = "", stopped = false; process.stdin.setRawMode(true);
+process.stdin.on("data", (b) => { keys += b; if (!/\\x1a|\\x1b\\[122;5u/.test(keys)) return; keys = "";
+  setTimeout(() => { stopped = true; process.stdout.write("STOPPED "); process.kill(process.pid, "SIGSTOP"); }, Number(process.argv[1])); });
+process.on("SIGCONT", () => { if (stopped) { process.stdout.write("AWAKE"); process.exit(0); } }); process.stdout.write("READY "); setTimeout(() => process.exit(3), 15000);`;
+const PRESS_KEYS = PRESS_CTRL_Z.replace("import os, pty, sys", "import os, pty, sys, time\nkeys = sys.argv.pop(1).split(',')").replace(
+  'os.write(fd, b"\\x1a")',
+  "[(os.write(fd, bytes.fromhex(k)), time.sleep(0.04)) for k in keys]",
+);
+
+it.skipIf(!BUN || !PYTHON || process.platform === "win32")(
+  "wakes it up whatever comes with the key, and however long it takes to stop",
+  async () => {
+    const hex = (s: string) => Buffer.from(s).toString("hex");
+    const cases: Array<[keys: string[], delay: number]> = [
+      [["x\x1a"], 0],
+      [["\x1b[12", "2;5u"], 0],
+      [["\x1a"], 450],
+    ];
+    const results = await Promise.all(
+      cases.map(
+        ([keys, delay], i) =>
+          new Promise<string>((resolve) => {
+            const argv = ["-c", PRESS_KEYS, keys.map(hex).join(","), BUN!, "src/main.ts", "run", "--", process.execPath, "-e", STOPS, String(delay)];
+            const env = { ...process.env, SECRETGATE_HOME: join(home, `keys-${i}`), SECRETGATE_DISABLE: "0" };
+            execFile(PYTHON!, argv, { env, timeout: 30_000 }, (_err, stdout, stderr) => resolve(stdout + stderr));
+          }),
+      ),
+    );
+    for (const [i, out] of results.entries()) expect(out, JSON.stringify(cases[i])).toMatch(/READY.*STOPPED.*AWAKE/s);
+  },
+  60_000,
 );

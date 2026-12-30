@@ -1,10 +1,7 @@
-import { type Dirent, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { expandBraces as expandBraceText } from "./engine/allowlist.js";
 import { exists, expandHome, globStaticDir, inTime, isContentCommand, isDirectory, listing, repositoryRoot, TREE_LIMIT, withPathCache } from "./paths.js";
-
-export { expandHome } from "./paths.js";
 
 // Best-effort static analysis of a shell command: which paths does it read,
 // write, list or search, and which parts cannot be known without running it.
@@ -106,6 +103,8 @@ export interface PathRef {
   fromOption?: boolean;
   /** A recursive read of this directory prints file content: how it walks. */
   walk?: WalkSpec;
+  /** Searched by a command that prints names or counts only (`grep -l`). */
+  namesOnly?: boolean;
   /** `ln`/`mv`/`cp` source: the second name the command gives it. */
   aliasTo?: string;
   /** The top-level list element (a pipeline, a subshell and its redirects)
@@ -375,7 +374,9 @@ function tokenize(command: string, opts: TokenizeOptions): ParseState {
     }
     cur = fresh();
   };
-  const positional = (name: string): string | undefined => (opts.positional && /^\d+$/.test(name) ? (opts.positional[Number(name)] ?? "") : undefined);
+  /** Are the inline script's arguments known, and is `name` the number of one? */
+  const numbered = (name: string): boolean => opts.positional !== undefined && /^\d+$/.test(name);
+  const positional = (name: string): string | undefined => (numbered(name) ? (opts.positional![Number(name)] ?? "") : undefined);
   const expandVar = (name: string): string => {
     if (name === "HOME") return homedir();
     if (name === "PWD" && opts.cwd !== undefined) return opts.cwd;
@@ -390,6 +391,13 @@ function tokenize(command: string, opts: TokenizeOptions): ParseState {
   const expandParameter = (body: string): string => {
     if (/^\w+$/.test(body)) return expandVar(body);
     const m = /^(\w+)(:?[-=+])([\s\S]*)$/.exec(body);
+    if (m && numbered(m[1]!)) {
+      const given = opts.positional![Number(m[1])];
+      // With a `:`, an empty argument counts for none.
+      const set = given !== undefined && (given !== "" || !m[2]!.startsWith(":"));
+      // The word after the operator runs for a `+` with an argument, for a `-` without one.
+      if (m[2]!.endsWith("+") ? !set : set && !given.includes(DYN)) return m[2]!.endsWith("+") ? "" : given!;
+    }
     const value = m && m[2] !== "+" && m[2] !== ":+" ? (m[1] === "HOME" ? homedir() : positional(m[1]!)) : undefined;
     // A value that is known leaves its default unused: nothing in it runs.
     if (value && !value.includes(DYN)) return value;
@@ -809,6 +817,8 @@ function parseArgs(words: ShellWord[], start: number, spec: OptionSpec = {}): Pa
       const flag = `-${t[k]}`;
       if (!valued.has(flag)) continue;
       const rest = t.slice(k + 1);
+      // What follows is this option's value, not more options (`-en1`).
+      res.flags[res.flags.length - 1] = t.slice(0, k + 1);
       if (rest !== "") res.values.push({ flag, word: { ...w, text: rest, flagValue: true } });
       else if (j + 1 < words.length) res.values.push({ flag, word: { ...words[++j]!, flagValue: true } });
       break;
@@ -1366,6 +1376,7 @@ interface Push {
   truncate?: boolean;
   fromOption?: boolean;
   walk?: WalkSpec;
+  namesOnly?: boolean;
   aliasTo?: (path: string) => string | undefined;
 }
 
@@ -1409,6 +1420,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
         ...(opts.truncate ? { truncate: true } : {}),
         ...(opts.fromOption || w.flagValue ? { fromOption: true } : {}),
         ...(opts.walk ? { walk: opts.walk } : {}),
+        ...(opts.namesOnly ? { namesOnly: true } : {}),
       };
       for (const cwd of from) {
         for (const r of resolveWord(w, cwd, out)) {
@@ -1510,8 +1522,8 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   // unknown `--x=value` options, which may.
   const known = new Set(spec.valued ?? []);
   const paths = new Set(spec.paths ?? []);
-  const namesOnly = LIST_ARGS.has(cmd) || WRITE_ARGS.has(cmd);
-  for (const { flag, word } of parsed.values) if (paths.has(flag) || (!known.has(flag) && !namesOnly)) push(word, "read", { fromOption: true });
+  const printsNames = LIST_ARGS.has(cmd) || WRITE_ARGS.has(cmd);
+  for (const { flag, word } of parsed.values) if (paths.has(flag) || (!known.has(flag) && !printsNames)) push(word, "read", { fromOption: true });
 
   if (cmd === "xargs") {
     // The command it runs: its fixed arguments are known, those it takes from
@@ -1532,7 +1544,8 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   }
 
   // Searchers: the first positional of grep/rg/ag/ack is the pattern.
-  const searcher = /^(?:(?:z|bz|xz|zstd)?grep|z?[ef]grep|rg|ag|ack)$/.test(cmd);
+  const searcher = SEARCHER.test(cmd);
+  const namesOnly = searcher && printsNoContent(cmd, flags);
   const patternGiven = parsed.values.some((v) => /^(?:-e|--regexp|-f|--file)$/.test(v.flag)) || (cmd === "rg" && flags.includes("--files"));
   const targets = searcher && !patternGiven ? pos.slice(1) : pos;
   const recursive =
@@ -1563,7 +1576,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
         else out.unknownCwd = true;
       }
     }
-    for (const w of targets) pushHere(w, "search", { force: cmd !== "tar" && cmd !== "zip", walk });
+    for (const w of targets) pushHere(w, "search", { force: cmd !== "tar" && cmd !== "zip", walk, namesOnly });
     return undefined;
   }
 
@@ -1590,6 +1603,11 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     const inPlace = flags.some((f) => /^-[a-zA-Z]*[iI]/.test(f) || f.startsWith("--in-place"));
     const scriptGiven = parsed.values.some((v) => /^(?:-e|--expression|-f|--file)$/.test(v.flag));
     for (const w of scriptGiven ? targets : targets.slice(1)) push(w, inPlace ? "write" : "read");
+    return undefined;
+  }
+  // Whether two files differ, and where: nothing of what they hold.
+  if ((cmd === "diff" && hasFlag(flags, ["q"], ["--brief"])) || (cmd === "cmp" && !hasFlag(flags, ["l", "b"], ["--verbose", "--print-bytes"]))) {
+    for (const w of targets) push(w, "list");
     return undefined;
   }
   // Where they write (`-o FILE`); what `shuf -e` shuffles is its arguments themselves.
@@ -1621,8 +1639,18 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
       if (m && !m[1]!.includes(DYN)) push({ ...w, text: m[1]! }, "read", { force: true });
     }
   }
-  for (const w of targets) push(w, "read");
+  for (const w of targets) push(w, "read", { namesOnly });
   return undefined;
+}
+
+const SEARCHER = /^(?:(?:z|bz|xz|zstd)?grep|z?[ef]grep|rg|ag|ack)$/;
+
+// Does a searcher print names or counts only, or nothing (`grep -l`, `rg --files`, `xzgrep -c`)?
+function printsNoContent(cmd: string, flags: string[]): boolean {
+  if (cmd === "rg")
+    return hasFlag(flags, ["l", "c", "q"], ["--files", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--quiet"]);
+  if (cmd === "ag" || cmd === "ack") return hasFlag(flags, ["l", "L", "c", "g", "f"], ["--files-with-matches", "--files-without-matches", "--count"]);
+  return hasFlag(flags, ["l", "L", "c", "q"], ["--files-with-matches", "--files-without-match", "--count", "--quiet", "--silent"]);
 }
 
 // How a recursive command walks what it prints, or undefined when it prints
@@ -1631,16 +1659,16 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs, cwd: stri
   const base: WalkSpec = { hidden: true, ignore: false, include: [], exclude: [], excludeDir: [] };
   const texts = (...f: string[]): string[] => optionValues(parsed, ...f).map((w) => w.text);
   if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
-    if (hasFlag(flags, ["l", "L", "c", "q"], ["--files-with-matches", "--files-without-match", "--count", "--quiet", "--silent"])) return undefined;
+    if (printsNoContent(cmd, flags)) return undefined;
     return { ...base, include: texts("--include"), exclude: texts("--exclude"), excludeDir: texts("--exclude-dir") };
   }
   if (cmd === "rg") {
-    if (hasFlag(flags, ["l", "c", "q"], ["--files", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--quiet"]))
-      return undefined;
+    if (printsNoContent(cmd, flags)) return undefined;
     const u = flags.reduce((n, f) => n + (/^-[A-Za-z]*u/.test(f) ? (f.match(/u/g) ?? []).length : 0), 0);
     // ripgrep reads its filters from where it runs, whatever it searches, the `--iglob` ones last.
+    const nocase = flags.lastIndexOf("--glob-case-insensitive") > flags.lastIndexOf("--no-glob-case-insensitive");
     const globs = [
-      ...texts("-g", "--glob").map((glob) => ({ glob, base: cwd ?? "/", ...(flags.includes("--glob-case-insensitive") ? { nocase: true } : {}) })),
+      ...texts("-g", "--glob").map((glob) => ({ glob, base: cwd ?? "/", ...(nocase ? { nocase } : {}) })),
       ...texts("--iglob").map((glob) => ({ glob, base: cwd ?? "/", nocase: true })),
     ];
     return {
@@ -1651,7 +1679,7 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs, cwd: stri
     };
   }
   if (cmd === "ag" || cmd === "ack") {
-    if (hasFlag(flags, ["l", "L", "c", "g", "f"], ["--files-with-matches", "--files-without-matches", "--count"])) return undefined;
+    if (printsNoContent(cmd, flags)) return undefined;
     const unrestricted = hasFlag(flags, ["u"], ["--unrestricted"]);
     return { ...base, hidden: unrestricted || flags.includes("--hidden"), ignore: !unrestricted && !hasFlag(flags, ["U"], ["--skip-vcs-ignores"]) };
   }
@@ -1664,21 +1692,30 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs, cwd: stri
 // copies the files found: one that is given a name (`cat "$1"`, `sed … < {}`),
 // not one that only filters names (`echo "$1" | sed …`). `inDir`: it runs in
 // each file's directory, where any name may be the file's.
+const FOUND = "/secretgate-found-file";
+// Commands whose first words are a pattern or a program: only what the analysis says they read counts.
+const patternFirst = (name: string): boolean => SEARCHER.test(name) || /^(?:sed|g?awk)$/.test(name);
 function shellReads(words: readonly ShellWord[], inDir: boolean): boolean {
   const at = words.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w.text));
   const script = words[at + 1]?.text;
   if (at === -1 || script === undefined) return false;
-  const found = (text: string): boolean => text.includes(DYN) || text.includes("{}");
-  // $0, $1, …: the names, where `{}` stands.
-  const analysis = analyzeShell(script, { cwd: "/", positional: words.slice(at + 2).map((w) => w.text.replaceAll("{}", DYN)) });
-  if (analysis.dynamic.includes(COMPUTED_INPUT) || analysis.refs.some((r) => r.redirect && r.kind === "read" && found(r.raw))) return true;
+  const found = (text: string): boolean => text.includes(DYN) || text.includes(FOUND);
+  // A name stands for the files found: $0, $1, … where `{}` stands, and `{}` in the script itself.
+  const named = (text: string): string => text.replaceAll("{}", FOUND);
+  const analysis = analyzeShell(named(script), { cwd: "/", positional: words.slice(at + 2).map((w) => named(w.text)) });
+  const reads = analysis.refs.filter((r) => (r.kind === "read" || (r.kind === "search" && r.walk !== undefined)) && !r.namesOnly && (inDir || found(r.raw)));
+  if (analysis.dynamic.includes(COMPUTED_INPUT) || reads.some((r) => r.redirect || r.command === "xargs")) return true;
   return analysis.commands.some((argv) => {
     const { index, script: inner } = unwrap(argv.map((text) => ({ text, glob: false, brace: false })));
     if (inner !== undefined) return true;
     if (argv[index] === undefined) return false;
     const name = commandName(argv[index]);
-    if (name === "xargs" || name === "parallel") return true;
-    return isContentCommand(name) && !NON_PATH_ARGS.has(name) && (inDir || argv.slice(index + 1).some(found));
+    // (What xargs runs is a command of its own here, given a name that is not known.)
+    if (name === "parallel") return true;
+    if (!isContentCommand(name) || NON_PATH_ARGS.has(name)) return false;
+    const args = argv.slice(index + 1);
+    if (patternFirst(name)) return args.some((a) => a.includes(DYN)) || reads.some((r) => r.command === name);
+    return args.some((a) => found(a) || (inDir && !a.startsWith("-")));
   });
 }
 
@@ -1725,7 +1762,9 @@ function analyzeFind(
       // plain `mv` (a `.env` moved to `dist/` is still a `.env`).
       if (
         script !== undefined ||
-        (isContentCommand(exec) && !NON_PATH_ARGS.has(exec)) ||
+        (isContentCommand(exec) &&
+          !NON_PATH_ARGS.has(exec) &&
+          !(SEARCHER.test(exec) && printsNoContent(exec, parseArgs(argv, index + 1, COMMAND_SPECS[exec]).flags))) ||
         (SHELLS.test(exec) && shellReads(words.slice(start, j), t === "-execdir" || t === "-okdir"))
       )
         readsContent = true;
@@ -1941,9 +1980,16 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
   }
   const sub = words[j]?.text ?? "";
   const command = `git ${sub}`;
-  const parsed = parseArgs(words, j + 1, {
-    valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"],
-  });
+  // (`git grep -n PATTERN` numbers the lines, as grep does: no value.)
+  const parsed = parseArgs(
+    words,
+    j + 1,
+    sub === "grep"
+      ? GIT_GREP
+      : {
+          valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"],
+        },
+  );
   const { pos, dashAt, flags } = parsed;
   const push = (w: ShellWord, kind: PathRefKind, from: Cwds, force = false, walk?: WalkSpec): void => {
     for (const cwd of from)
@@ -1997,7 +2043,9 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
   const candidates =
     dashAt !== -1
       ? pos.slice(dashAt)
-      : (sub === "grep" ? pos.slice(1) : pos).filter((w) => here.some((cwd) => exists(resolve(cwd ?? "/", expandHome(w.text)))));
+      : (sub === "grep" && !parsed.values.some((v) => v.flag === "-e" || v.flag === "-f") ? pos.slice(1) : pos).filter((w) =>
+          here.some((cwd) => exists(resolve(cwd ?? "/", expandHome(w.text)))),
+        );
   const pathspecs = candidates.filter((w) => !w.text.includes(DYN));
   // What it prints comes from the tracked files below a directory: walked
   // like `rg` (dot files too, what a .gitignore leaves out skipped).
@@ -2010,6 +2058,10 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
   }
   for (const w of pathspecs) push(w, "search", here, true, GIT_WALK);
 }
+
+const GIT_GREP: OptionSpec = {
+  valued: ["-e", "-f", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "--max-depth", "--threads"],
+};
 
 const GIT_WALK: WalkSpec = { hidden: true, ignore: true, include: [], exclude: [], excludeDir: [] };
 

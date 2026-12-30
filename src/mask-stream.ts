@@ -1,6 +1,7 @@
 import { closeSync, constants, lstatSync, openSync, readSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { byteDecoder, encodeBytes } from "./bytes.js";
 import { loadConfig } from "./config.js";
 import { namesCredential } from "./credential-names.js";
 import type { UserAllowlist } from "./engine/allowlist.js";
@@ -542,27 +543,39 @@ const sleepMs = (ms: number): void => {
 
 // Synchronous, whole writes: the shell is told the output is out only once it
 // is. A non-blocking descriptor that is full is waited on; one whose reader is
-// gone (EPIPE) drops the rest instead of crashing.
-function fdWriter(fd: number): (text: string) => void {
+// gone (EPIPE) drops the rest instead of crashing. Any other failure (a disk
+// full) drops it too, and `onError` hears of it: output is missing.
+function fdWriter(fd: number, onError: (code: string) => void): (text: string) => void {
   let broken = false;
   return (text) => {
     if (broken || text.length === 0) return;
-    const buf = Buffer.from(text, "utf8");
+    const encoded = encodeBytes(text);
+    const buf = typeof encoded === "string" ? Buffer.from(encoded, "utf8") : encoded;
     let at = 0;
     while (at < buf.length) {
       try {
         at += writeSync(fd, buf, at, buf.length - at);
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "EAGAIN") {
+        const { code = "unknown error" } = err as NodeJS.ErrnoException;
+        if (code === "EAGAIN") {
           sleepMs(2);
           continue;
         }
         broken = true;
+        if (code !== "EPIPE") onError(code);
         return;
       }
     }
   };
 }
+
+interface Decoder {
+  write: (chunk: Buffer) => string;
+  end: () => string;
+}
+// A byte that is not UTF-8 comes out as it went in. Sensitive mode reads it as
+// U+FFFD instead: a part that is mostly such bytes is withheld (isBinaryText).
+const decoderFor = (mode: MaskMode): Decoder => (mode === "sensitive" ? new StringDecoder("utf8") : byteDecoder());
 
 interface Pump {
   masker: StreamMasker;
@@ -602,17 +615,19 @@ function feeder(masker: StreamMasker, onEnd: () => void): Pump {
   return state;
 }
 
-function pump(stream: NodeJS.ReadableStream, masker: StreamMasker, onEnd: () => void): Pump {
+function pump(stream: NodeJS.ReadableStream, masker: StreamMasker, decoder: Decoder, onEnd: () => void): void {
   const state = feeder(masker, onEnd);
-  stream.setEncoding("utf8");
-  stream.on("data", state.data);
-  stream.on("end", state.end);
-  stream.on("close", state.end);
-  stream.on("error", state.end);
-  return state;
+  const end = (): void => {
+    if (!state.ended) state.data(decoder.end());
+    state.end();
+  };
+  stream.on("data", (chunk: Buffer) => state.data(decoder.write(chunk)));
+  stream.on("end", end);
+  stream.on("close", end);
+  stream.on("error", end);
 }
 
-function maskerFor(mode: MaskMode, fd: number, source: string, values: readonly string[] = []): StreamMasker {
+function maskerFor(mode: MaskMode, fd: number, source: string, values: readonly string[], onError: (code: string) => void): StreamMasker {
   let allowlist: UserAllowlist | undefined;
   try {
     allowlist = loadConfig(process.cwd()).allowlist;
@@ -626,7 +641,7 @@ function maskerFor(mode: MaskMode, fd: number, source: string, values: readonly 
     allowlist,
     source,
     mode,
-    write: fdWriter(fd),
+    write: fdWriter(fd, onError),
   });
 }
 
@@ -659,12 +674,21 @@ export async function cmdMaskStream(args: string[], io: { stderr: (s: string) =>
     io.stderr("usage: secretgate mask-stream [--sensitive | --withhold] [--values PLACEHOLDERS] [--wrap DIR]\n");
     return 2;
   }
+  let lost = false;
+  const onError =
+    (fd: number) =>
+    (code: string): void => {
+      lost = true;
+      // Not on the descriptor that just failed.
+      if (fd !== 2) io.stderr(`secretgate mask-stream: the output could not be written (${code}): the rest of it is lost\n`);
+    };
   if (parsed.wrap === undefined) {
-    const masker = maskerFor(parsed.mode, 1, "mask-stream", parsed.values);
-    await new Promise<void>((resolve) => pump(process.stdin, masker, resolve));
-    return 0;
+    const masker = maskerFor(parsed.mode, 1, "mask-stream", parsed.values, onError(1));
+    await new Promise<void>((resolve) => pump(process.stdin, masker, decoderFor(parsed.mode), resolve));
+    return lost ? 1 : 0;
   }
-  return wrapSide(parsed.wrap, parsed.mode, parsed.values);
+  const code = await wrapSide(parsed.wrap, parsed.mode, parsed.values, onError);
+  return lost ? 1 : code;
 }
 
 // The wrapper's own directory only (`secretgate-mask.XXXXXX`, macOS's `mktemp
@@ -682,7 +706,7 @@ function removeWrapDir(dir: string): void {
   }
 }
 
-async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]): Promise<number> {
+async function wrapSide(dir: string, mode: MaskMode, values: readonly string[], onError: (fd: number) => (code: string) => void): Promise<number> {
   let ack: number | undefined;
   const say = (word: string): void => {
     if (ack === undefined) return;
@@ -709,7 +733,7 @@ async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]):
   const fifos: PolledFifo[] = [];
   const polled = (name: string, masker: StreamMasker, onEnd: () => void): Pump => {
     const state = feeder(masker, onEnd);
-    fifos.push(pollFifo(openSync(join(dir, name), constants.O_RDONLY | constants.O_NONBLOCK), state.data, state.end));
+    fifos.push(pollFifo(openSync(join(dir, name), constants.O_RDONLY | constants.O_NONBLOCK), decoderFor(mode), state.data, state.end));
     return state;
   };
   let control: number;
@@ -718,7 +742,8 @@ async function wrapSide(dir: string, mode: MaskMode, values: readonly string[]):
     const onEnd = (): void => {
       if (streams.length === 2 && streams.every((s) => s.ended)) finished();
     };
-    streams = [polled("o", maskerFor(mode, 1, "claude-code:bash", values), onEnd), polled("e", maskerFor(mode, 2, "claude-code:bash", values), onEnd)];
+    const masked = (name: string, fd: number): Pump => polled(name, maskerFor(mode, fd, "claude-code:bash", values, onError(fd)), onEnd);
+    streams = [masked("o", 1), masked("e", 2)];
     control = openSync(join(dir, "c"), constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     say("fail");
@@ -798,8 +823,7 @@ interface PolledFifo {
 
 // A FIFO opened non-blocking, read until it would block, then polled again
 // (sooner while data flows); what it reads goes to `onData` at once, as text.
-function pollFifo(fd: number, onData: (text: string) => void, onEnd: () => void): PolledFifo {
-  const decoder = new StringDecoder("utf8");
+function pollFifo(fd: number, decoder: Decoder, onData: (text: string) => void, onEnd: () => void): PolledFifo {
   const buf = Buffer.alloc(64 * 1024);
   let ended = false;
   let got = false;

@@ -1,7 +1,7 @@
 import { type Dirent, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isAllowedPath, pathMatchesGlob, type UserAllowlist } from "./engine/allowlist.js";
+import { isAllowedPath, globMatcher, pathMatchesGlob, type UserAllowlist } from "./engine/allowlist.js";
 import { aliasOf, isGitContentCommand, type ShellAnalysis, type WalkSpec } from "./shell-paths.js";
 import { defaultVaultHome } from "./vault/vault.js";
 
@@ -85,7 +85,13 @@ const FIXTURE_DIRS = new Set([
 ]);
 
 // Template/sample files exist to be read — never sensitive.
-const EXEMPT_GLOBS = ["**/.env.example", "**/.env.sample", "**/.env.template", "**/.env.dist", "**/.env.defaults", "**/*.pub"];
+const EXEMPT_GLOBS = [
+  "**/.env.{example,sample,template,dist,defaults}",
+  "**/.env.*.{example,sample,template,dist,defaults}",
+  "**/*.pub",
+  // About a key, not a key: documentation and source code named after one.
+  "**/id_{rsa,ed25519,ecdsa}*.{md,mdx,rst,adoc,html,ts,tsx,mts,cts,js,jsx,mjs,cjs,py,rb,go,rs,java,kt,swift,php,cs,c,h,cpp}",
+];
 
 /** macOS and Windows filesystems are case-insensitive by default. */
 export const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
@@ -426,6 +432,8 @@ export function sensitiveShellRead(analysis: ShellAnalysis, allowlist: UserAllow
   let first: SensitiveShellRead | undefined;
   for (const ref of analysis.refs) {
     if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec") continue;
+    // Names or counts, unless something may go on to read what they name (`grep -l KEY .env | xargs cat`).
+    if (ref.namesOnly && analysis.dynamic.length === 0) continue;
     // `node --env-file=.env app.js` loads the file, it does not print it.
     if (ref.fromOption && INTERPRETER_CONTENT.test(ref.command)) continue;
     if (ALIASING.has(ref.command)) {
@@ -487,14 +495,13 @@ export function walkTree(
 
 interface IgnoreRule {
   base: string;
-  glob: string;
+  matches: (path: string) => boolean;
   negate: boolean;
   dirOnly: boolean;
-  nocase?: boolean;
 }
 
 // One line of .gitignore, or undefined for a blank one or a comment.
-function ignoreRule(raw: string, base: string): IgnoreRule | undefined {
+function ignoreRule(raw: string, base: string, nocase = false): IgnoreRule | undefined {
   let line = raw.replace(/(?<!\\)\s+$/, "");
   if (line === "" || line.startsWith("#")) return undefined;
   const negate = line.startsWith("!");
@@ -502,8 +509,9 @@ function ignoreRule(raw: string, base: string): IgnoreRule | undefined {
   const dirOnly = line.endsWith("/");
   if (dirOnly) line = line.slice(0, -1);
   const anchored = line.includes("/");
-  line = line.replace(/^\//, "");
-  return line === "" ? undefined : { base, glob: anchored ? line : `**/${line}`, negate, dirOnly };
+  // `dir/**` is everything below `dir`, not `dir` itself.
+  line = line.replace(/^\//, "").replace(/\/\*\*$/, "/**/*");
+  return line === "" ? undefined : { base, matches: globMatcher(anchored ? line : `**/${line}`, nocase), negate, dirOnly };
 }
 
 // The subset of .gitignore that decides what `rg`/`ag` skip by default:
@@ -522,9 +530,16 @@ function ignoreRules(dir: string): IgnoreRule[] {
 
 /** The last rule that matches: the one that counts. */
 function lastMatch(rules: readonly IgnoreRule[], abs: string, isDir: boolean): IgnoreRule | undefined {
+  let base: string | undefined;
+  let rel = "";
   for (let i = rules.length - 1; i >= 0; i--) {
+    if (i % 256 === 0) inTime();
     const r = rules[i]!;
-    if ((isDir || !r.dirOnly) && pathMatchesGlob(relative(r.base, abs).replaceAll("\\", "/"), r.glob, r.nocase)) return r;
+    if (r.base !== base) {
+      base = r.base;
+      rel = relative(base, abs).replaceAll("\\", "/");
+    }
+    if ((isDir || !r.dirOnly) && r.matches(rel)) return r;
   }
   return undefined;
 }
@@ -535,8 +550,7 @@ const ignoredBy = (rules: readonly IgnoreRule[], abs: string, isDir: boolean): b
 // for a directory (or a file, when they only leave out) that none names.
 function filterOf(spec: Pick<WalkSpec, "globs">): (abs: string, isDir: boolean) => "in" | "out" | undefined {
   const rules = (spec.globs ?? []).flatMap(({ glob, base, nocase }) => {
-    const rule = ignoreRule(glob, canonical(base));
-    return rule ? [{ ...rule, ...(nocase ? { nocase } : {}) }] : [];
+    return ignoreRule(glob, canonical(base), nocase) ?? [];
   });
   const takes = rules.some((r) => !r.negate);
   return (abs, isDir) => {

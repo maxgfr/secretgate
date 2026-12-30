@@ -686,12 +686,14 @@ export function promptMentions(prompt: string, cwd: string): Array<{ raw: string
   return [...out.values()];
 }
 
-/** The text with every mention of `raw`, as promptMentions names it, replaced. */
-export function replaceMention(text: string, raw: string, replacement: string, cwd: string): string {
+/** The text with every mention that `replacements` holds, under the name promptMentions gives it, replaced. */
+export function replaceMentions(text: string, replacements: ReadonlyMap<string, string>, cwd: string): string {
+  if (replacements.size === 0) return text;
   let out = "";
   let from = 0;
   for (const m of mentionsIn(text, cwd)) {
-    if (m.raw !== raw) continue;
+    const replacement = replacements.get(m.raw);
+    if (replacement === undefined) continue;
     out += text.slice(from, m.start) + replacement;
     from = m.end;
   }

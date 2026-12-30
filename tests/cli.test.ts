@@ -1,8 +1,11 @@
+import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.js";
+import { childInvocation } from "../src/self.js";
+import { setLockPatience } from "../src/vault/vault.js";
 import { VERSION } from "../src/version.js";
 import { FAKE } from "./fixtures/fake-tokens.js";
 
@@ -186,5 +189,45 @@ describe("scan — gitleaks hybrid findings", () => {
       process.chdir(savedCwd);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the hook command", () => {
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "secretgate-hook-"));
+  });
+  afterEach(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+  const prompt = JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s1", cwd: tmpdir(), prompt: `use ${FAKE.githubPat}` });
+
+  it("exits 0 without a word when the host no longer reads its answer", async () => {
+    const self = childInvocation();
+    const child = spawn(self.file, [...self.args, "hook", "claude-code", "user-prompt-submit"], { env: { ...process.env, SECRETGATE_HOME: home } });
+    let err = "";
+    child.stderr.on("data", (chunk) => {
+      err += chunk;
+    });
+    child.stdout.destroy();
+    child.stdin.end(prompt);
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect([code, err]).toEqual([0, ""]);
+  });
+
+  it("waits only a moment for a writer that keeps the vault's lock", async () => {
+    vi.stubEnv("SECRETGATE_HOME", home);
+    writeFileSync(join(home, "vault.json.lock"), "");
+    const { io, out } = capture();
+    const start = performance.now();
+    try {
+      expect(await run(["hook", "claude-code", "user-prompt-submit"], { ...io, stdin: async () => prompt })).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      setLockPatience(3000);
+    }
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(out.join("")).not.toContain(FAKE.githubPat);
+    expect(out.join("")).toContain("block");
   });
 });

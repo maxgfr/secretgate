@@ -35,7 +35,7 @@ export interface ScanConfig {
    */
   deadlineMs?: number;
   /**
-   * Honor inline `gitleaks:allow` / `secretgate:allow` pragmas (default true).
+   * Honor inline `gitleaks:allow` / `pragma: allowlist secret` pragmas (default true).
    * Right for scanning your own files; wrong for text on its way to a model —
    * a fetched page or tool output could mark its own secret as allowed.
    */
@@ -148,7 +148,8 @@ function compileAllowlist(a: GenAllowlist): CompiledAllowlist {
 
 // Card numbers: gitleaks ships no PAN rule (too FP-prone on bare regex), so this
 // is a secretgate built-in, gated by BOTH a Luhn checksum and a major-network
-// IIN prefix — an arbitrary digit run never fires it.
+// IIN prefix. One random run of 16 digits in some hundred passes both, so a bare
+// number that its name says is an identifier is left out (see namedIdentifier).
 const IIN = /^(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|2(?:22[1-9]|2[3-9]\d|[3-6]\d{2}|7[01]\d|720)\d{12}|3[47]\d{13}|6(?:011|5\d{2})\d{12})$/;
 
 // Placeholder-ish values that appear in docs/examples and are NOT real secrets.
@@ -160,6 +161,16 @@ const PLACEHOLDER_WORDS = new Set([
   "secret",
   "changeme",
   "change-me",
+  // What a form's `autocomplete` says, and the word itself in a translation file.
+  "new-password",
+  "current-password",
+  "contraseña",
+  "passwort",
+  "kennwort",
+  "senha",
+  "wachtwoord",
+  "lösenord",
+  "пароль",
   "example",
   "examplepassword",
   "test",
@@ -322,6 +333,18 @@ function publishableByName(value: string, name: string[]): boolean {
   return !namesACredential(rest);
 }
 
+// Names a generated number, and nothing that a card is paid with.
+const IDENTIFIER = /(?:^id|[_-]id|[a-z0-9]Id|[A-Z]ID|_ID)$/;
+const PAYMENT = /card|pan(?![a-z])|cc|credit|debit|pay|bill|account|acct|number/i;
+function namedIdentifier(value: string, name: string[]): boolean {
+  const last = name[name.length - 1];
+  return last !== undefined && /^\d+$/.test(value) && IDENTIFIER.test(last) && !name.some((w) => PAYMENT.test(w));
+}
+
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+// The part of a page a name in a table of names stands for (`"resetPassword": "ResetPasswordForm"`).
+const PAGE_PART = /^(?:form|page|screen|view|modal|dialog|button|field|input|component|controller|title|label)$/;
+
 function notASecretInContext(secret: string, name: string[]): boolean {
   const value = unquote(secret);
   // The "value" is the name again: a `…KeysLength` variable that is assigned
@@ -329,6 +352,10 @@ function notASecretInContext(secret: string, name: string[]): boolean {
   // generic rule when it scans this file.)
   const last = name[name.length - 1];
   if (last !== undefined && alnum(last).length >= 6 && alnum(last) === alnum(value)) return true;
+  if (last !== undefined && alnum(last).length >= 6 && alnum(value).startsWith(alnum(last)) && PAGE_PART.test(alnum(value).slice(alnum(last).length)))
+    return true;
+  // A request's own number, made anew for each.
+  if (last !== undefined && alnum(last).endsWith("idempotencykey") && UUID.test(value)) return true;
   return publishableByName(value, name) || namedPublic(name);
 }
 
@@ -338,9 +365,11 @@ function notASecretInContext(secret: string, name: string[]): boolean {
 const GITHUB_TOKEN_RULES = new Set(["github-pat", "github-fine-grained-pat", "github-oauth", "github-app-token", "github-refresh-token"]);
 const EIGHT_IN_A_ROW = /(.)\1{7}/;
 
+const CARD_RULE = "credit-card-number";
+
 const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = [
   {
-    id: "credit-card-number",
+    id: CARD_RULE,
     // The lookarounds exclude a DECIMAL context, not just an adjacent digit. On
     // a 42k-file corpus, 231 of 250 card findings were SVG path/ellipse
     // coordinates and the rest geo fixtures: a long fraction satisfies Luhn
@@ -368,8 +397,9 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = 
     // is read up to the last `@` before the host, as long as nothing that ends
     // a URL in a list, a quote or a tag stands in between. The match stops at
     // that `@`: the next URL may follow with no space (minified JSON, a list).
-    // Digits before a `?` or a `#` are a port, and the `@` one of the query's.
-    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:/@]{0,256}:(?!\d{1,5}[?#])((?:[^\s:/@]{3,256}|[^\s:/@]{1,256}(?=[@:][^\s:/@"'`<>,;&\\]{1,256}@))(?:[@:][^\s:/@"'`<>,;&\\]{1,256}(?=[@:])){0,8})@(?=[^\s@])/dgi,
+    // Digits before a `?` or a `#` are a port, and the `@` one of the query's;
+    // so it is when the query (`?to=…`) begins before any `:`.
+    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/(?![^\s:/@?#]{1,256}[?#][\w.[\]-]{1,64}=)[^\s:/@]{0,256}:(?!0{0,16}\d{1,5}[?#])((?:[^\s:/@]{3,256}|[^\s:/@]{1,256}(?=[@:][^\s:/@"'`<>,;&\\]{1,256}@))(?:[@:][^\s:/@"'`<>,;&\\]{1,256}(?=[@:])){0,8})@(?=[^\s@])/dgi,
     keywords: ["://"],
     allowlists: [],
     post: (secret) => !looksLikePlaceholder(secret),
@@ -414,6 +444,33 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = 
     // The cost is a spaced passphrase, which this rule now leaves to a real
     // password manager — the same trade-off the README already states.
     post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret),
+  },
+  // Passwords where no `=` or `:` names them: an argument of the few programs
+  // that take one on their command line, a .netrc, an XML setting (Web.config).
+  {
+    id: "command-line-password",
+    re: /(?:\bsshpass\s+-p\s*|\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\s(?:[^\n;|&]{0,300}?\s)?-p|\bredis-cli\s(?:[^\n;|&]{0,300}?\s)?(?:-a|--pass)\s+|\b(?:docker|podman|nerdctl|helm registry|oras|crane auth)\s+login\s(?:[^\n;|&]{0,300}?\s)?(?:-p|--password)[\s=]+)(?:"([^"\s\\]{6,256})"|'([^'\s\\]{6,256})'|([^\s"'`$<>(){}|;&\\-][^\s"'`<>|;&\\]{5,255}))/dg,
+    keywords: ["sshpass", "mysql", "mariadb", "redis-cli", "login"],
+    entropy: 3,
+    allowlists: [],
+    // A port or an address (`-p3306:3306`) holds no letter.
+    post: (secret) => /[A-Za-z]/.test(secret) && !secret.startsWith("$") && !looksLikeFilesystemPath(secret),
+  },
+  {
+    id: "netrc-password",
+    re: /\bmachine\s{1,16}\S{1,253}\s{1,16}login\s{1,16}\S{1,256}\s{1,16}password\s{1,16}([^\s"'\\]{6,256})/dg,
+    keywords: ["machine"],
+    entropy: 3,
+    allowlists: [],
+    post: (secret) => !/^[$<{]/.test(secret),
+  },
+  {
+    id: "xml-setting-secret",
+    re: /<(?:add|setting|entry|property|param)\s{1,16}(?:key|name)\s{0,4}=\s{0,4}\\{0,3}["'][^"'<>\\]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\\{0,3}["']\s{1,16}value\s{0,4}=\s{0,4}\\{0,3}["']([^"'\s<>\\]{6,256})/dgi,
+    keywords: ["value"],
+    entropy: 3,
+    allowlists: [],
+    post: (secret) => !/^[$#{%]/.test(secret) && !looksLikeFilesystemPath(secret),
   },
   // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
   // for (fed one by one to both engines, gitleaks 8.30 missed them all). The
@@ -550,10 +607,23 @@ function withinSixLines(breaks: readonly number[], from: number, to: number): bo
   return groups <= 5;
 }
 
-// Whether the command read from `from` has ended, outside any quote: `; `, `| `,
-// `&& `, `|| `. A backslash may or may not stand for itself (a command in a
-// JSON string), so a quote is closed only when it is under both readings:
-// in doubt the option is still curl's.
+// Whether the command read from `from` has ended, outside any quote: at a `;`,
+// a `|`, a `&&` or a `||` before a space or before the name of the next
+// command, or at the end of a line when the next one starts on such a name. A
+// backslash may or may not stand for itself (a command in a JSON string), so
+// a quote is closed only when it is under both readings: in doubt the option
+// is still curl's.
+const NEXT_COMMAND = /[ \t]*[A-Za-z_][\w.-]{0,63}[ \t]/y;
+function commandEndsAt(text: string, at: number, c: number): boolean {
+  if (c === 10) {
+    const before = text.charCodeAt(text.charCodeAt(at - 1) === 13 ? at - 2 : at - 1);
+    // `\\`, PowerShell's `` ` `` and cmd's `^` carry the command on.
+    if (before === 92 || before === 96 || before === 94) return false;
+  } else if (c !== 59 && c !== 124 && !(c === 38 && text.charCodeAt(at - 1) === 38)) return false;
+  else if (/\s/.test(text[at + 1] ?? "")) return text[at + 1] !== "\n" && text[at + 1] !== "\r";
+  NEXT_COMMAND.lastIndex = at + 1;
+  return NEXT_COMMAND.test(text);
+}
 function commandFrom(text: string, from: number): (to: number) => boolean {
   let at = from;
   let double = false;
@@ -567,9 +637,10 @@ function commandFrom(text: string, from: number): (to: number) => boolean {
       if (c === 34) {
         double = !double;
         if (text.charCodeAt(at - 1) !== 92) bareDouble = !bareDouble;
-      } else if (c === 39) single = !single;
-      else if (!double && !bareDouble && !single && text.charCodeAt(at + 1) === 32)
-        ended = c === 59 || c === 124 || (c === 38 && text.charCodeAt(at - 1) === 38);
+      } else if (c === 39) {
+        // In double quotes it is an apostrophe.
+        if (!double && !bareDouble) single = !single;
+      } else if (!double && !bareDouble && !single) ended = commandEndsAt(text, at, c);
     }
     return ended;
   };
@@ -686,9 +757,7 @@ const GLOBAL_STOPWORDS = GLOBAL_ALLOWLIST.stopwords;
 
 function lineStarts(text: string): number[] {
   const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\n") starts.push(i + 1);
-  }
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
   return starts;
 }
 
@@ -725,20 +794,15 @@ function allowlistMatches(a: CompiledAllowlist, secret: string, target: string, 
   return a.condition === "AND" ? checks.every(Boolean) : checks.some(Boolean);
 }
 
-function pickSecret(match: RegExpExecArray, secretGroup: number | undefined): { secret: string; start: number; end: number } {
+function secretSpan(match: RegExpExecArray, secretGroup: number | undefined): [start: number, end: number] {
   const indices = match.indices!;
   if (secretGroup && secretGroup > 0 && match[secretGroup] !== undefined) {
-    const [s, e] = indices[secretGroup]!;
-    return { secret: match[secretGroup]!, start: s, end: e };
+    return indices[secretGroup]!;
   }
   for (let g = 1; g < match.length; g++) {
-    if (match[g] !== undefined && match[g]!.length > 0) {
-      const [s, e] = indices[g]!;
-      return { secret: match[g]!, start: s, end: e };
-    }
+    if (match[g] !== undefined && match[g]!.length > 0) return indices[g]!;
   }
-  const [s, e] = indices[0]!;
-  return { secret: match[0], start: s, end: e };
+  return indices[0]!;
 }
 
 // ---------------------------------------------------------------- keyword gate
@@ -810,7 +874,12 @@ function scanRaw(text: string, cfg: ScanConfig, deadline: number, merge = true):
   // copies, and the VALUE is always taken from the text itself.
   const subject = blanked(text);
   const lower = subject.toLowerCase();
-  const starts = lineStarts(text);
+  // Most texts hold no finding, and need no index of their lines.
+  let index: number[] | undefined;
+  const lines = (): number[] => {
+    index ??= lineStarts(text);
+    return index;
+  };
   const pragmaLines = cfg.pragmas === false ? new Set<number>() : pragmaAllowedLines(text);
   const findings: Finding[] = [];
   const holds = keywordGate(lower);
@@ -827,7 +896,7 @@ function scanRaw(text: string, cfg: ScanConfig, deadline: number, merge = true):
 
     rule.re.lastIndex = 0;
     for (const { match, index } of matchesOf(rule, subject)) {
-      const { start, end } = pickSecret(match, rule.secretGroup);
+      const [start, end] = secretSpan(match, rule.secretGroup);
       const secret = text.slice(start, end);
       const matchEnd = match.index + match[0].length;
       const fullMatch = text.slice(index, matchEnd);
@@ -852,8 +921,10 @@ function scanRaw(text: string, cfg: ScanConfig, deadline: number, merge = true):
       const entropy = shannonEntropy(secret);
       if (rule.entropy !== undefined && entropy <= rule.entropy) continue;
 
+      const starts = lines();
       const line = lineAt(starts, start);
       if (pragmaLines.has(line)) continue;
+      if (rule.id === CARD_RULE && namedIdentifier(secret, assignedName(subject, starts[line]!, start))) continue;
       if (NAME_TRUSTING_RULES.has(rule.id) && notASecretInContext(secret, assignedName(subject, starts[line]!, start))) continue;
 
       let allowed = false;
@@ -875,7 +946,7 @@ function scanRaw(text: string, cfg: ScanConfig, deadline: number, merge = true):
 
   const kept = merge ? dedupe(findings, text) : findings;
   if (isDisabledRule(AWS_SECRET_RULE, cfg.allowlist)) return kept;
-  return withAwsSecretKeys(kept, text, starts, pragmaLines, cfg);
+  return withAwsSecretKeys(kept, text, lines, pragmaLines, cfg);
 }
 
 // ---------------------------------------------------------------- the AWS pair
@@ -895,7 +966,7 @@ const AWS_KEY_ID_RULE = "aws-access-token";
 const AWS_SECRET_AFTER_ID = /["'`]?[ \t]{0,3}[:,][ \t]{0,3}["'`]?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])/y;
 const AWS_SECRET_ENTROPY = 3.5;
 
-function withAwsSecretKeys(findings: Finding[], text: string, starts: number[], pragmaLines: Set<number>, cfg: ScanConfig): Finding[] {
+function withAwsSecretKeys(findings: Finding[], text: string, lines: () => number[], pragmaLines: Set<number>, cfg: ScanConfig): Finding[] {
   const paired: Finding[] = [];
   for (const id of findings) {
     if (id.ruleId !== AWS_KEY_ID_RULE) continue;
@@ -910,7 +981,7 @@ function withAwsSecretKeys(findings: Finding[], text: string, starts: number[], 
     if (/^[0-9A-Fa-f]+$/.test(secret)) continue;
     const entropy = shannonEntropy(secret);
     if (entropy <= AWS_SECRET_ENTROPY) continue;
-    const line = lineAt(starts, start);
+    const line = lineAt(lines(), start);
     if (pragmaLines.has(line) || isAllowedValue(secret, cfg.allowlist)) continue;
     paired.push({ ruleId: AWS_SECRET_RULE, match: text.slice(id.start, end), secret, start, end, entropy, line });
   }

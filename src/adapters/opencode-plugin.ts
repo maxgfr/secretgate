@@ -24,8 +24,8 @@ import {
   mergeKnown,
   redactReason,
 } from "../redact.js";
-import { accessViolation, filterSearchOutput, promptScopeViolations, replaceMention } from "../scope.js";
-import { defaultVaultHome, Vault } from "../vault/vault.js";
+import { accessViolation, filterSearchOutput, promptScopeViolations, replaceMentions } from "../scope.js";
+import { defaultVaultHome, HOOK_LOCK_WAIT_MS, setLockPatience, Vault } from "../vault/vault.js";
 import { restoreArguments, WrittenCalls } from "./written-calls.js";
 
 // OpenCode 2 plugin — bundled standalone as scripts/secretgate-opencode.mjs and
@@ -317,6 +317,7 @@ const SecretgatePlugin = {
   id: "secretgate",
   // Register hooks on the domains that own the operation.
   async setup(ctx: PluginContext) {
+    setLockPatience(HOOK_LOCK_WAIT_MS);
     const { cwd, isOff, stateFor } = projectState(ctx);
     const remembered = redactionMemo();
     // Typed text a prompt sent with [allow-secret]: the history must not redact
@@ -474,15 +475,11 @@ const SecretgatePlugin = {
           }
           if (typeof part.text === "string") {
             // A mention outside the scope is taken out of the text, with the reason.
-            let text = part.text;
-            for (const v of promptScopeViolations(cfg.scopes, part.text, cwd))
-              text = replaceMention(
-                text,
-                v.raw,
-                safeReason(`[secretgate withheld @${v.raw}: ${v.reason}]`, "[secretgate withheld a mention outside the project scope]"),
-                cwd,
-              );
-            part.text = text;
+            const notes = promptScopeViolations(cfg.scopes, part.text, cwd).map((v): [string, string] => [
+              v.raw,
+              safeReason(`[secretgate withheld @${v.raw}: ${v.reason}]`, "[secretgate withheld a mention outside the project scope]"),
+            ]);
+            part.text = replaceMentions(part.text, new Map(notes), cwd);
           }
         }
       }
