@@ -62,8 +62,8 @@ describe("an @mention among other marks", () => {
   it("a name that ends with such a mark is the file of that name", () => {
     writeFileSync(join(proj, "really?"), "");
     expect(promptMentions("open @really?", proj).map((m) => m.raw)).toEqual(["really?"]);
-    expect(replaceMention("open @really? now", "really?", "X")).toBe("open X now");
-    expect(replaceMention("open @.env.local and @.env?", ".env", "X")).toBe("open @.env.local and X?");
+    expect(replaceMention("open @really? now", "really?", "X", proj)).toBe("open X now");
+    expect(replaceMention("open @.env.local and @.env?", ".env", "X", proj)).toBe("open @.env.local and X?");
   });
 
   it("an address or a handle is still prose", async () => {
@@ -154,7 +154,7 @@ describe("a call whose check before it ran left nothing", () => {
     await handleClaudeCode("pre-tool-use", JSON.stringify({ ...input, cwd: join(home) }));
     const r = await handleClaudeCode("post-tool-use", JSON.stringify({ ...input, cwd: join(proj, "app", "deep"), tool_response: shellOutput("PORT=5432") }));
     expect(r.stdout).toBe("");
-    expect(readdirSync(decisionsDir())).toEqual([]);
+    expect(readdirSync(decisionsDir()).filter((name) => name.endsWith(".json"))).toEqual([]);
   });
 
   it("a write is left alone: its output is what the agent wrote", async () => {

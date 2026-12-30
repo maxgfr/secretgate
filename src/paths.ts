@@ -127,6 +127,7 @@ export function canonical(p: string): string {
 // and only for it: the OpenCode plugin is a long-lived process.
 let pathMemo: Map<string, string> | undefined;
 let matchMemo: Map<string, string | undefined> | undefined;
+let listMemo: Map<string, Dirent[]> | undefined;
 /** When one more look is too late (a performance.now() time). */
 let pathDeadline = Number.POSITIVE_INFINITY;
 
@@ -143,14 +144,31 @@ export function withPathCache<T>(fn: () => T, deadline = Number.POSITIVE_INFINIT
   if (pathMemo) return fn();
   pathMemo = new Map();
   matchMemo = new Map();
+  listMemo = new Map();
   pathDeadline = deadline;
   try {
     return fn();
   } finally {
     pathMemo = undefined;
     matchMemo = undefined;
+    listMemo = undefined;
     pathDeadline = Number.POSITIVE_INFINITY;
   }
+}
+
+/** What a directory holds; nothing when it cannot be read. */
+export function listing(dir: string): Dirent[] {
+  const memo = listMemo?.get(dir);
+  if (memo) return memo;
+  inTime();
+  let entries: Dirent[] = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    // Not a directory, or not ours to read.
+  }
+  listMemo?.set(dir, entries);
+  return entries;
 }
 
 export function fold(p: string): string {
@@ -277,6 +295,9 @@ const CONTENT_COMMANDS = new Set([
   "zgrep",
   "zegrep",
   "zfgrep",
+  "bzgrep",
+  "xzgrep",
+  "zstdgrep",
   "hexyl",
   "ccat",
   "glow",
@@ -469,6 +490,20 @@ interface IgnoreRule {
   glob: string;
   negate: boolean;
   dirOnly: boolean;
+  nocase?: boolean;
+}
+
+// One line of .gitignore, or undefined for a blank one or a comment.
+function ignoreRule(raw: string, base: string): IgnoreRule | undefined {
+  let line = raw.replace(/(?<!\\)\s+$/, "");
+  if (line === "" || line.startsWith("#")) return undefined;
+  const negate = line.startsWith("!");
+  if (negate) line = line.slice(1);
+  const dirOnly = line.endsWith("/");
+  if (dirOnly) line = line.slice(0, -1);
+  const anchored = line.includes("/");
+  line = line.replace(/^\//, "");
+  return line === "" ? undefined : { base, glob: anchored ? line : `**/${line}`, negate, dirOnly };
 }
 
 // The subset of .gitignore that decides what `rg`/`ag` skip by default:
@@ -482,29 +517,34 @@ function ignoreRules(dir: string): IgnoreRule[] {
   } catch {
     return [];
   }
-  const rules: IgnoreRule[] = [];
-  for (const raw of text.split(/\r?\n/)) {
-    let line = raw.replace(/(?<!\\)\s+$/, "");
-    if (line === "" || line.startsWith("#")) continue;
-    const negate = line.startsWith("!");
-    if (negate) line = line.slice(1);
-    const dirOnly = line.endsWith("/");
-    if (dirOnly) line = line.slice(0, -1);
-    const anchored = line.includes("/");
-    line = line.replace(/^\//, "");
-    if (line === "") continue;
-    rules.push({ base: dir, glob: anchored ? line : `**/${line}`, negate, dirOnly });
-  }
-  return rules;
+  return text.split(/\r?\n/).flatMap((line) => ignoreRule(line, dir) ?? []);
 }
 
-function ignoredBy(rules: IgnoreRule[], abs: string, isDir: boolean): boolean {
-  let ignored = false;
-  for (const r of rules) {
-    if (r.dirOnly && !isDir) continue;
-    if (pathMatchesGlob(relative(r.base, abs).replaceAll("\\", "/"), r.glob)) ignored = !r.negate;
+/** The last rule that matches: the one that counts. */
+function lastMatch(rules: readonly IgnoreRule[], abs: string, isDir: boolean): IgnoreRule | undefined {
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const r = rules[i]!;
+    if ((isDir || !r.dirOnly) && pathMatchesGlob(relative(r.base, abs).replaceAll("\\", "/"), r.glob, r.nocase)) return r;
   }
-  return ignored;
+  return undefined;
+}
+
+const ignoredBy = (rules: readonly IgnoreRule[], abs: string, isDir: boolean): boolean => lastMatch(rules, abs, isDir)?.negate === false;
+
+// What the `rg -g` filters make of an entry: taken, left out, or undefined
+// for a directory (or a file, when they only leave out) that none names.
+function filterOf(spec: Pick<WalkSpec, "globs">): (abs: string, isDir: boolean) => "in" | "out" | undefined {
+  const rules = (spec.globs ?? []).flatMap(({ glob, base, nocase }) => {
+    const rule = ignoreRule(glob, canonical(base));
+    return rule ? [{ ...rule, ...(nocase ? { nocase } : {}) }] : [];
+  });
+  const takes = rules.some((r) => !r.negate);
+  return (abs, isDir) => {
+    if (rules.length === 0) return undefined;
+    const rule = lastMatch(rules, abs, isDir);
+    if (rule) return rule.negate ? "out" : "in";
+    return takes && !isDir ? "out" : undefined;
+  };
 }
 
 /** The repository root above `dir` (a `.git` entry), or undefined. */
@@ -515,7 +555,7 @@ export function repositoryRoot(dir: string): string | undefined {
   }
 }
 
-// Does a file filter (`grep --include`, `rg -g`) take this file: by its name, or by its path when the filter has a directory in it.
+// Does a file filter (`grep --include`) take this file: by its name, or by its path when the filter has a directory in it.
 const includes = (glob: string, name: string, rel: string): boolean =>
   glob.includes("/")
     ? pathMatchesGlob(rel.replaceAll("\\", "/"), glob.replace(/^\//, "")) || pathMatchesGlob(rel.replaceAll("\\", "/"), `**/${glob}`)
@@ -533,12 +573,12 @@ export function walkReaches(dir: string, file: string, spec: Omit<WalkSpec, "ali
   const parts = rel.split(sep);
   if (parts.includes(".git")) return false;
   const name = parts[parts.length - 1]!;
-  const included = spec.include.some((g) => includes(g, name, rel));
-  // Named by `rg -g`, a file is read whatever would leave it out itself; a directory above it still may.
-  const named = spec.includeWins === true && included;
-  if (!spec.hidden && (named ? parts.slice(0, -1) : parts).some((p) => p.startsWith("."))) return false;
+  const filter = filterOf(spec);
+  const verdicts = parts.map((_, i) => filter(join(dir, ...parts.slice(0, i + 1)), i < parts.length - 1));
+  if (verdicts.includes("out")) return false;
+  if (!spec.hidden && parts.some((p, i) => p.startsWith(".") && verdicts[i] !== "in")) return false;
   if (parts.slice(0, -1).some((p) => spec.excludeDir.some((g) => pathMatchesGlob(p, g)))) return false;
-  if (spec.include.length > 0 && !included) return false;
+  if (spec.include.length > 0 && !spec.include.some((g) => includes(g, name, rel))) return false;
   if (spec.exclude.some((g) => pathMatchesGlob(name, g))) return false;
   const top = spec.ignore ? repositoryRoot(dir) : undefined;
   if (top === undefined) return true;
@@ -551,7 +591,7 @@ export function walkReaches(dir: string, file: string, spec: Omit<WalkSpec, "ali
   for (let i = 0; i < parts.length; i++) {
     at = join(at, parts[i]!);
     const isDir = i < parts.length - 1;
-    if ((isDir || !named) && ignoredBy(rules, at, isDir)) return false;
+    if (verdicts[i] !== "in" && ignoredBy(rules, at, isDir)) return false;
     if (isDir) rules = [...rules, ...ignoreRules(at)];
   }
   return true;
@@ -574,10 +614,12 @@ export function sensitiveFileBelow(dir: string, spec: WalkSpec, allowlist: UserA
   }
   let hit: string | undefined;
   const root = canonical(dir);
+  const filter = filterOf(spec);
   const result = walkTree(root, (abs, e) => {
     if (e.name === ".git") return "skip";
-    const included = !e.isDirectory() && spec.include.some((g) => includes(g, e.name, relative(root, abs)));
-    const named = spec.includeWins === true && included;
+    const verdict = filter(abs, e.isDirectory());
+    if (verdict === "out") return "skip";
+    const named = verdict === "in";
     if (!spec.hidden && !named && e.name.startsWith(".")) return "skip";
     const parentRules = rules.get(dirname(abs));
     if (spec.ignore && !named && parentRules && ignoredBy(parentRules, abs, e.isDirectory())) return "skip";
@@ -586,7 +628,7 @@ export function sensitiveFileBelow(dir: string, spec: WalkSpec, allowlist: UserA
       if (spec.ignore) rules.set(abs, [...(parentRules ?? []), ...ignoreRules(abs)]);
       return undefined;
     }
-    if (spec.include.length > 0 && !included) return undefined;
+    if (spec.include.length > 0 && !spec.include.some((g) => includes(g, e.name, relative(root, abs)))) return undefined;
     if (spec.exclude.some((g) => pathMatchesGlob(e.name, g))) return undefined;
     // The full check (realpath, allowlist, fixtures) only for a name that
     // could be sensitive, or a link that could lead to one.

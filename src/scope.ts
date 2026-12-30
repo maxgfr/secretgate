@@ -637,7 +637,7 @@ function filterValue(scopes: ScopeConfig[], value: unknown, cwd: string): { valu
 const MENTION_LEAD = "[\\s([{\u3001\u3002\uff0c\uff01\uff1f\uff1a\uff1b\uff08\u300c]";
 const WIDE_END = "\u3001\u3002\uff0c\uff01\uff1f\uff1a\uff1b\uff09\u300d";
 const MENTION_END = `.:?!\\]}>${WIDE_END}`;
-const MENTIONS = new RegExp(`(?:^|${MENTION_LEAD})@("[^"]+"|[^\\s,;)'"\`]+)`, "g");
+const MENTIONS = new RegExp(`(?:^|${MENTION_LEAD})@("[^"]+"|(?:(?![${WIDE_END}]@)[^\\s,;)'"\`])+)`, "g");
 const LAST_MARK = new RegExp(`[${MENTION_END}]$`);
 const FIRST_WIDE = new RegExp(`[${WIDE_END}]`);
 
@@ -660,28 +660,42 @@ function mentionName(word: string, cwd: string): string {
   return word.replace(/[.:]+$/, "");
 }
 
-/** The files/directories a prompt `@`-mentions (the host inlines them without
- *  firing any tool hook). "@docs team" is prose; a directory mention is
- *  written `@docs/` or `@a/b`. */
+/** Every word after an `@` that may name a file, and where it stands, the `@` (and the quotes) included. */
+function* mentionsIn(text: string, cwd: string): Generator<{ raw: string; start: number; end: number }> {
+  for (const m of text.matchAll(MENTIONS)) {
+    const word = m[1]!;
+    const raw = mentionName(word, cwd);
+    const at = m.index + m[0].length - word.length;
+    if (raw) yield { raw, start: at - 1, end: at + (word.startsWith('"') ? word.length : raw.length) };
+  }
+}
+
+/** The files/directories a prompt `@`-mentions, once each (the host inlines
+ *  them without firing any tool hook). "@docs team" is prose; a directory
+ *  mention is written `@docs/` or `@a/b`. */
 export function promptMentions(prompt: string, cwd: string): Array<{ raw: string; abs: string }> {
-  const out: Array<{ raw: string; abs: string }> = [];
-  for (const m of prompt.matchAll(MENTIONS)) {
-    const raw = mentionName(m[1]!, cwd);
-    if (!raw) continue;
+  const out = new Map<string, { raw: string; abs: string }>();
+  for (const { raw } of mentionsIn(prompt, cwd)) {
+    if (out.has(raw)) continue;
     const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
     const abs = mentionPath(raw, cwd);
     if (!explicit && !exists(abs)) continue;
     if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
-    out.push({ raw, abs });
+    out.set(raw, { raw, abs });
   }
-  return out;
+  return [...out.values()];
 }
 
 /** The text with every mention of `raw`, as promptMentions names it, replaced. */
-export function replaceMention(text: string, raw: string, replacement: string): string {
-  const name = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(^|${MENTION_LEAD})@(?:"${name}"|${name}(?=[${MENTION_END}]*(?:[\\s,;)'"\`${WIDE_END}]|$)))`, "g");
-  return text.replace(re, (_m, lead: string) => lead + replacement);
+export function replaceMention(text: string, raw: string, replacement: string, cwd: string): string {
+  let out = "";
+  let from = 0;
+  for (const m of mentionsIn(text, cwd)) {
+    if (m.raw !== raw) continue;
+    out += text.slice(from, m.start) + replacement;
+    from = m.end;
+  }
+  return out + text.slice(from);
 }
 
 /** Every @mention of the prompt that falls outside a scope, with the reason. */

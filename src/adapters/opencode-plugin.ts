@@ -480,6 +480,7 @@ const SecretgatePlugin = {
                 text,
                 v.raw,
                 safeReason(`[secretgate withheld @${v.raw}: ${v.reason}]`, "[secretgate withheld a mention outside the project scope]"),
+                cwd,
               );
             part.text = text;
           }

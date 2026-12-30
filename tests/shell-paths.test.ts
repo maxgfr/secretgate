@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { CheckLateError, listing, withPathCache } from "../src/paths.js";
 import { analyzeShell, expandBraces } from "../src/shell-paths.js";
 
 let dir: string;
@@ -312,4 +313,32 @@ it.each([
   expect(refs(`${inv} run --env MODE=dev -- cat .env`)).toContain("read:.env");
   expect(refs(`${inv} run -- cd private; cat README`)).toContain("read:README");
   expect(refs(`${inv} run -- cd private; cat README`)).not.toContain("read:private/README");
+});
+
+describe("a glob over a large tree", () => {
+  it("stops at the caller's deadline, inside the walk too", () => {
+    expect(() => withPathCache(() => analyzeShell("wc -l **/*.ts", { cwd: dir }), performance.now() - 1)).toThrow(CheckLateError);
+  });
+
+  it("reads each directory once, however many extensions are asked for", () => {
+    withPathCache(() => {
+      const before = listing(dir);
+      analyzeShell("wc -l **/*.{ts,tsx,js,json,md}", { cwd: dir });
+      expect(listing(dir)).toBe(before);
+    });
+    expect(analyzeShell("wc -l **/*.{ts,md}", { cwd: dir }).refs.map((r) => r.path.slice(dir.length + 1))).toEqual([
+      "src/a.ts",
+      "src/b.ts",
+      "private/notes.md",
+    ]);
+  });
+});
+
+describe("where sort and shuf write", () => {
+  it("is not a file they read", () => {
+    const kinds = (command: string) => analyzeShell(command, { cwd: dir }).refs.map((r) => `${r.kind} ${r.raw}`);
+    expect(kinds("sort -k 2 -o out.txt README")).toEqual(["write out.txt", "read README"]);
+    expect(kinds("shuf --output=out.txt README")).toEqual(["write out.txt", "read README"]);
+    expect(kinds("shuf -e .env README")).toEqual([]);
+  });
 });

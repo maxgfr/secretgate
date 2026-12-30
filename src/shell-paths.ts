@@ -2,7 +2,7 @@ import { type Dirent, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { expandBraces as expandBraceText } from "./engine/allowlist.js";
-import { exists, expandHome, globStaticDir, inTime, isContentCommand, isDirectory, repositoryRoot, TREE_LIMIT } from "./paths.js";
+import { exists, expandHome, globStaticDir, inTime, isContentCommand, isDirectory, listing, repositoryRoot, TREE_LIMIT, withPathCache } from "./paths.js";
 
 export { expandHome } from "./paths.js";
 
@@ -59,10 +59,12 @@ export interface WalkSpec {
   ignore: boolean;
   /** Only files whose name matches one of these (grep --include, rg -g, find -name). */
   include: string[];
-  /** A file `include` names is read though hidden or .gitignore'd (rg -g). */
-  includeWins?: boolean;
   exclude: string[];
   excludeDir: string[];
+  /** `rg -g`, in order: .gitignore patterns taken from `base`, where `!` leaves
+   *  out, the last that matches wins, and one that takes a file or a directory
+   *  wins over hidden and .gitignore'd. */
+  globs?: Array<{ glob: string; base: string; nocase?: boolean }>;
   /** The walk does not print what it finds: it moves or links each file
    *  (`find … -exec mv {} DEST`). Where to, with `{}` standing for the file,
    *  absolute — or relative when the command runs in each file's own
@@ -387,9 +389,11 @@ function tokenize(command: string, opts: TokenizeOptions): ParseState {
   // kept behind the unknown part, for the checks by name.
   const expandParameter = (body: string): string => {
     if (/^\w+$/.test(body)) return expandVar(body);
-    for (const text of innerSubstitutions(body)) substitution(text);
     const m = /^(\w+)(:?[-=+])([\s\S]*)$/.exec(body);
     const value = m && m[2] !== "+" && m[2] !== ":+" ? (m[1] === "HOME" ? homedir() : positional(m[1]!)) : undefined;
+    // A value that is known leaves its default unused: nothing in it runs.
+    if (value && !value.includes(DYN)) return value;
+    for (const text of innerSubstitutions(body)) substitution(text);
     if (value) return value;
     st.dynamic.push(`\${${body}}`);
     const fallback = m?.[3]?.replace(/["']/g, "") ?? "";
@@ -641,13 +645,7 @@ function directoriesBelow(dirs: readonly string[]): { dirs: string[]; partial: b
   const out = [...dirs];
   let seen = 0;
   for (let i = 0; i < out.length; i++) {
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(out[i]!, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const e of entries) {
+    for (const e of listing(out[i]!)) {
       if (++seen > TREE_LIMIT) return { dirs: out, partial: true };
       if (e.isDirectory() && !e.name.startsWith(".")) out.push(join(out[i]!, e.name));
     }
@@ -677,13 +675,7 @@ function expandGlob(absPattern: string): { matches: string[]; overflow: boolean;
         next.push(join(dir, part));
         continue;
       }
-      let entries: string[];
-      try {
-        entries = readdirSync(dir);
-      } catch {
-        continue;
-      }
-      for (const name of entries) {
+      for (const { name } of listing(dir)) {
         if (name.startsWith(".") && !part.startsWith(".")) continue;
         if (re.test(name)) next.push(join(dir, name));
         if (next.length > GLOB_LIMIT) return { matches: [], overflow: true, partial };
@@ -1010,6 +1002,27 @@ const COMMAND_SPECS: Record<string, OptionSpec> = {
       "--user",
     ],
   },
+  shuf: { valued: ["-i", "--input-range", "-n", "--head-count", "-o", "--output", "--random-source"], paths: ["--random-source"] },
+  sort: {
+    valued: [
+      "-o",
+      "--output",
+      "-k",
+      "--key",
+      "-t",
+      "--field-separator",
+      "-S",
+      "--buffer-size",
+      "-T",
+      "--temporary-directory",
+      "--parallel",
+      "--batch-size",
+      "--compress-program",
+      "--files0-from",
+      "--random-source",
+    ],
+    paths: ["--files0-from", "--random-source"],
+  },
   find: {},
 };
 // GNU `mv -t DIR SRC…` (and cp, ln, install): the destination comes first.
@@ -1017,6 +1030,7 @@ for (const cmd of ["cp", "mv", "ln", "install"]) COMMAND_SPECS[cmd] = { valued: 
 COMMAND_SPECS.egrep = COMMAND_SPECS.grep!;
 COMMAND_SPECS.fgrep = COMMAND_SPECS.grep!;
 COMMAND_SPECS.gawk = COMMAND_SPECS.awk!;
+for (const cmd of ["zgrep", "zegrep", "zfgrep", "bzgrep", "xzgrep", "zstdgrep"]) COMMAND_SPECS[cmd] = COMMAND_SPECS.grep!;
 
 // ---------------------------------------------------------------- wrappers
 
@@ -1228,6 +1242,8 @@ export function isGitContentCommand(command: string): boolean {
 
 export interface AnalyzeOptions {
   cwd: string;
+  /** `$0`, `$1`, … of the script, when they are known. */
+  positional?: string[];
 }
 
 interface Context {
@@ -1249,7 +1265,8 @@ export function analyzeShell(command: string | string[], opts: AnalyzeOptions): 
     }
     return analyzeShell(command.map(quoteArg).join(" "), opts);
   }
-  analyzeInto(command, [opts.cwd], { out, aliases: new Map(), group: 0 }, 0);
+  // (Within one analysis, a directory is listed once.)
+  withPathCache(() => analyzeInto(command, [opts.cwd], { out, aliases: new Map(), group: 0 }, 0, opts.positional));
   out.dynamic = [...new Set(out.dynamic)];
   const seen = new Set<string>();
   out.refs = out.refs.filter((r) => {
@@ -1367,6 +1384,8 @@ function cwdsAfter(word: ShellWord | undefined, cwds: Cwds, out: ShellAnalysis):
   );
 }
 
+const COMPUTED_INPUT = "redirection from a computed path";
+
 // Returns the cwds for the NEXT command when this one changes directory
 // (cd/pushd/popd), with whether the target certainly exists.
 function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: number): { cwds: Cwds; exists: boolean } | undefined {
@@ -1417,7 +1436,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   for (const r of sc.redirects) {
     if (r.op === "<<" || r.op === "<<-" || r.op === "<<<") continue;
     const target = r.target.text;
-    if (target.includes(DYN)) out.dynamic.push("redirection to a computed path");
+    if (target.includes(DYN)) out.dynamic.push(r.op.includes("<") ? COMPUTED_INPUT : "redirection to a computed path");
     if (/^\/dev\/(?:null|stdout|stderr|stdin|tty|zero|u?random|fd\/\d+)$/.test(target)) continue;
     push(r.target, r.op.includes("<") ? "read" : "write", {
       force: true,
@@ -1513,7 +1532,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   }
 
   // Searchers: the first positional of grep/rg/ag/ack is the pattern.
-  const searcher = /^(?:grep|egrep|fgrep|rg|ag|ack)$/.test(cmd);
+  const searcher = /^(?:(?:z|bz|xz|zstd)?grep|z?[ef]grep|rg|ag|ack)$/.test(cmd);
   const patternGiven = parsed.values.some((v) => /^(?:-e|--regexp|-f|--file)$/.test(v.flag)) || (cmd === "rg" && flags.includes("--files"));
   const targets = searcher && !patternGiven ? pos.slice(1) : pos;
   const recursive =
@@ -1530,7 +1549,12 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     (cmd === "tar" && (hasFlag(flags, ["c"], ["--create"]) || /^c/.test(pos[0]?.text ?? "")));
 
   if (recursive) {
-    const walk = contentWalk(cmd, flags, parsed);
+    const walk = contentWalk(
+      cmd,
+      flags,
+      parsed,
+      cwds.find((c) => c !== undefined),
+    );
     const from = cmd === "tar" ? cwdsAfter(optionValues(parsed, "-C", "--directory")[0], cwds, out) : cwds;
     const pushHere = from === cwds ? push : pushFrom(from);
     if (targets.length === 0) {
@@ -1568,6 +1592,12 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     for (const w of scriptGiven ? targets : targets.slice(1)) push(w, inPlace ? "write" : "read");
     return undefined;
   }
+  // Where they write (`-o FILE`); what `shuf -e` shuffles is its arguments themselves.
+  if (cmd === "sort" || cmd === "shuf") {
+    for (const w of optionValues(parsed, "-o", "--output")) push(w, "write");
+    if (cmd === "sort" || !hasFlag(flags, ["e"], ["--echo"])) for (const w of targets) push(w, "read");
+    return undefined;
+  }
   // dd names its files as operands: `if=` is read, `of=` is written.
   if (cmd === "dd") {
     for (const w of sc.words) {
@@ -1597,7 +1627,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
 
 // How a recursive command walks what it prints, or undefined when it prints
 // names or counts only (`grep -rl`, `rg --files`, `du`, `tree`).
-function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs): WalkSpec | undefined {
+function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs, cwd: string | undefined): WalkSpec | undefined {
   const base: WalkSpec = { hidden: true, ignore: false, include: [], exclude: [], excludeDir: [] };
   const texts = (...f: string[]): string[] => optionValues(parsed, ...f).map((w) => w.text);
   if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
@@ -1608,14 +1638,16 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs): WalkSpec
     if (hasFlag(flags, ["l", "c", "q"], ["--files", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--quiet"]))
       return undefined;
     const u = flags.reduce((n, f) => n + (/^-[A-Za-z]*u/.test(f) ? (f.match(/u/g) ?? []).length : 0), 0);
-    const globs = texts("-g", "--glob", "--iglob");
+    // ripgrep reads its filters from where it runs, whatever it searches, the `--iglob` ones last.
+    const globs = [
+      ...texts("-g", "--glob").map((glob) => ({ glob, base: cwd ?? "/", ...(flags.includes("--glob-case-insensitive") ? { nocase: true } : {}) })),
+      ...texts("--iglob").map((glob) => ({ glob, base: cwd ?? "/", nocase: true })),
+    ];
     return {
       ...base,
       hidden: u >= 2 || flags.includes("--hidden") || flags.includes("-."),
       ignore: u === 0 && !flags.some((f) => /^--no-ignore(?:-vcs)?$/.test(f)),
-      include: globs.filter((g) => !g.startsWith("!")),
-      includeWins: true,
-      exclude: globs.filter((g) => g.startsWith("!")).map((g) => g.slice(1)),
+      ...(globs.length > 0 ? { globs } : {}),
     };
   }
   if (cmd === "ag" || cmd === "ack") {
@@ -1628,14 +1660,25 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs): WalkSpec
   return undefined;
 }
 
-// Does the script of a `sh -c SCRIPT … {}` hold a command that prints or copies files?
-function shellReads(words: readonly ShellWord[]): boolean {
+// Does the script of a `sh -c SCRIPT … {}` hold a command that prints or
+// copies the files found: one that is given a name (`cat "$1"`, `sed … < {}`),
+// not one that only filters names (`echo "$1" | sed …`). `inDir`: it runs in
+// each file's directory, where any name may be the file's.
+function shellReads(words: readonly ShellWord[], inDir: boolean): boolean {
   const at = words.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w.text));
   const script = words[at + 1]?.text;
   if (at === -1 || script === undefined) return false;
-  return analyzeShell(script, { cwd: "/" }).commands.some((argv) => {
+  const found = (text: string): boolean => text.includes(DYN) || text.includes("{}");
+  // $0, $1, …: the names, where `{}` stands.
+  const analysis = analyzeShell(script, { cwd: "/", positional: words.slice(at + 2).map((w) => w.text.replaceAll("{}", DYN)) });
+  if (analysis.dynamic.includes(COMPUTED_INPUT) || analysis.refs.some((r) => r.redirect && r.kind === "read" && found(r.raw))) return true;
+  return analysis.commands.some((argv) => {
     const { index, script: inner } = unwrap(argv.map((text) => ({ text, glob: false, brace: false })));
-    return inner !== undefined || (argv[index] !== undefined && isContentCommand(commandName(argv[index])) && !NON_PATH_ARGS.has(commandName(argv[index])));
+    if (inner !== undefined) return true;
+    if (argv[index] === undefined) return false;
+    const name = commandName(argv[index]);
+    if (name === "xargs" || name === "parallel") return true;
+    return isContentCommand(name) && !NON_PATH_ARGS.has(name) && (inDir || argv.slice(index + 1).some(found));
   });
 }
 
@@ -1680,7 +1723,11 @@ function analyzeFind(
       // Printing and copying read what find hands over. Moving or linking
       // does not: it only matters where the file ends up, exactly as for a
       // plain `mv` (a `.env` moved to `dist/` is still a `.env`).
-      if (script !== undefined || (isContentCommand(exec) && !NON_PATH_ARGS.has(exec)) || (SHELLS.test(exec) && shellReads(words.slice(start, j))))
+      if (
+        script !== undefined ||
+        (isContentCommand(exec) && !NON_PATH_ARGS.has(exec)) ||
+        (SHELLS.test(exec) && shellReads(words.slice(start, j), t === "-execdir" || t === "-okdir"))
+      )
         readsContent = true;
       else if (exec === "mv" || exec === "ln") {
         const all = words.slice(start, j);

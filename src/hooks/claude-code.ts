@@ -767,7 +767,7 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
   let total = 0;
   const outside = promptScopeViolations(cfg.scopes, prompt, cwd);
   for (const v of outside) {
-    out.text = replaceMention(out.text, v.raw, `[secretgate withheld @${v.raw}: ${v.reason}]`);
+    out.text = replaceMention(out.text, v.raw, `[secretgate withheld @${v.raw}: ${v.reason}]`, cwd);
     out.withheld.push(v.raw);
   }
   // Without a vault (secretgate paused), only the scope applies.
@@ -799,11 +799,11 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
     }
     if (masked === undefined) {
       // Too large (alone or with the others), not text, or not maskable in time.
-      out.text = replaceMention(out.text, m.raw, `[secretgate withheld @${m.raw}: it looks sensitive (${hit}) and could not be masked]`);
+      out.text = replaceMention(out.text, m.raw, `[secretgate withheld @${m.raw}: it looks sensitive (${hit}) and could not be masked]`, cwd);
       out.withheld.push(m.raw);
       continue;
     }
-    out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (a sensitive file: its content follows, masked by secretgate)`)}\n\n--- ${m.raw} (masked by secretgate) ---\n${masked}\n--- end of ${m.raw} ---`;
+    out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (a sensitive file: its content follows, masked by secretgate)`, cwd)}\n\n--- ${m.raw} (masked by secretgate) ---\n${masked}\n--- end of ${m.raw} ---`;
     out.masked.push(m.raw);
   }
   // Any other file mentioned: the values masked before (a file a Write
@@ -821,6 +821,11 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
       continue;
     }
     const whole = mentionedContent(m.abs);
+    if (whole === null && scanned > 0) {
+      // No room left for the start of it.
+      unscanned.add(m.raw);
+      continue;
+    }
     // Too large to be read whole: its start is, and the host inlines no more of it.
     const content = whole === null ? mentionedStart(m.abs) : whole;
     if (content === undefined || isBinaryText(content)) continue;
@@ -845,7 +850,7 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
     }
     unscanned.delete(m.raw);
     const masked = r.withheld || whole === null ? `${r.text}${r.text ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}` : r.text;
-    out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (its content follows, its secrets masked by secretgate)`)}\n\n--- ${m.raw} (masked by secretgate) ---\n${masked}\n--- end of ${m.raw} ---`;
+    out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (its content follows, its secrets masked by secretgate)`, cwd)}\n\n--- ${m.raw} (masked by secretgate) ---\n${masked}\n--- end of ${m.raw} ---`;
     out.masked.push(m.raw);
     (out.secretIn ??= []).push(m.raw);
   }

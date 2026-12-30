@@ -123,26 +123,31 @@ export function taskDecision(input: Record<string, any>): PreDecision | undefine
 // While `uninstall --purge` removes the home, no state brings it back.
 const mayWriteHome = (): boolean => !homeBeingRemoved();
 
-// Entries of calls nothing took before the old ones are looked for.
-const PRUNE_FROM = 256;
+// The old entries are looked for once an hour: this file's time says when they last were.
+const PRUNED = "pruned";
+const PRUNE_EVERY_MS = 60 * 60_000;
+
+function pruneNowAndThen(dir: string): void {
+  const marker = join(dir, PRUNED);
+  try {
+    const last = statSync(marker, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    // (A time to come is a clock set back since.)
+    if (Math.abs(Date.now() - last) < PRUNE_EVERY_MS) return;
+    writeFileSync(marker, "", { mode: 0o600 });
+    prune(dir);
+  } catch {
+    // Housekeeping only.
+  }
+}
 
 function save(path: string, decision: PreDecision | undefined): void {
   if (!mayWriteHome()) return;
   const dir = decisionsDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  pruneNowAndThen(dir);
   if (!decision) {
-    try {
-      if (readdirSync(dir).length > PRUNE_FROM) prune(dir);
-    } catch {
-      // Housekeeping only.
-    }
     writeFileAtomic(path, JSON.stringify({ action: NONE, createdAt: Date.now() }), 0o600);
     return;
-  }
-  try {
-    prune(dir);
-  } catch {
-    // Housekeeping only.
   }
   writeFileAtomic(
     path,
