@@ -1516,7 +1516,7 @@ function* maskRegion(file: Opened, lines: Lines, from: number, values: readonly 
       }
       yield;
     }
-    yield* writeSpans(file, spansOf(buf, occurrences), opts);
+    yield* writeSpans(file, lines, spansOf(buf, occurrences), opts);
     if (file.moved) return start;
     start = end;
   }
@@ -1637,16 +1637,52 @@ function* maskWithin(file: Opened, lines: Lines, found: Finding, opts: ScrubOpti
     }
     yield;
   }
-  yield* writeSpans(file, spansOf(buf, occurrences), opts);
+  yield* writeSpans(file, lines, spansOf(buf, occurrences), opts);
 }
 
+// The names a record's keys have by now. Two values of one length masked as
+// names would be one name, and whoever reads the record would lose what one
+// of them held: the second is given a number in its last bytes.
+interface KeyNames {
+  line: LineShape;
+  taken: Set<string>;
+  next: number;
+}
+
+function keyNames(buf: Buffer, line: LineShape): KeyNames {
+  const keys = (line.strings ?? []).filter(([, to]) => isKey(buf, to, line.end));
+  return { line, taken: new Set(keys.map(([from, to]) => buf.toString("latin1", from, to))), next: 2 };
+}
+
+// Make `mask`, for the span at `start` in the key [from, to), one no other key has.
+function numberMask(buf: Buffer, names: KeyNames, [from, to]: [number, number], start: number, mask: Buffer): void {
+  const name = Buffer.from(buf.subarray(from, to));
+  mask.copy(name, start - from);
+  while (names.taken.has(name.toString("latin1"))) {
+    const digits = String(names.next++);
+    if (digits.length >= mask.length) break;
+    mask.fill(MASK).write(digits, mask.length - digits.length, "latin1");
+    mask.copy(name, start - from);
+  }
+  names.taken.add(name.toString("latin1"));
+}
+
+// Where the escape sequences of a span have their second byte.
+function escapedBytes(raw: Buffer): number[] {
+  const at: number[] = [];
+  for (let i = raw.indexOf(0x5c); i !== -1 && i + 1 < raw.length; i = raw.indexOf(0x5c, i + 2)) at.push(i + 1);
+  return at;
+}
+const ESCAPED_N = Buffer.from("n");
+
 // Compare-and-swap, span by span.
-function* writeSpans(file: Opened, spans: Span[], opts: ScrubOptions): Steps<void> {
+function* writeSpans(file: Opened, lines: Lines, spans: Span[], opts: ScrubOptions): Steps<void> {
   const { buf, fd, st, result: out } = file;
   if (opts.dryRun) {
     out.secrets += spans.reduce((n, s) => n + s.count, 0);
     return;
   }
+  let names: KeyNames | undefined;
   for (let i = 0; i < spans.length; i++) {
     const span = spans[i]!;
     if (i % 64 === 63) yield;
@@ -1664,7 +1700,17 @@ function* writeSpans(file: Opened, spans: Span[], opts: ScrubOptions): Steps<voi
       out.skipped += span.count;
       continue;
     }
+    const line = yield* lines.at(span.start);
+    const literal = line.strings ? literalAt(line, span.start, span.start + n) : undefined;
+    if (literal && isKey(buf, literal[1], line.end)) {
+      if (names?.line.start !== line.start) names = keyNames(buf, line);
+      numberMask(buf, names, literal, span.start, mask);
+    }
     opts.beforeWrite?.({ offset: span.start, length: n });
+    // A write cut short (a full disk) must not leave half an escape sequence,
+    // and a record nobody can read: each is made a `\n` first, one byte at a
+    // time, and any part of that is ordinary text once its backslash is masked.
+    for (const at of escapedBytes(span.raw)) writeSync(fd, ESCAPED_N, 0, 1, span.start + at);
     for (let at = 0; at < n; ) at += writeSync(fd, mask, at, n - at, span.start + at);
     if (undoHole(fd, buf, span.start, n)) {
       out.skipped += span.count;

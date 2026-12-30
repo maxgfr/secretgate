@@ -1483,3 +1483,34 @@ describe("the allowlist the cursors were taken under", () => {
     expect(read()).not.toContain(SECRET);
   });
 });
+
+describe("values that are the names of a record's keys", () => {
+  const A = SECRET;
+  const B = `${SECRET.slice(0, -1)}${SECRET.endsWith("9") ? "8" : "9"}`;
+  const masked = "*".repeat(A.length);
+
+  it("keeps two of one length apart: what each holds is still there", () => {
+    writeFileSync(file, `${JSON.stringify({ text: `${A} ${B}`, meta: { [A]: 1, [B]: 2 } })}\n${JSON.stringify({ meta: { [B]: 3 } })}\n`);
+    const { length } = bytes();
+    scrubFile(file, vault, opts);
+    const after = read();
+    expect(after).not.toContain(A);
+    expect(after).not.toContain(B);
+    expect(bytes().length).toBe(length);
+    const [first, second] = after
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(first).toEqual({ text: `${masked} ${masked}`, meta: { [masked]: 1, [`${masked.slice(1)}2`]: 2 } });
+    expect(second).toEqual({ meta: { [masked]: 3 } });
+    scrubFile(file, vault, { ...opts, full: true });
+    expect(read()).toBe(after);
+  });
+
+  it("does so when the first one was masked by an earlier pass", () => {
+    writeFileSync(file, `${JSON.stringify({ meta: { [masked]: 1, [B]: 2 } })}\n`);
+    vault.recordSecret(B, "github-pat", "test");
+    scrubFile(file, vault, opts);
+    expect(Object.values(JSON.parse(read()).meta)).toEqual([1, 2]);
+  });
+});

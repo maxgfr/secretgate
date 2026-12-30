@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { savePendingPrompt, takePendingPrompt } from "../src/pending-prompt.js";
+import { pendingFallbackDir, savePendingPrompt, takePendingPrompt } from "../src/pending-prompt.js";
 import { setNestedCheck } from "../src/run/signal.js";
 
 // The runner's own process tree is no agent's: under a launcher that starts a
@@ -70,5 +70,33 @@ it("tells the wrapper how long the held-back prompt is, so it can clear what the
   } finally {
     vi.unstubAllEnvs();
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("resends the last prompt held back, whether the home or the fallback directory has it", () => {
+  const home = fs.mkdtempSync(join(tmpdir(), "secretgate-pending-"));
+  vi.stubEnv("SECRETGATE_HOME", home);
+  vi.stubEnv("SECRETGATE_RUN_ID", "");
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now++);
+  const readOnly = (prompt: string): void => {
+    fs.chmodSync(join(home, "pending"), 0o500);
+    savePendingPrompt("s1", prompt, false);
+    fs.chmodSync(join(home, "pending"), 0o700);
+  };
+  try {
+    savePendingPrompt("s1", "first", false);
+    readOnly("second");
+    expect(takePendingPrompt("s1")).toBe("second");
+    expect(takePendingPrompt("s1")).toBeUndefined();
+    readOnly("third");
+    savePendingPrompt("s1", "fourth", false);
+    expect(takePendingPrompt("s1")).toBe("fourth");
+    expect(takePendingPrompt("s1")).toBeUndefined();
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(pendingFallbackDir(home), { recursive: true, force: true });
   }
 });

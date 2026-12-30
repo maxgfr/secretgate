@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HOLD_MS,
@@ -13,6 +15,7 @@ import {
 } from "../src/mask-stream.js";
 import { knownSensitiveValues } from "../src/redact.js";
 import { WINDOW_CHARS, WINDOW_OVERLAP } from "../src/redact.js";
+import { childInvocation } from "../src/self.js";
 import { Vault } from "../src/vault/vault.js";
 import { FAKE } from "./fixtures/fake-tokens.js";
 import { streamCase } from "./fixtures/stream-texts.js";
@@ -514,5 +517,52 @@ describe("StreamMasker: a line printed in several writes, with pauses", () => {
     m.push("\nplain\n");
     m.end();
     expect(out()).toBe("build ab12cd34\nplain\n");
+  });
+});
+
+describe("secretgate mask-stream, the command", () => {
+  // `full`: writes to that descriptor fail with this error.
+  const command = (input: Buffer, args: string[] = [], full?: { fd: number; code: string }) => {
+    const self = childInvocation();
+    const preload = join(home, "full.mjs");
+    if (full)
+      writeFileSync(
+        preload,
+        `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const { writeSync } = fs;
+fs.writeSync = (fd, ...args) => {
+  if (fd === ${full.fd}) throw Object.assign(new Error("failed"), { code: "${full.code}" });
+  return writeSync(fd, ...args);
+};
+syncBuiltinESMExports();
+`,
+      );
+    return spawnSync(self.file, [...(full ? ["--import", pathToFileURL(preload).href] : []), ...self.args, "mask-stream", ...args], {
+      input,
+      env: { ...process.env, SECRETGATE_HOME: home },
+      timeout: 20_000,
+    });
+  };
+
+  it("passes on every byte that is not UTF-8, and masks what is around them", () => {
+    const image = Buffer.from([0x00, 0xff, 0x80, 0x41, 0x0a, 0xe9, 0x0a]);
+    expect(command(image).stdout).toEqual(image);
+    const r = command(Buffer.concat([image, Buffer.from(`token=${PAT} caf`), Buffer.from([0xe9, 0x0a, 0xc3])]));
+    expect(r.status).toBe(0);
+    expect(r.stdout.toString("latin1").replace(PLACEHOLDER, "P")).toBe(`${image.toString("latin1")}token=P caf\xe9\n\xc3`);
+  });
+
+  it("still withholds the part of a sensitive file that is mostly such bytes", () => {
+    const r = command(Buffer.from([0xff, 0xfe, 0x80, 0x81, 0x41, 0x0a]), ["--sensitive"]);
+    expect(r.stdout.toString()).toContain("secretgate withheld this part of the output");
+  });
+
+  it("says so, and fails, when the output cannot be written; a reader that is gone is no failure", () => {
+    const lost = command(Buffer.from("a\n"), [], { fd: 1, code: "ENOSPC" });
+    expect(lost.status).toBe(1);
+    expect(lost.stderr.toString()).toContain("could not be written (ENOSPC)");
+    const gone = command(Buffer.from("a\n"), [], { fd: 1, code: "EPIPE" });
+    expect([gone.status, gone.stderr.toString()]).toEqual([0, ""]);
   });
 });

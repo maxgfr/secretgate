@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { encrypt } from "pqbox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { placeholderFor, PLACEHOLDER_RE } from "../../src/vault/placeholder.js";
 import { Vault, withLock } from "../../src/vault/vault.js";
@@ -130,6 +131,25 @@ describe("Vault", () => {
     expect(vault.secretFor("SECRETGATE_000000000000")).toBeUndefined();
     vault.recordSecret("tok-value", "github-pat", "prompt");
     expect(readdirSync(home).filter((f) => f.startsWith("vault.json.corrupt-"))).toHaveLength(1);
+  });
+
+  it.each([
+    ["an array", []],
+    ["an entry that is no mapping", { SECRETGATE_0123456789ab: "tok-value" }],
+    ["an entry without its value", { SECRETGATE_0123456789ab: { ruleId: "github-pat", firstSeen: "", sources: [] } }],
+  ])("a vault whose entries are not mappings is set aside, in clear or encrypted: %s", (_, entries) => {
+    const text = JSON.stringify({ version: 1, entries });
+    new Vault(home).recordSecret("before", "github-pat", "prompt");
+    const aad = new TextEncoder().encode("secretgate/v2/vault");
+    const ciphertext = encrypt(readFileSync(join(home, "vault.key")), new TextEncoder().encode(text), { aad });
+    for (const kept of [text, JSON.stringify({ version: 2, ciphertext: Buffer.from(ciphertext).toString("base64") })]) {
+      writeFileSync(join(home, "vault.json"), kept);
+      expect(new Vault(home).list()).toEqual([]);
+      const p = new Vault(home).recordSecret("tok-value", "github-pat", "prompt");
+      expect(new Vault(home).secretFor(p)).toBe("tok-value");
+      const aside = readdirSync(home).filter((name) => name.includes(".corrupt-"));
+      expect(aside.map((name) => readFileSync(join(home, name), "utf8"))).toContain(kept);
+    }
   });
 
   it("recordSecrets writes every mapping in one locked cycle", () => {
