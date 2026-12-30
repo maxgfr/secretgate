@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, type SecretgateConfig } from "../config.js";
 import { type DisableState, describeDisable, disableState, recordSession } from "../disable.js";
@@ -26,13 +26,13 @@ import {
   WINDOW_CHARS,
 } from "../redact.js";
 import { canonical, sensitivePathMatch } from "../paths.js";
-import { filterSearchOutput, promptMentions, promptScopeViolations } from "../scope.js";
+import { filterSearchOutput, promptMentions, promptScopeViolations, replaceMention } from "../scope.js";
 import { analyzeShell } from "../shell-paths.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 import { UNRESTORABLE_MARKER } from "../mask-stream.js";
 import type { Seen } from "../verifier/hook.js";
 import { isPatchTool, patchRefused } from "./patch.js";
-import { type PreDecision, preToolPolicy } from "./policy.js";
+import { type PreDecision, preToolPolicy, strongest } from "./policy.js";
 import {
   eventRedactor,
   isAttachmentPayload,
@@ -78,7 +78,7 @@ const PASS: HookResult = { stdout: "", exit: 0 };
 // call — breaking auto mode and ignoring allow rules. "{}" (valid JSON, no
 // decision) is the abstain that works everywhere; the documented "defer" decision
 // value is rejected by Claude Code <= 2.1.212.
-export const DEFER: HookResult = { stdout: "{}", exit: 0 };
+const DEFER: HookResult = { stdout: "{}", exit: 0 };
 
 const FAIL_REASON = "secretgate could not scan this safely (invalid input, scan budget or local storage error)";
 
@@ -229,6 +229,22 @@ const STRUCTURAL_KEYS = new Set([
 ]);
 const isStructural = (key: string, v: unknown): boolean => STRUCTURAL_KEYS.has(key) && typeof v === "string" && v.length <= 256;
 
+// Content blocks whose payload is not text (an MCP tool's screenshot, a
+// recording, a binary resource): the note takes the whole block's place.
+const isMediaBlock = (b: any): boolean =>
+  b !== null &&
+  typeof b === "object" &&
+  (b.type === "image" || b.type === "audio" || b.type === "document" || (b.type === "resource" && typeof b.resource?.blob === "string"));
+
+function withoutMedia(response: object, notice: string): object {
+  const swap = (blocks: unknown[]): unknown[] => blocks.map((b) => (isMediaBlock(b) ? { type: "text", text: notice } : b));
+  if (Array.isArray(response)) return swap(response);
+  const r = response as Record<string, any>;
+  const next = Array.isArray(r.content) ? { ...r, content: swap(r.content) } : r;
+  // A shell command that prints an image: what stands for it is not one.
+  return next.isImage === true ? { ...next, isImage: false } : next;
+}
+
 // The tool's own envelope, every string in it replaced by `notice`: valid for
 // any tool (Agent, WebFetch, MCP, an unknown one) because only values change.
 // Built-in tools whose output shape the notice alone would break (Claude Code
@@ -249,7 +265,7 @@ function withheldEnvelope(toolName: string, response: unknown, notice: string, t
   }
   if (response !== null && typeof response === "object") {
     const mapped = mapStrings(
-      response,
+      withoutMedia(response, notice),
       () => notice,
       (key, v, parent) => isBinaryField(key, v, parent) || isStructural(key, v),
       (k) => k,
@@ -500,7 +516,7 @@ function disabledResult(event: string, input: Record<string, any> | undefined, s
   if (event === "post-tool-use") {
     if (input === undefined || !("tool_response" in input)) return PASS;
     const cfg = load(str(input.cwd));
-    const decision = takeToolDecision(input) ?? taskDecision(input);
+    const decision = decisionFor(input, cfg, true);
     // The scope holds while paused: what PreToolUse decided still applies.
     if (decision) return postToolUse(input, cfg, undefined, decision);
     const filtered = scopeFilter(input, cfg);
@@ -641,7 +657,7 @@ async function handleEnabled(
     case "pre-tool-use":
       return preToolUse(input, cfg, false, opts);
     case "post-tool-use":
-      return postToolUse(input, cfg, await verifierFor(event, cfg), takeToolDecision(input) ?? taskDecision(input));
+      return postToolUse(input, cfg, await verifierFor(event, cfg), decisionFor(input, cfg, false));
     case "post-tool-batch":
       return postToolBatch(input, cfg, await verifierFor(event, cfg), queueScrub);
     case "pre-skill-shell-command":
@@ -708,13 +724,8 @@ interface MentionCopy {
   secretIn?: string[];
   /** for the model, when the prompt passes */
   context: string[];
-}
-
-const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-function replaceMention(text: string, raw: string, replacement: string): string {
-  const re = new RegExp(`(^|[\\s(])@(?:"${escapeRe(raw)}"|${escapeRe(raw)}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
-  return text.replace(re, (_m, lead: string) => lead + replacement);
+  /** mentions that go as they are, not scanned or not to their end */
+  unscanned?: string[];
 }
 
 // The content the host would inline: a regular file, read whole when small
@@ -726,6 +737,21 @@ function mentionedContent(abs: string): string | null | undefined {
     if (!st.isFile()) return undefined;
     if (st.size > SCAN_CAP) return null;
     return readFileSync(abs.replace(/#L?\d+(?:-\d+)?$/, ""), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+// The part of a file too large to scan whole that is scanned all the same.
+function mentionedStart(abs: string): string | undefined {
+  try {
+    const fd = openSync(abs, "r");
+    try {
+      const start = Buffer.alloc(SCAN_CAP);
+      return start.toString("utf8", 0, readSync(fd, start, 0, SCAN_CAP, 0));
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return undefined;
   }
@@ -783,14 +809,26 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
   // Any other file mentioned: the values masked before (a file a Write
   // restored them into, notes that repeat them), then the rules' pass, after
   // the sensitive ones, with its own share of the cap. Past the cap or the
-  // deadline, it goes as it is.
+  // deadline, it goes as it is, and the user is told.
   const known = knownSensitiveValues(vault, cfg.allowlist);
   let scanned = 0;
+  const unscanned = new Set<string>();
   for (const m of promptMentions(prompt, cwd)) {
     if (outside.some((o) => o.raw === m.raw) || out.masked.includes(m.raw) || out.withheld.includes(m.raw)) continue;
-    if (sensitiveHit(m.abs) || performance.now() >= deadline) continue;
-    const content = mentionedContent(m.abs);
-    if (typeof content !== "string" || scanned + content.length > MENTIONS_CAP || isBinaryText(content)) continue;
+    if (sensitiveHit(m.abs)) continue;
+    if (performance.now() >= deadline) {
+      unscanned.add(m.raw);
+      continue;
+    }
+    const whole = mentionedContent(m.abs);
+    // Too large to be read whole: its start is, and the host inlines no more of it.
+    const content = whole === null ? mentionedStart(m.abs) : whole;
+    if (content === undefined || isBinaryText(content)) continue;
+    if (scanned + content.length > MENTIONS_CAP) {
+      unscanned.add(m.raw);
+      continue;
+    }
+    if (whole === null) unscanned.add(m.raw);
     scanned += content.length;
     const seen = maskKnownValues(content, known, deadline);
     let r: ReturnType<typeof redactTextWindowed>;
@@ -798,14 +836,20 @@ function mentionCopy(prompt: string, cfg: SecretgateConfig, cwd: string, vault: 
       r = redactTextWindowed(seen, vault, "claude-code:mention", { allowlist: cfg.allowlist }, deadline);
     } catch (err) {
       if (!(err instanceof ScanBudgetError) && !(err instanceof RedactionUnsettledError)) throw err;
+      unscanned.add(m.raw);
       continue;
     }
-    if (r.findings.length === 0 && seen === content) continue;
-    const masked = r.withheld ? `${r.text}${r.text ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}` : r.text;
+    if (r.findings.length === 0 && seen === content) {
+      if (r.withheld) unscanned.add(m.raw);
+      continue;
+    }
+    unscanned.delete(m.raw);
+    const masked = r.withheld || whole === null ? `${r.text}${r.text ? "\n" : ""}${UNSCANNED_PROMPT_NOTICE}` : r.text;
     out.text = `${replaceMention(out.text, m.raw, `'${m.raw}' (its content follows, its secrets masked by secretgate)`)}\n\n--- ${m.raw} (masked by secretgate) ---\n${masked}\n--- end of ${m.raw} ---`;
     out.masked.push(m.raw);
     (out.secretIn ??= []).push(m.raw);
   }
+  if (unscanned.size > 0) out.unscanned = [...unscanned];
   return out;
 }
 
@@ -846,8 +890,15 @@ function promptDecision(input: Record<string, any>, cfg: SecretgateConfig, opts:
     r.withheld = true;
   }
   if (r.findings.length === 0 && !r.withheld && copy.withheld.length === 0 && copy.masked.length === 0) {
-    if (copy.context.length === 0) return PASS;
-    return { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: copy.context.join("\n") } }), exit: 0 };
+    const passed: HookResult =
+      copy.context.length === 0
+        ? PASS
+        : { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: copy.context.join("\n") } }), exit: 0 };
+    if (!copy.unscanned) return passed;
+    return addSystemMessage(
+      passed,
+      `secretgate: ${copy.unscanned.map((raw) => `@${raw}`).join(", ")} could not be scanned to the end (over ${Math.round(SCAN_CAP / 1e6)} MB, or out of time) and goes with this prompt as it is. No secret was found in the part that was scanned.`,
+    );
   }
   // The copy itself ignores the allowlist: an allowed value is the user's to
   // send in a prompt, not one to keep in a file or to resend.
@@ -1018,13 +1069,12 @@ function preToolUse(input: Record<string, any>, cfg: SecretgateConfig, disabled:
   const call = extractToolCall(String(input.tool_name ?? ""), input.tool_input);
   const policy = preToolPolicy(call, cfg, cwd, { disabled });
   // A read of a background task's output (a shell `tail` of its `<id>.output`) carries the task's decision.
-  const decision = policy && policy.action !== "warn" ? policy : (taskDecision(input) ?? policy);
-  if (decision && decision.action !== "warn") {
-    try {
-      saveToolDecision(input, decision);
-    } catch {
-      // Unwritable state: the output is still redacted as any other.
-    }
+  const task = taskDecision(input);
+  const decision = task ? { ...strongest([policy, task])!, ...(policy?.carries ? { carries: policy.carries } : {}) } : policy;
+  try {
+    saveToolDecision(input, decision && decision.action !== "warn" ? decision : undefined);
+  } catch {
+    // Unwritable state: PostToolUse checks the call again.
   }
   let restored: unknown;
   try {
@@ -1331,6 +1381,18 @@ function updatedOutput(value: unknown, systemMessage?: string): HookResult {
   };
 }
 
+// What PreToolUse decided about a call, or the background task it reads. A
+// call it recorded nothing for was never checked (its hook was cut short, or
+// secretgate's home cannot be written): it is checked now. A write is not:
+// its output is what the agent wrote.
+function decisionFor(input: Record<string, any>, cfg: SecretgateConfig, disabled: boolean): PreDecision | undefined {
+  const taken = takeToolDecision(input);
+  const known = taken ?? taskDecision(input);
+  if (known || taken === null || writesFiles(input)) return known ?? undefined;
+  const late = preToolPolicy(extractToolCall(String(input.tool_name ?? ""), input.tool_input), cfg, str(input.cwd) ?? process.cwd(), { disabled });
+  return late?.action === "warn" ? undefined : late;
+}
+
 const SENSITIVE_UNMASKABLE = "[secretgate withheld this part of the tool output: it comes from a sensitive file and is not text that can be masked]";
 
 // `decision`: what PreToolUse decided about this call. Withheld: every string
@@ -1564,7 +1626,7 @@ function postToolBatch(input: Record<string, any>, cfg: SecretgateConfig, lib: V
     const c = call as Record<string, any>;
     let decision: PreDecision | undefined;
     try {
-      decision = takeToolDecision({ session_id: input.session_id, tool_use_id: c.tool_use_id, tool_name: c.tool_name, tool_input: c.tool_input });
+      decision = takeToolDecision({ session_id: input.session_id, tool_use_id: c.tool_use_id, tool_name: c.tool_name, tool_input: c.tool_input }) ?? undefined;
     } catch {
       decision = undefined;
     }

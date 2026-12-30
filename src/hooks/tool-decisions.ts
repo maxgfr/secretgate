@@ -14,7 +14,9 @@ import type { NormalizedToolCall } from "./tool-call.js";
 // call's id (`tool_use_id`) within its session; a host that sends no id is
 // matched on the tool and its input instead. Consumed by PostToolUse, or by
 // PostToolBatch for a call that failed (no PostToolUse fires for one); an
-// entry neither took is pruned after a day.
+// entry neither took is pruned after a day. A call with nothing to mask or
+// withhold is recorded too (`none`): one with no entry at all was never
+// checked (the hook was cut short, its state could not be written).
 //
 // A shell call run in the background hands its decision on to its task, by
 // the task's id: the reads of that task's output (a Read of `<id>.output`,
@@ -73,8 +75,8 @@ export function firstInSession(input: Record<string, any>, what: string): boolea
   }
 }
 
-/** Remember a PreToolUse decision for the call's PostToolUse. */
-export function saveToolDecision(input: Record<string, any>, decision: PreDecision): void {
+/** Remember a PreToolUse decision for the call's PostToolUse; undefined: checked, nothing to apply. */
+export function saveToolDecision(input: Record<string, any>, decision: PreDecision | undefined): void {
   const path = decisionPath(input);
   if (path) save(path, decision);
 }
@@ -121,10 +123,22 @@ export function taskDecision(input: Record<string, any>): PreDecision | undefine
 // While `uninstall --purge` removes the home, no state brings it back.
 const mayWriteHome = (): boolean => !homeBeingRemoved();
 
-function save(path: string, decision: PreDecision): void {
+// Entries of calls nothing took before the old ones are looked for.
+const PRUNE_FROM = 256;
+
+function save(path: string, decision: PreDecision | undefined): void {
   if (!mayWriteHome()) return;
   const dir = decisionsDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!decision) {
+    try {
+      if (readdirSync(dir).length > PRUNE_FROM) prune(dir);
+    } catch {
+      // Housekeeping only.
+    }
+    writeFileAtomic(path, JSON.stringify({ action: NONE, createdAt: Date.now() }), 0o600);
+    return;
+  }
   try {
     prune(dir);
   } catch {
@@ -144,12 +158,14 @@ function entryDecision(entry: any): PreDecision | undefined {
   return { action: entry.action, reason: entry.reason, ...(entry.values ? { values: entry.values } : {}) };
 }
 
+const NONE = "none";
+
 // A decision was recorded and cannot be read back: the most cautious that
 // still lets the output through.
 const UNREADABLE: PreDecision = { action: "mask-output", reason: "secretgate: the check made before this call ran could not be read back" };
 
-/** The decision PreToolUse recorded for this call, taken (removed); undefined when there is none. */
-export function takeToolDecision(input: Record<string, any>): PreDecision | undefined {
+/** The decision PreToolUse recorded for this call, taken (removed); null when it found nothing to apply, undefined when it recorded nothing. */
+export function takeToolDecision(input: Record<string, any>): PreDecision | null | undefined {
   const path = decisionPath(input);
   if (!path) return undefined;
   const claimed = `${path}.${randomUUID()}.tmp`;
@@ -161,6 +177,7 @@ export function takeToolDecision(input: Record<string, any>): PreDecision | unde
   }
   try {
     const entry = JSON.parse(readFileSync(claimed, "utf8"));
+    if (entry?.action === NONE) return null;
     const decision = entryDecision(entry);
     if (!decision) return UNREADABLE;
     if (Date.now() - entry.createdAt > MAX_AGE_MS) return undefined;
@@ -196,7 +213,7 @@ const COPY_SCAN_LIMIT = 2000;
 // File times are coarse on some file systems (1 s on HFS+).
 const CTIME_SLACK_MS = 2000;
 
-export const copiesDir = (home = defaultVaultHome()): string => join(home, "sensitive-copies");
+const copiesDir = (home = defaultVaultHome()): string => join(home, "sensitive-copies");
 const copyPath = (path: string): string => join(copiesDir(), `${createHash("sha256").update(path).digest("hex")}.json`);
 
 interface CopyEntry {
