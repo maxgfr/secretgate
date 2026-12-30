@@ -24,7 +24,7 @@ import {
   mergeKnown,
   redactReason,
 } from "../redact.js";
-import { accessViolation, filterSearchOutput, promptScopeViolations } from "../scope.js";
+import { accessViolation, filterSearchOutput, promptScopeViolations, replaceMention } from "../scope.js";
 import { defaultVaultHome, Vault } from "../vault/vault.js";
 import { restoreArguments, WrittenCalls } from "./written-calls.js";
 
@@ -123,13 +123,6 @@ function maskedAttachment(path: string, allowlist: UserAllowlist, budget: Attach
   } catch {
     return undefined;
   }
-}
-
-// The text with an @mention of `raw` replaced by `replacement`.
-function withholdMention(text: string, raw: string, replacement: string): string {
-  const esc = escapeRegExp(raw);
-  const re = new RegExp(`(^|[\\s(])@(?:"${esc}"|${esc}(?=[.:]*(?:[\\s,;)'"\`]|$)))`, "g");
-  return text.replace(re, (_m, lead: string) => lead + replacement);
 }
 
 // The plugin runs INSIDE the OpenCode process, so `SECRETGATE_DISABLE=1 opencode`
@@ -396,7 +389,7 @@ const SecretgatePlugin = {
           const user = message?.role === "user" && (part?.type === "text" || part?.type === "file");
           if (!tool && !user) continue;
           // Text sent with [allow-secret] stays as the user typed it.
-          if (user && bypassed.has(String(part?.text))) continue;
+          if (user && part.type === "text" && bypassed.has(String(part.text))) continue;
           try {
             if (!redact) {
               const { allowlist } = loadConfig(cwd);
@@ -430,7 +423,8 @@ const SecretgatePlugin = {
     }
 
     // Screen the draft: off switch, scope, sensitive attachments, redaction.
-    const screenPrompt = async (sessionID: unknown, parts: PromptPart[]): Promise<void> => {
+    // True: the user typed [allow-secret], and what they typed stays as it is.
+    const screenPrompt = async (sessionID: unknown, parts: PromptPart[]): Promise<boolean> => {
       // A subagent's prompt is written by the model (the task tool feeds it
       // through the prompt hook): it is neither the session `secretgate
       // disable` should find, nor one allowed to switch secretgate off.
@@ -482,7 +476,7 @@ const SecretgatePlugin = {
             // A mention outside the scope is taken out of the text, with the reason.
             let text = part.text;
             for (const v of promptScopeViolations(cfg.scopes, part.text, cwd))
-              text = withholdMention(
+              text = replaceMention(
                 text,
                 v.raw,
                 safeReason(`[secretgate withheld @${v.raw}: ${v.reason}]`, "[secretgate withheld a mention outside the project scope]"),
@@ -491,7 +485,7 @@ const SecretgatePlugin = {
           }
         }
       }
-      if (off) return;
+      if (off) return false;
       // An attached sensitive file (an @mention), or a file one was copied
       // to, is replaced by its content, every value in it masked (sensitive
       // mode), or by a note when it cannot be masked; test fixtures are
@@ -512,13 +506,11 @@ const SecretgatePlugin = {
               : `${safeReason(`[secretgate: '${path}' looks sensitive; its content follows, every value masked]`, "[secretgate: a sensitive attachment follows, every value masked]")}\n${masked}`;
         }
       }
-      // [allow-secret] exempts only what the user typed — never attached file
-      // content, which could otherwise carry the tag itself.
-      const bypass = parts.some((p) => typedText(p) && String(p.text).includes(ALLOW_TAG));
-      if (bypass) {
-        for (const p of parts) if (typedText(p)) bypassed.add(String(p.text));
-        if (bypassed.size > 64) bypassed.delete(bypassed.values().next().value!);
-      }
+      // [allow-secret] exempts only what the user typed, the first part —
+      // never attached file content, a text part too by now, which could
+      // otherwise carry the tag itself.
+      const typed = parts[0];
+      const bypass = typedText(typed) && String(typed!.text).includes(ALLOW_TAG);
       let mapped: Array<string | undefined>;
       try {
         const vault = maskingVault();
@@ -527,15 +519,16 @@ const SecretgatePlugin = {
         const known = knownSensitiveValues(vault, cfg.allowlist);
         const until = performance.now() + SCAN_DEADLINE_MS / 4;
         const redact = (text: string): string => rules(maskKnownValues(text, known, until));
-        mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? redact(part.text) : undefined));
+        mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && part === typed) ? redact(part.text) : undefined));
       } catch {
         // Nothing could be masked (a storage error): what would have been
         // scanned is withheld, and the prompt still goes.
-        mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && typedText(part)) ? UNSCANNED_PROMPT_NOTICE : undefined));
+        mapped = parts.map((part) => (typeof part?.text === "string" && !(bypass && part === typed) ? UNSCANNED_PROMPT_NOTICE : undefined));
       }
       parts.forEach((part, i) => {
         if (mapped[i] !== undefined) part.text = mapped[i];
       });
+      return bypass;
     };
 
     // The TUI appends the prompt, as typed, to prompt-history.jsonl before this
@@ -715,7 +708,7 @@ const SecretgatePlugin = {
       for (const file of files) {
         parts.push({ type: "file", url: file?.uri, filename: file?.filename, mime: file?.mime });
       }
-      await screenPrompt(event?.sessionID, parts);
+      const bypass = await screenPrompt(event?.sessionID, parts);
       // Attachments replaced with a note leave the draft; their note rides the
       // prompt text so the model sees what happened.
       const kept: Array<Record<string, unknown>> = [];
@@ -729,6 +722,11 @@ const SecretgatePlugin = {
       }
       let text = typeof parts[0]?.text === "string" ? (parts[0].text as string) : original;
       if (notes.length > 0) text = `${text}\n\n${notes.join("\n\n")}`;
+      // The history hook knows it by the text that is sent, its notes included (masked already).
+      if (bypass) {
+        bypassed.add(text);
+        if (bypassed.size > 64) bypassed.delete(bypassed.values().next().value!);
+      }
       if (typeof prompt.text === "string") prompt.text = text;
       if (files.length > 0) prompt.files = kept;
       // Rewriting the text can shift @mention offsets — drop them rather than

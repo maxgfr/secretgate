@@ -25,7 +25,7 @@ type Written = [path: Array<string | number>, size: number, spans: Array<[start:
 const CALLS_MAX = 20_000;
 /** Size of the file from which only its newer half stays. */
 const FILE_MAX = 4 * 1024 * 1024;
-export const WRITTEN_CALLS_FILE = "opencode-calls.jsonl";
+const WRITTEN_CALLS_FILE = "opencode-calls.jsonl";
 
 const isObject = (value: unknown): value is Record<string | number, any> => value !== null && typeof value === "object";
 
