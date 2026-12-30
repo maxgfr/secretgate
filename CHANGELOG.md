@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+## [1.14.2](https://github.com/maxgfr/secretgate/compare/v1.14.1...v1.14.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cli:** uninstall each Claude Code profile on its own, and describe scopes and masking as they are ([eca99f6](https://github.com/maxgfr/secretgate/commit/eca99f68e3624c4c69a0ad26c94acbcf030c23b8))
+* **engine:** find every URL and curl credential, and keep every rule linear ([85c549e](https://github.com/maxgfr/secretgate/commit/85c549e9bbde2a2100d3152cb8f963be74a025fb))
+* **engine:** find passwords given as an argument, in a .netrc line and in an XML setting ([5d2342a](https://github.com/maxgfr/secretgate/commit/5d2342a34b7b8de8c313d4891c36e68b369332a0))
+* **engine:** leave generated ids, versions, project files and form metadata alone, and search copies faster ([507435f](https://github.com/maxgfr/secretgate/commit/507435f9876073374a22de76ea91fa5ce370da99))
+* **hooks:** keep masking a search for names whose files are read next ([521a577](https://github.com/maxgfr/secretgate/commit/521a5778b954c11c8744d80a61ea20438d9fb9fb))
+* **hooks:** leave alone what only looks like a read of a sensitive file ([53d7f23](https://github.com/maxgfr/secretgate/commit/53d7f235e01f0fb2511021941e0efe4c319291ad))
+* **hooks:** rebuild a prompt once, bound ripgrep filters, and read search modes and script arguments exactly ([06f94a9](https://github.com/maxgfr/secretgate/commit/06f94a9b7de0a33cdcb414d78bdd5704953c18a6))
+* **hooks:** see mentions among punctuation, scan large mentioned files, check again a call that was not ([d332172](https://github.com/maxgfr/secretgate/commit/d332172c5ab3d7f99a053870a93a50a69ff923f8))
+* **install:** follow CLAUDE_CONFIG_DIR, and uninstall every shell block ([5b1bd67](https://github.com/maxgfr/secretgate/commit/5b1bd67d4bbb72b8fae76dc9dac6c986c082e80b))
+* **install:** give settings back byte for byte, leave a foreign OpenCode plugin alone, and finish an interrupted Codex install ([694aa27](https://github.com/maxgfr/secretgate/commit/694aa2725a5960b4166544b57104f4746272252c))
+* **opencode:** read [allow-secret] from what the user typed only ([54ba1b1](https://github.com/maxgfr/secretgate/commit/54ba1b1c07c57c303dc74d769ae52d744171a9b2))
+* **run:** hand piped bytes that are not UTF-8 over as they are ([7195f41](https://github.com/maxgfr/secretgate/commit/7195f4138e14bdae8c138672a0bf4a619b6843ed))
+* **run:** wake an agent up whatever comes with Ctrl-Z, and however long it takes to stop ([9141b51](https://github.com/maxgfr/secretgate/commit/9141b51fa7285dadb6ac64e885d74db53e9938d2))
+* **run:** wake up an agent that suspended itself on Ctrl-Z ([834a12e](https://github.com/maxgfr/secretgate/commit/834a12ecd5495cdc68d6995962df718dc2518997))
+* **shell:** follow a sensitive read through globs, substitutions, heredocs and wrappers ([7183108](https://github.com/maxgfr/secretgate/commit/7183108f908f680c51256decb865a0daa23bdc12))
+* **shell:** read git grep's options as grep's, and a comparison that shows nothing as such ([de0d0dc](https://github.com/maxgfr/secretgate/commit/de0d0dc580541fb62bdf7720f63f07d6c670f56d))
+* **vault:** keep every mapping when a writer is suspended, and answer sooner on a held lock ([54a88dd](https://github.com/maxgfr/secretgate/commit/54a88dddc4483222bf11f7b2b94839483cf879b4))
+* **vault:** never remove another writer's lock ([cab4c96](https://github.com/maxgfr/secretgate/commit/cab4c96baaf135630eaeecc7901f61eff601bd5c))
+* **vault:** take over a stale lock under a guard, so a live one is never moved ([3865100](https://github.com/maxgfr/secretgate/commit/38651002af18f0b5fbe22fb3f700ac806253edb7))
+
+
+### Performance Improvements
+
+* **engine:** search less of the text, and take neither a port nor another command's -u for a credential ([59b20d3](https://github.com/maxgfr/secretgate/commit/59b20d3b473a151d9c60619d4524dad938ad0da8))
+
 ## [1.14.1](https://github.com/maxgfr/secretgate/compare/v1.14.0...v1.14.1) (2026-12-25)
 
 
