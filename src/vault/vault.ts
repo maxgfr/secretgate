@@ -1,6 +1,6 @@
-import { randomBytes, randomUUID, webcrypto } from "node:crypto";
+import { randomBytes, webcrypto } from "node:crypto";
 import { decrypt, encrypt } from "pqbox";
-import { chmodSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
@@ -75,26 +75,36 @@ const sleeper = new Int32Array(new SharedArrayBuffer(4));
 // to disk unrestored. An O_EXCL lock file serialises the cycle; a lock left
 // by a killed process is taken over once stale. On timeout it throws, and the
 // hook fails closed.
-// The file at `path` is the one described by `seen`, not another put there since.
-// (The time too: a file system gives a removed file's number to the next one.)
-function sameFile(path: string, seen: { ino: number; dev: number; mtimeMs: number }): boolean {
-  const now = statSync(path, { throwIfNoEntry: false });
-  return now !== undefined && now.ino === seen.ino && now.dev === seen.dev && now.mtimeMs === seen.mtimeMs;
+const lockAge = (path: string): number => Date.now() - statSync(path).mtimeMs;
+
+// A lock whose owner is gone, removed. One process at a time does it, under a
+// guard of its own, and looks at the lock again once it holds it: several find
+// it stale at once, and the second would remove the fresh one the first took.
+function breakStaleLock(lockPath: string): void {
+  if (lockAge(lockPath) <= LOCK_STALE_MS) return;
+  const guard = `${lockPath}.stale`;
+  let fd: number;
+  try {
+    fd = openSync(guard, "wx", 0o600);
+  } catch {
+    // Another is at it, or died there.
+    if (lockAge(guard) > LOCK_STALE_MS) unlinkSync(guard);
+    return;
+  }
+  try {
+    if (lockAge(lockPath) > LOCK_STALE_MS) unlinkSync(lockPath);
+  } finally {
+    closeSync(fd);
+    unlinkSync(guard);
+  }
 }
 
-// A lock whose owner is gone, removed. Several processes may find it stale at
-// once: each moves it aside first, and one that finds it moved another's fresh
-// lock puts that one back.
-function breakStaleLock(lockPath: string): void {
-  const seen = statSync(lockPath);
-  if (Date.now() - seen.mtimeMs <= LOCK_STALE_MS) return;
-  const aside = `${lockPath}.${randomUUID()}`;
-  renameSync(lockPath, aside);
-  try {
-    if (!sameFile(aside, seen)) linkSync(aside, lockPath);
-  } finally {
-    unlinkSync(aside);
-  }
+// Whether the lock is the one this process holds open: one that outlived its
+// turn (a machine asleep) finds another's there.
+function ownsLock(lockPath: string, fd: number): boolean {
+  const mine = fstatSync(fd);
+  const now = statSync(lockPath, { throwIfNoEntry: false });
+  return now !== undefined && now.ino === mine.ino && now.dev === mine.dev;
 }
 
 /** Exported for tests: one writer at a time, across processes. */
@@ -119,8 +129,7 @@ export function withLock<T>(lockPath: string, fn: () => T): T {
     return fn();
   } finally {
     try {
-      // One that outlived its turn (a machine asleep) finds another's lock here.
-      if (sameFile(lockPath, fstatSync(fd))) unlinkSync(lockPath);
+      if (ownsLock(lockPath, fd)) unlinkSync(lockPath);
     } catch {
       // already gone
     }
