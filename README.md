@@ -4,7 +4,7 @@
 file reads and tool output **before they are sent to the LLM API**, redacts
 them to stable placeholders, and restores the real values locally when the
 agent writes them back. Works with **Claude Code**, **OpenAI Codex CLI** and
-**OpenCode 2**. 100% local — no proxy, no network calls, no keys.
+**OpenCode 2**. 100% local — no proxy, no keys, no network calls from any hook.
 
 Website: <https://secretgate.maxgfr.fr>
 
@@ -121,7 +121,8 @@ anything per-use.
   whole; only blank lines, comments and structure stay. Output that is not text
   is withheld, and so is what could not be masked in time. secretgate's own vault,
   key and salt are withheld whole. `.env.example`/`.sample`/`.template`/`.dist`
-  are read as ordinary files. Paths are resolved first — `..`, `~`, symlinks and
+  (`.env.local.example` too), and documentation or source code named after a key
+  (`id_rsa.md`), are read as ordinary files. Paths are resolved first — `..`, `~`, symlinks and
   case variants all land on the same file. Files under test directories inside
   the project (`tests/`, `fixtures/`, `testdata/`, `__mocks__/`, `examples/`…)
   are ordinary files too: fake keys there are what a security fix has to read,
@@ -165,8 +166,9 @@ anything per-use.
 | Agent tries to switch secretgate off | ⚠️ it runs, with a warning to you | ⚠️ it runs, without a warning (`status` shows the pause) | ⚠️ it runs, with a note in its result |
 | Secret left in the host's local prompt history | ✅ never written raw to `history.jsonl`, but copied raw into the session transcript before the hook runs: both masked by a background pass each turn | ✅ `history.jsonl` masked by a background pass the prompt and Stop hooks start | ✅ `prompt-history.jsonl` and the log (`opencode run`'s command line) masked by a background pass the plugin starts on each prompt and idle |
 
-**Nothing is ever stopped.** No hook denies a call, asks for approval, stops a
-turn or closes a session, and none changes what the host's own permission
+**Nothing is ever stopped.** But for the one ambiguous write described above,
+no hook denies a call. None asks for approval, stops a turn or closes a
+session, and none changes what the host's own permission
 rules decide (see [Failed calls](#coverage-per-agent-honest-threat-model)). A
 prompt the host writes itself always goes through, and leaves a held-back
 copy waiting for its `go` alone: a background task's or a sub-agent's
@@ -965,7 +967,8 @@ building, use `bun tests/e2e/paste-agents.mjs codex`.
 and defaults to `claude-fable-5-1` (`SECRETGATE_TEST_MODEL` overrides it). This
 service test complements the deterministic request-capture tests.
 
-Clean hooks are silent. Path exceptions lift sensitive mode for a file while
+A clean hook changes nothing and says nothing (Claude Code's `PreToolUse` gets an
+empty `{}`). Path exceptions lift sensitive mode for a file while
 keeping the rules' redaction; the agent's own permissions can still deny access.
 OpenCode also scans tool history before model conversion, including restored
 write arguments and errors, for each turn and for the requests it makes of the

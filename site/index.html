@@ -64,7 +64,7 @@ PORT=<span class="cover three">SECRETGATE_80f45ff668f9</span></pre></figure>
       <div><dt>You paste a token in a prompt</dt><dd>The model gets <code>SECRETGATE_a1b2c3d4e5f6</code> instead. The same secret always has the same placeholder, so the agent can still reason about it.</dd></div>
       <div><dt>The agent reads a sensitive file</dt><dd>The read runs. In a <code>.env</code>, a private key, <code>~/.aws</code> or a Terraform state, every value is masked, whether or not a rule knows it.</dd></div>
       <div><dt>A command prints a credential</dt><dd>221 rules converted from gitleaks, plus secretgate’s own, find it in the output. Base64, hex and percent-encoding are decoded one layer deep.</dd></div>
-      <div><dt>The agent writes the placeholder to a file</dt><dd>The real value lands on disk. It comes from a vault on your machine, and the model never had it.</dd></div>
+      <div><dt>The agent writes the placeholder to a file</dt><dd>The real value lands on disk, except in the files your agent loads by itself, such as <code>AGENTS.md</code>. It comes from a vault on your machine, and the model never had it.</dd></div>
       <div><dt>The agent leaves the folders you allow</dt><dd>With a <a href="https://github.com/maxgfr/secretgate#scope">project scope</a>, the call runs and its output is withheld from the model.</dd></div>
       <div><dt>The session ends</dt><dd>Prompt histories and transcripts the agents keep on your disk are masked in the background.</dd></div>
     </dl>
@@ -79,7 +79,7 @@ PORT=<span class="cover three">SECRETGATE_80f45ff668f9</span></pre></figure>
         <h3>One kind of write is refused</h3>
         <p>A single call that writes placeholders both to a file your agent loads on every session, such as <code>AGENTS.md</code>, and to an ordinary one. If the two cannot be told apart, no answer is safe.</p>
         <h3>It stays on your machine</h3>
-        <p>No proxy, no account, no network call. A typical hook took about 50 ms on an Apple Silicon Mac. Long scans of your history run in the background, and no hook waits for them.</p>
+        <p>No proxy, no account, no network call from a hook. A typical hook took about 50 ms on an Apple Silicon Mac. Long scans of your history run in the background, and no hook waits for them.</p>
       </div>
     </div>
   </section>
