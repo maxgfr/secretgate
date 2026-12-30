@@ -389,17 +389,14 @@ function windowStart(text: string, previousEnd: number, previousStart: number): 
  * is whole in one of them.
  */
 export function openPemStart(text: string, from: number, to: number): number | undefined {
-  const begin = text.lastIndexOf("-----BEGIN ", to - 11);
-  if (begin < from) return undefined;
-  const end = text.indexOf("-----END ", begin);
-  if (end !== -1 && end + 9 <= to) {
-    // Closed once its last line is whole: half of that line ends no block a rule knows.
-    const close = text.indexOf("-----", end + 9);
-    const eol = text.indexOf("\n", end);
-    if ((close !== -1 && close + 5 <= to) || (eol !== -1 && eol < to)) return undefined;
-  }
-  const nl = text.lastIndexOf("\n", begin - 1);
-  return Math.max(from, nl + 1);
+  // Only the window is looked at: searching the text from either side would cost its whole length, for each window.
+  const part = text.slice(from, to);
+  const begin = part.lastIndexOf("-----BEGIN ");
+  if (begin < 0) return undefined;
+  const end = part.indexOf("-----END ", begin);
+  // Closed once its last line is whole: half of that line ends no block a rule knows.
+  if (end !== -1 && (part.includes("-----", end + 9) || part.includes("\n", end))) return undefined;
+  return from + part.lastIndexOf("\n", begin) + 1;
 }
 
 /**
@@ -523,8 +520,9 @@ export const UNRESTORABLE_MARKER = "[secretgate:masked]";
 export const SENSITIVE_LATE_NOTICE = "[secretgate withheld the rest of this output: it comes from a sensitive file and could not be masked in time]";
 /** Values masked in one text at most: past it, the rest is withheld (a sensitive file holds far fewer). */
 const MAX_SENSITIVE_VALUES = 20_000;
-/** Lines between two looks at the deadline. */
+/** Lines, or characters, between two looks at the deadline. */
 const DEADLINE_EVERY = 256;
+const DEADLINE_CHARS = 64 * 1024;
 
 interface Span {
   start: number;
@@ -535,12 +533,18 @@ interface Span {
   listed?: boolean;
 }
 
-// An assignment: its key (group 1) and its value (group 2).
+// Every pattern below reads a line of any length in linear time: a sensitive
+// file's line can be long (a certificate, one that a repository made to be
+// slow), and a hook that outlives its host's timeout masks nothing. So none
+// has two runs of the same characters side by side, and the spaces that end a
+// line are cut off before it is read (see withoutEnd), not by the patterns.
+
+// An assignment, without the spaces that end it: its key (group 1) and its value (group 2).
 const ASSIGNMENT =
-  /^[ \t]*(?:-[ \t]+)?(?:(?:export|readonly|local|set|declare[ \t]+-[A-Za-z]+|typeset[ \t]+-[A-Za-z]+)[ \t]+)?["']?([A-Za-z_][\w.-]*)["']?[ \t]*(?:=|:(?=[ \t]|$))[ \t]*(.*?)[ \t]*$/d;
+  /^[ \t]*(?:-[ \t]+)?(?:(?:export|readonly|local|set|declare[ \t]+-[A-Za-z]+|typeset[ \t]+-[A-Za-z]+)[ \t]+)?["']?([A-Za-z_][\w.-]*)["']?[ \t]*(?:=|:(?=[ \t]|$))[ \t]*(.*)$/d;
 // An .npmrc per-registry setting: `//host[:port]/path/:_authToken=value`.
-const NPMRC = /^[ \t]*\/\/[^\s=]*?:[\w.-]+[ \t]*=[ \t]*(.*?)[ \t]*$/d;
-const JSON_STRING = /"(?:[^"\\\n]|\\.)*"/g;
+const NPMRC = /^[ \t]*\/\/[^\s=]*:[\w.-]+[ \t]*=[ \t]*(.*)$/d;
+const JSON_STRING = /"(?:[^"\\\n]|\\.)*"/y;
 const NETRC = /(?:^|[ \t])(?:login|password|passwd|account)[ \t]+(\S+)/dg;
 // A .pgpass line, which never holds a URL (`path:12:https://user:token@host` is no .pgpass).
 const PGPASS = /^(?!.*:\/\/)(?:(?:[^:\\\s]|\\.)*:){4}((?:[^\\\n]|\\.)+)$/d;
@@ -550,9 +554,9 @@ const COMMENT = /^[ \t]*(?:#|\/\/(?=[ \t]|$)|;|<!--)[ \t]*/;
 // Structure only, once placeholders are taken out: brackets, separators, a YAML document marker.
 const STRUCTURE = /^[\s{}[\](),;:]*$|^[ \t]*(?:---|\.\.\.)[ \t]*$/;
 // An INI or TOML section header: `[default]`, `[profile prod]`, `[remote "origin"]`, `[[servers]]`.
-const SECTION = /^[ \t]*\[\[?[A-Za-z_][\w .:/@-]*(?:[ \t]+"[^"\n]*")?\]\]?[ \t]*$/;
+const SECTION = /^[ \t]*\[\[?[A-Za-z_][\w .:/@-]*(?:(?:(?<= )|\t[ \t]*)"[^"\n]*")?\]\]?[ \t]*$/;
 // A word that could be a value rather than a name: digits with letters of both cases, or long and with digits.
-const TOKEN_LIKE = /(?=[\w-]*\d)(?=[\w-]*[a-z])(?=[\w-]*[A-Z])[\w-]{6,}|(?=[\w-]*\d)[\w-]{16,}/;
+const TOKEN_LIKE = /(?<![\w-])(?:(?=[\w-]*\d)(?=[\w-]*[a-z])(?=[\w-]*[A-Z])[\w-]{6,}|(?=[\w-]*\d)[\w-]{16,})/;
 const BLOCK_OPENER = /^[|>](?:[1-9]?[-+]?|[-+][1-9])$/;
 // A comment word that is a plain word: lower case, Capitalized or ALL CAPS letters, or a rule of dashes.
 const PLAIN_WORD = /^[(["'`]*(?:(?:[a-z]+|[A-Z][a-z]+|[A-Z]+)(?:['’-](?:[a-z]+|[A-Z][a-z]+|[A-Z]+))*|[-=*#~_+]+)[)\]"'`.,:;!?]*$/;
@@ -564,9 +568,9 @@ const CREDENTIAL_WORD =
 // `path:12:`, `12:` / `     1\t` / `00001| `, `path:`. A path starts with
 // `/`, `.` or `~`, or has a `/` and a dot in its last part; a URL scheme is no path.
 // No `=` in it: what runs up to a colon through a `KEY=value` is no path.
-const PATH = String.raw`(?:(?:[.~]|\/(?!\/))[^:=\n]*|[^:=\n]*\/[^:=\n/]*\.[^:=\n/]*)`;
+const PATH = String.raw`(?:(?:[.~]|\/(?!\/))[^:=\n]*|(?:[^:=\n/]*\/)+[^:=\n/.]*\.[^:=\n/]*)`;
 // The same, up to the first `-N-` after it: grep's context line (`path-12-`).
-const LAZY_PATH = String.raw`(?:(?:[.~]|\/(?!\/))[^:=\n]*?|[^:=\n]*?\/[^:=\n/]*?\.[^:=\n/]*?)`;
+const LAZY_PATH = String.raw`(?:(?:[.~]|\/(?!\/))[^:=\n]*?|(?:[^:=\n/]*\/)+?[^:=\n/.]*\.[^:=\n/]*?)`;
 // grep's `path:12:` (a match) and `path-12-` (a context line, `-C`).
 const GREP_PREFIX = new RegExp(String.raw`^(?:${PATH}:[ \t]*\d+[:\t→-]|${LAZY_PATH}-\d+-)`);
 const PREFIXES = [GREP_PREFIX, /^[ \t]*\d+(?:[:\t→|-]|[ \t]+(?=\S))/, new RegExp(String.raw`^${PATH}:(?!\/\/)`)];
@@ -585,6 +589,14 @@ export function isBinaryText(text: string): boolean {
   }
   return odd > 0 && odd * 10 > text.length;
 }
+
+/** Where `s` ends without its last spaces and tabs. */
+function endOf(s: string): number {
+  let end = s.length;
+  while (end > 0 && (s[end - 1] === " " || s[end - 1] === "\t")) end--;
+  return end;
+}
+const withoutEnd = (s: string): string => s.slice(0, endOf(s));
 
 /** Nothing to mask in this piece: empty, or placeholders, markers and separators only. */
 export const nothingLeft = (s: string): boolean => !/[^\s"'`,;]/.test(s.replace(PLACEHOLDER_RE, "").replaceAll(UNRESTORABLE_MARKER, ""));
@@ -607,7 +619,8 @@ function closingQuote(value: string): number {
 // The spans of a comment's text (`body`, at `offset` in its line): a
 // commented-out assignment's value, nothing for plain words, else all of it.
 function commentSpans(body: string, offset: number): Span[] {
-  const text = body.replace(/[ \t]*(?:-->)?[ \t]*$/, "");
+  const trimmed = withoutEnd(body);
+  const text = trimmed.endsWith("-->") ? withoutEnd(trimmed.slice(0, -3)) : trimmed;
   if (!text) return [];
   const a = ASSIGNMENT.exec(text);
   if (a) return [...keySpans(a, offset), ...(a[2] ? assignmentValue(a[2], offset + a.indices![2]![0]).spans : [])];
@@ -666,7 +679,11 @@ function jsonValues(line: string): { spans: Span[]; only: boolean } {
   let found = false;
   let residual = "";
   let at = 0;
-  for (const m of line.matchAll(JSON_STRING)) {
+  for (let quote = line.indexOf('"'); quote !== -1; quote = line.indexOf('"', JSON_STRING.lastIndex)) {
+    JSON_STRING.lastIndex = quote;
+    const m = JSON_STRING.exec(line);
+    // One that does not close: every quote after it is escaped, and none of them closes either.
+    if (!m) break;
     const end = m.index + m[0].length;
     residual += line.slice(at, m.index);
     at = end;
@@ -705,13 +722,14 @@ function understood(line: string, state: LineState): Span[] | undefined {
   const bare = line.replace(PLACEHOLDER_RE, "");
   if (!line.trim() || STRUCTURE.test(bare)) return [];
   if (SECTION.test(bare) && !TOKEN_LIKE.test(bare)) return [];
-  const npm = NPMRC.exec(line);
+  const trimmed = withoutEnd(line);
+  const npm = NPMRC.exec(trimmed);
   if (npm) return npm[1] ? assignmentValue(npm[1], npm.indices![1]![0]).spans : [];
   const comment = COMMENT.exec(line);
   if (comment) return commentSpans(line.slice(comment[0].length), comment[0].length);
   const spans: Span[] = [];
   let known = false;
-  const a = ASSIGNMENT.exec(line);
+  const a = ASSIGNMENT.exec(trimmed);
   if (a) {
     known = true;
     const v = a[2] ? assignmentValue(a[2], a.indices![2]![0], /^[ \t]*(?:-[ \t]+)?"/.test(line)) : { spans: [] };
@@ -725,7 +743,7 @@ function understood(line: string, state: LineState): Span[] | undefined {
     spans.push({ start: s, end: e });
   }
   // Not when its first field is a path (grep's `path:12:…`, read after its prefix), nor JSON (`{"a":1,"b":2,…}`).
-  if (!a && !/^[ \t]*(?:[.~]|[^:\n]*\/|[[{]*")/.test(line)) {
+  if (!a && !/^[ \t]*(?:[.~]|[[{]*")|^[^:\n]*\//.test(line)) {
     const p = PGPASS.exec(line);
     if (p) {
       known = true;
@@ -761,7 +779,7 @@ function understood(line: string, state: LineState): Span[] | undefined {
 // The spans to mask in one line (offsets within it).
 function lineSpans(line: string, state: LineState): Span[] {
   const body = (from: number): Span[] => {
-    const end = line.replace(/[ \t]+$/, "").length;
+    const end = endOf(line);
     return end > from && !nothingLeft(line.slice(from, end)) ? [{ start: from, end }] : [];
   };
   // Inside a value that runs on: up to its closing quote, or the whole line;
@@ -855,9 +873,13 @@ export function sensitiveSpans(
   let open = { at: 0, state: { ...from } };
   let p = 0;
   let n = 0;
+  let looked = 0;
   const lineAt = (from: number, to: number): string => text.slice(from, text[to - 1] === "\r" ? to - 1 : to);
   for (let at = 0; at < text.length; n++) {
-    if (n % DEADLINE_EVERY === 0 && (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES)) return { spans: out, stop: at, open };
+    if (n % DEADLINE_EVERY === 0 || at - looked > DEADLINE_CHARS) {
+      looked = at;
+      if (performance.now() > deadline || out.length > MAX_SENSITIVE_VALUES) return { spans: out, stop: at, open };
+    }
     open = { at, state: { ...state } };
     const nl = text.indexOf("\n", at);
     let lineEnd = nl === -1 ? text.length : nl;

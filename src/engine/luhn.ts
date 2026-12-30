@@ -1,11 +1,6 @@
-export interface LuhnOptions {
-  stripSeparators?: boolean;
-}
-
 // Luhn checksum — used to keep the credit-card rule from firing on arbitrary
 // digit runs (only checksum-valid numbers count as findings).
-export function luhnValid(input: string, options: LuhnOptions = {}): boolean {
-  const s = options.stripSeparators ? input.replace(/[ -]/g, "") : input;
+export function luhnValid(s: string): boolean {
   if (s.length === 0 || !/^\d+$/.test(s)) return false;
   let sum = 0;
   let double = false;
