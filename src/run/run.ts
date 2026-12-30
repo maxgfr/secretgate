@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
-import { StringDecoder } from "node:string_decoder";
+import { byteDecoder, encodeBytes } from "../bytes.js";
 import type { Io } from "../cli.js";
 import { loadConfig } from "../config.js";
 import { disableState } from "../disable.js";
@@ -102,7 +102,7 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
     });
     if (typeof input === "string") {
       child.stdin?.on("error", () => {});
-      child.stdin?.end(input);
+      child.stdin?.end(encodeBytes(input));
     } else if (input !== undefined) {
       const stdin = child.stdin;
       stdin?.on("error", () => {});
@@ -110,7 +110,7 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
         try {
           for await (const chunk of input.chunks) {
             if (!stdin || stdin.destroyed) break;
-            if (!stdin.write(chunk)) await new Promise((r) => stdin.once("drain", r).once("close", r));
+            if (!stdin.write(encodeBytes(chunk))) await new Promise((r) => stdin.once("drain", r).once("close", r));
           }
         } catch {
           // A read error ends it: what came is forwarded.
@@ -208,7 +208,7 @@ async function maskStdin(io: Io, mask: (text: string) => string): Promise<{ text
   try {
     if (io.stdin) out.push(masker.push(await io.stdin()));
     else {
-      const decoder = new StringDecoder("utf8");
+      const decoder = byteDecoder();
       const reader = process.stdin[Symbol.asyncIterator]();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const first = reader.next();
@@ -229,7 +229,7 @@ function lateInput(
   first: Promise<IteratorResult<unknown>>,
   reader: AsyncIterator<unknown>,
   masker: ReturnType<typeof createWindowMasker>,
-  decoder: StringDecoder,
+  decoder: ReturnType<typeof byteDecoder>,
 ): LateInput {
   async function* chunks(): AsyncGenerator<string> {
     try {

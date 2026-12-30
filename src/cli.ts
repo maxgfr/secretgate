@@ -15,6 +15,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { byteDecoder } from "./bytes.js";
 import { loadConfig, projectConfigFiles, readJsonFile, type SecretgateConfig, setTrust } from "./config.js";
 import { describeScope, pathOutOfScope } from "./scope.js";
 import {
@@ -452,7 +453,13 @@ async function cmdScan(args: string[], io: Io): Promise<number> {
 }
 
 async function cmdPipe(_args: string[], io: Io): Promise<number> {
-  const text = await readIoStdin(io);
+  let text = "";
+  if (io.stdin) text = await io.stdin();
+  else {
+    const decoder = byteDecoder();
+    for await (const chunk of process.stdin) text += decoder.write(chunk);
+    text += decoder.end();
+  }
   const cfg = loadConfig(process.cwd());
   const vault = new Vault();
   let r: ReturnType<typeof redactText>;
