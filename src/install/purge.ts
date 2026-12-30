@@ -251,12 +251,12 @@ const HOME_ENTRIES = new Set([
   "verifier",
   "verifier-batch",
 ]);
-// What follows a known name in one of its siblings: a lock (`vault.json.lock`, and its
-// guard, `vault.json.lock.stale`),
-// an atomic write's temporary file (`<name>.<pid>.<hex>.tmp`, fs-atomic.ts), a
+// What follows a known name in one of its siblings: a lock (`vault.json.lock`,
+// its guard, `vault.json.lock.stale`, and the one 1.14 took over a stale lock
+// with, `vault.json.lock.<uuid>`), an atomic write's temporary file (`<name>.<pid>.<hex>.tmp`, fs-atomic.ts), a
 // corrupt vault set aside (`vault.json.corrupt-<time>-<hex>`). Nothing else:
 // `run.sh` or `config.json.bak` is not secretgate's.
-const OUR_SUFFIX = /^\.(?:lock(?:\.stale)?|\d+\.[0-9a-f]{8}\.tmp|corrupt-[\w-]+)$/;
+const OUR_SUFFIX = /^\.(?:lock(?:\.(?:stale|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))?|\d+\.[0-9a-f]{8}\.tmp|corrupt-[\w-]+)$/;
 const ourHomeEntry = (name: string): boolean =>
   HOME_ENTRIES.has(name) || [...HOME_ENTRIES].some((known) => name.startsWith(`${known}.`) && OUR_SUFFIX.test(name.slice(known.length)));
 // What only secretgate's home holds: the vault, its key and salt, the pinned

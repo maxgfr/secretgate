@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -33,6 +33,22 @@ const NEXT = `${JSON.stringify({ theme: "dark", note: "élève", hooks: ["a", "b
 it("writes a text to its end when the system takes it in parts", () => {
   rewriteFileAtomic(file, NEXT);
   expect(readFileSync(file, "utf8")).toBe(NEXT);
+});
+
+it.runIf(process.platform !== "win32")("keeps every permission bit, those the umask would take included", () => {
+  const link = join(dir, "link.json");
+  symlinkSync(file, link);
+  chmodSync(file, 0o660);
+  const umask = process.umask(0o022);
+  try {
+    rewriteFileAtomic(link, NEXT);
+    expect(statSync(file).mode & 0o7777).toBe(0o660);
+    // A file that did not exist takes the umask, as any new file.
+    rewriteFileAtomic(join(dir, "new.json"), NEXT, 0o666);
+    expect(statSync(join(dir, "new.json")).mode & 0o7777).toBe(0o644);
+  } finally {
+    process.umask(umask);
+  }
 });
 
 it("keeps the file as it was when the disk is full before the end", () => {

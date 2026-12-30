@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { installShell, uninstallShell } from "../../src/install/shell.js";
+import { installedRcPaths, installShell, uninstallShell } from "../../src/install/shell.js";
 
 vi.mock("node:fs", { spy: true });
 
@@ -80,6 +80,39 @@ it.each([
     expect(fs.statSync(rc).mtimeMs).toBe(changedTime * 1000);
     expect(fs.readdirSync(home).filter((name) => name.endsWith(".tmp"))).toEqual([]);
     expect(fs.existsSync(join(home, "shell-rc.json"))).toBe(action === "uninstall");
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("knows of a custom rc file before it writes to it, so that a kill right after is undone by uninstall", async () => {
+  const home = fs.mkdtempSync(join(tmpdir(), "secretgate-shell-kill-"));
+  vi.stubEnv("SECRETGATE_HOME", home);
+  const actual = join(home, "actual");
+  const rc = join(home, "extra");
+  fs.writeFileSync(actual, "# h\u00e9\r\nexport X=1");
+  fs.symlinkSync(actual, rc);
+  fs.mkdirSync(join(home, "bin"));
+  fs.writeFileSync(join(home, "bin", "secretgate"), "#!/bin/sh\nprintf '_secretgate_wrap() { run --; }\n_secretgate_wrap claude'\n", { mode: 0o755 });
+  try {
+    const { renameSync } = await vi.importActual<typeof fs>("node:fs");
+    const target = fs.realpathSync(rc);
+    let known: string[] | undefined;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (to === target) known ??= installedRcPaths();
+      renameSync(from, to);
+    });
+    installShell("zsh", rc);
+    expect(known).toEqual([rc]);
+    expect(uninstallShell(rc)).toBe(true);
+    expect(fs.readFileSync(actual, "utf8")).toBe("# h\u00e9\r\nexport X=1");
+    expect(installedRcPaths()).toEqual([]);
+    // Killed before the write: nothing to take out, and the file is forgotten.
+    fs.writeFileSync(join(home, "shell-rc.json"), JSON.stringify([rc]));
+    expect(uninstallShell(rc)).toBe(false);
+    expect(installedRcPaths()).toEqual([]);
   } finally {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();

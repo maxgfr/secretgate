@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { rewriteFileAtomic } from "../fs-atomic.js";
+import { rewriteFileAtomic, writeFileAtomic } from "../fs-atomic.js";
+import { withLock } from "../vault/vault.js";
 import { type HookPosition, placeOurGroup } from "./hook-groups.js";
 import { isSecretgateHook } from "./hook-marker.js";
-import { assertWithin, canonicalize, type EditReport, editJsonFile, SettingsParseError } from "./json-merge.js";
+import { assertWithin, backUp, type EditReport, mutateSettings, parseSettings } from "./json-merge.js";
+import { nextRestorePoint, restoredText, type RestorePoint, sha256 } from "./restore-point.js";
+import { canonicalize } from "./source-edit.js";
 import {
   assertSafeTomlEdit,
   configDefinesHooks,
@@ -74,12 +77,15 @@ function hookTrustHash(event: string, group: HookGroup, handler: HookGroup["hook
 
 type HooksRoot = { hooks?: Record<string, HookGroup[]> };
 
-function ourHookTrustEntries(hooksPath: string, root: HooksRoot = JSON.parse(readFileSync(hooksPath, "utf8")) as HooksRoot): HookTrustEntry[] {
+function ourHookTrustEntries(hooksPath: string, root: HooksRoot): HookTrustEntry[] {
   const entries: HookTrustEntry[] = [];
   for (const { event } of EVENTS) {
-    for (const [groupIndex, group] of (root.hooks?.[event] ?? []).entries()) {
-      for (const [handlerIndex, handler] of (group.hooks ?? []).entries()) {
-        if (typeof handler.command !== "string" || !isSecretgateHook(handler.command, "codex")) continue;
+    const groups = root.hooks?.[event];
+    if (!Array.isArray(groups)) continue;
+    for (const [groupIndex, group] of groups.entries()) {
+      if (!Array.isArray(group?.hooks)) continue;
+      for (const [handlerIndex, handler] of group.hooks.entries()) {
+        if (typeof handler?.command !== "string" || !isSecretgateHook(handler.command, "codex")) continue;
         entries.push({
           key: `${hooksPath}:${EVENT_KEY[event]}:${groupIndex}:${handlerIndex}`,
           trustedHash: hookTrustHash(event, group, handler),
@@ -94,7 +100,7 @@ export function codexWiringStatus(codexDir: string): { trusted: number; expected
   try {
     const hooksPath = join(realpathSync(codexDir), "hooks.json");
     const config = readFileSync(join(codexDir, "config.toml"), "utf8");
-    const entries = ourHookTrustEntries(hooksPath);
+    const entries = ourHookTrustEntries(hooksPath, JSON.parse(readFileSync(hooksPath, "utf8")) as HooksRoot);
     const trust = readHookTrust(config);
     const trusted = entries.filter((entry) => {
       const state = trust.get(entry.key);
@@ -109,35 +115,101 @@ export function codexWiringStatus(codexDir: string): { trusted: number; expected
 // Codex's files are the user's own, never a project's: a link may lead
 // anywhere in the user's home (a dotfiles checkout), or stay next to the
 // Codex directory when that one lives elsewhere (CODEX_HOME).
-function codexTree(codexDir: string): string[] {
+function assertCodexTree(codexDir: string): void {
   const within = [homedir(), dirname(resolve(codexDir))];
   assertWithin(join(codexDir, "hooks.json"), within);
   assertWithin(join(codexDir, "config.toml"), within);
-  return within;
 }
 
-// hooks.json as editJsonFile will read it, to plan the config.toml edit
-// before either file is written.
-function readHooksRoot(path: string): Record<string, any> {
-  if (!existsSync(path)) return {};
-  const text = readFileSync(path, "utf8");
-  if (text.trim() === "") return {};
-  let root: unknown;
+const readText = (path: string): string | undefined => (existsSync(path) ? readFileSync(path, "utf8") : undefined);
+
+function readRecord(path: string): Record<string, any> | undefined {
   try {
-    root = JSON.parse(text);
-  } catch (err) {
-    throw new SettingsParseError(path, err instanceof Error ? err.message : "parse error");
+    const record: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return record !== null && typeof record === "object" ? record : undefined;
+  } catch {
+    return undefined;
   }
-  if (root === null || typeof root !== "object" || Array.isArray(root)) throw new SettingsParseError(path, "top level is not an object");
-  return root as Record<string, any>;
 }
 
-function writeTextWithBackup(path: string, content: string): void {
-  if (existsSync(path)) {
-    const stamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
-    copyFileSync(path, `${path}.secretgate-backup-${stamp}`);
+// hooks.json and config.toml are one thing in two files: the trust Codex keeps
+// in the second names hooks by their position in the first. So one secretgate
+// process at a time plans and writes them (LOCK), and before the first of the
+// two is replaced, what both are to hold is on disk (PENDING): after a run that
+// died in between, the next one starts from there.
+const LOCK = ".secretgate.lock";
+const PENDING = ".secretgate-pending.json";
+// The restore points of both files (see restore-point.ts).
+const OWNERSHIP = "hooks.json.secretgate-ownership.json";
+
+/** The two files' texts; undefined: no such file. */
+interface Pair {
+  hooks?: string | undefined;
+  config?: string | undefined;
+}
+interface Plan {
+  next: Pair;
+  /** The restore points to keep; none: secretgate is out of both files. */
+  points?: (backups: Pair) => { hooks?: RestorePoint | undefined; config?: RestorePoint | undefined };
+}
+interface PairUpdate {
+  hooks: EditReport;
+  configChanged: boolean;
+  next: Pair;
+}
+
+// Where a run that died halfway was going, when each file is still what it
+// read or what it meant to write, and one of them already the latter.
+// Anything else was written since: its plan is out of date.
+function finished(disk: Pair, pendingPath: string): Pair {
+  const pending = readRecord(pendingPath);
+  const at = (["hooks", "config"] as const).map((name) => {
+    const text = disk[name];
+    if (typeof pending?.[name]?.after !== "string") return undefined;
+    if (text === pending[name].after) return "after";
+    return (text === undefined ? null : sha256(text)) === pending[name].before ? "before" : undefined;
+  });
+  if (!pending || at.includes(undefined) || !at.includes("after")) return disk;
+  return { hooks: pending.hooks.after, config: pending.config.after };
+}
+
+function updatePair(codexDir: string, hooksPath: string, dryRun: boolean, plan: (now: Pair, record: Record<string, any> | undefined) => Plan): PairUpdate {
+  const configPath = join(codexDir, "config.toml");
+  const [pendingPath, ownershipPath] = [join(codexDir, PENDING), join(codexDir, OWNERSHIP)];
+  const attempt = (stillOurs?: () => void): PairUpdate => {
+    const disk: Pair = { hooks: readText(hooksPath), config: readText(configPath) };
+    const { next, points } = plan(finished(disk, pendingPath), readRecord(ownershipPath));
+    const hooksChanged = next.hooks !== undefined && next.hooks !== disk.hooks;
+    const configChanged = next.config !== undefined && next.config !== disk.config;
+    const report: PairUpdate = { hooks: { path: hooksPath, changed: hooksChanged }, configChanged, next };
+    if (!stillOurs) return report;
+
+    stillOurs();
+    const backups: Pair = {
+      hooks: hooksChanged && disk.hooks !== undefined ? backUp(hooksPath) : undefined,
+      config: configChanged && disk.config !== undefined ? backUp(configPath) : undefined,
+    };
+    if (points) writeFileAtomic(ownershipPath, `${JSON.stringify(points(backups), null, 2)}\n`, 0o600);
+    if (hooksChanged && configChanged) {
+      const entry = (before: string | undefined, after: string | undefined) => ({ before: before === undefined ? null : sha256(before), after });
+      // config.toml can hold keys: nobody else reads this one either.
+      writeFileAtomic(pendingPath, JSON.stringify({ hooks: entry(disk.hooks, next.hooks), config: entry(disk.config, next.config) }), 0o600);
+    }
+    if (hooksChanged) rewriteFileAtomic(hooksPath, next.hooks!);
+    if (configChanged) rewriteFileAtomic(configPath, next.config!);
+    rmSync(pendingPath, { force: true });
+    if (!points) rmSync(ownershipPath, { force: true });
+    if (backups.hooks) report.hooks.backupPath = backups.hooks;
+    return report;
+  };
+  if (dryRun) return attempt();
+  try {
+    return withLock(join(codexDir, LOCK), attempt);
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("vault is locked"))
+      throw new Error(`another secretgate process is changing ${codexDir}: nothing was changed, run this again`);
+    throw err;
   }
-  rewriteFileAtomic(path, content);
 }
 
 // Other tools' handlers that changed position in hooks.json, per event.
@@ -175,50 +247,56 @@ export interface CodexInstallReport {
 // be edited safely stops the install with hooks.json untouched too.
 export function installCodex({ codexDir, command }: { codexDir: string; command: string }): CodexInstallReport {
   mkdirSync(codexDir, { recursive: true });
-  const within = codexTree(codexDir);
+  assertCodexTree(codexDir);
   const hooksPath = join(realpathSync(codexDir), "hooks.json");
-  let moved: Moves = [];
-  const wire = (root: Record<string, any>): void => {
-    moved = [];
-    root.hooks ??= {};
-    for (const { event, arg, matcher, quiet } of EVENTS) {
-      const group: HookGroup = {
-        ...(matcher ? { matcher } : {}),
-        hooks: [{ type: "command", command: `${command} hook codex ${arg}`, timeout: 30, ...(quiet ? {} : { statusMessage: "secretgate" }) }],
-      };
-      const placed = placeOurGroup(root.hooks[event], ours, group);
-      root.hooks[event] = placed.groups;
-      moved.push(...placed.moved.map((m) => ({ event, ...m })));
-    }
-  };
-  const planned = structuredClone(readHooksRoot(hooksPath));
-  wire(planned);
-  const mine = ourHookTrustEntries(hooksPath, planned as HooksRoot);
+  const { hooks, configChanged } = updatePair(codexDir, hooksPath, false, (now, record) => {
+    const moved: Moves = [];
+    const wasOurs = ourHookTrustEntries(hooksPath, parseSettings(hooksPath, now.hooks));
+    const hooksText = mutateSettings(hooksPath, now.hooks, (root) => {
+      root.hooks ??= {};
+      for (const { event, arg, matcher, quiet } of EVENTS) {
+        const group: HookGroup = {
+          ...(matcher ? { matcher } : {}),
+          hooks: [{ type: "command", command: `${command} hook codex ${arg}`, timeout: 30, ...(quiet ? {} : { statusMessage: "secretgate" }) }],
+        };
+        const placed = placeOurGroup(root.hooks[event], ours, group);
+        root.hooks[event] = placed.groups;
+        moved.push(...placed.moved.map((m) => ({ event, ...m })));
+      }
+    })!;
+    const mine = ourHookTrustEntries(hooksPath, parseSettings(hooksPath, hooksText));
 
-  const configPath = join(codexDir, "config.toml");
-  const current = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
-  const featureEdit = enableHooksFeature(current);
-  const legacyPath = resolve(codexDir, "hooks.json");
-  const legacyKeys = legacyPath === hooksPath ? [] : mine.map((entry) => entry.key.replace(hooksPath, legacyPath));
-  const migrated = removeHookTrust(featureEdit.content, legacyKeys);
-  const moves = trustMoves(moved, [hooksPath, legacyPath]);
-  const carried = moveHookTrust(migrated.content, moves);
-  const stale = staleTrust(
-    carried.content,
-    hooksPath,
-    mine,
-    mine.map((e) => e.key),
-  );
-  const pruned = removeHookTrust(carried.content, stale);
-  const trustEdit = upsertHookTrust(pruned.content, mine);
-  assertSafeTomlEdit(current, trustEdit.content, [...legacyKeys, ...moves.keys(), ...moves.values(), ...stale, ...mine.map((e) => e.key)]);
+    const current = now.config ?? "";
+    const featureEdit = enableHooksFeature(current);
+    const legacyPath = resolve(codexDir, "hooks.json");
+    const legacyKeys = legacyPath === hooksPath ? [] : mine.map((entry) => entry.key.replace(hooksPath, legacyPath));
+    const migrated = removeHookTrust(featureEdit.content, legacyKeys);
+    const moves = trustMoves(moved, [hooksPath, legacyPath]);
+    const carried = moveHookTrust(migrated.content, moves);
+    const stale = staleTrust(
+      carried.content,
+      hooksPath,
+      mine,
+      mine.map((e) => e.key),
+    );
+    const pruned = removeHookTrust(carried.content, stale);
+    const config = upsertHookTrust(pruned.content, mine).content;
+    assertSafeTomlEdit(current, config, [...legacyKeys, ...moves.keys(), ...moves.values(), ...stale, ...mine.map((e) => e.key)]);
 
-  const hooksReport = editJsonFile(hooksPath, wire, { within });
-  const configChanged = trustEdit.content !== current;
-  if (configChanged) writeTextWithBackup(configPath, trustEdit.content);
+    // Nothing of an earlier install in either file: this is what an uninstall gives back.
+    const configClean = stale.length === 0 && !migrated.changed && mine.every((e) => !current.includes(e.trustedHash)) && !disableHooksFeature(current).changed;
+    const clean = wasOurs.length === 0 && configClean;
+    return {
+      next: { hooks: hooksText, config },
+      points: (backups) => ({
+        hooks: nextRestorePoint({ previous: record?.hooks, before: now.hooks, after: hooksText, backupPath: backups.hooks, clean }),
+        config: nextRestorePoint({ previous: record?.config, before: now.config, after: config, backupPath: backups.config, clean }),
+      }),
+    };
+  });
 
   return {
-    hooks: hooksReport,
+    hooks,
     configChanged,
     guidance: [
       "codex: tool outputs are protected with PostToolUse block-and-replace: when a secret is found, Codex rejects the raw result and gives the model only Secretgate's locally redacted replacement.",
@@ -252,30 +330,26 @@ export function uninstallCodex({ codexDir, dryRun = false }: { codexDir: string;
   config?: string;
   hooksRoot?: Record<string, any>;
 } {
-  const within = codexTree(codexDir);
+  assertCodexTree(codexDir);
   const hooksPath = existsSync(codexDir) ? join(realpathSync(codexDir), "hooks.json") : resolve(codexDir, "hooks.json");
-  const hooksExist = existsSync(hooksPath);
-  const mine = hooksExist ? ourHookTrustEntries(hooksPath) : [];
-  let moved: Moves = [];
-  const unwire = (root: Record<string, any>): void => {
-    moved = [];
-    if (!root.hooks || typeof root.hooks !== "object") return;
-    for (const { event } of EVENTS) {
-      if (!Array.isArray(root.hooks[event])) continue;
-      const placed = placeOurGroup(root.hooks[event], ours, undefined);
-      moved.push(...placed.moved.map((m) => ({ event, ...m })));
-      if (placed.groups.length > 0) root.hooks[event] = placed.groups;
-      else delete root.hooks[event];
-    }
-    if (Object.keys(root.hooks).length === 0) delete root.hooks;
-  };
-  const planned: Record<string, any> = hooksExist ? structuredClone(readHooksRoot(hooksPath)) : {};
-  if (hooksExist) unwire(planned);
+  const plan = (now: Pair, record: Record<string, any> | undefined): Plan => {
+    const moved: Moves = [];
+    const mine = ourHookTrustEntries(hooksPath, parseSettings(hooksPath, now.hooks));
+    const unwired = mutateSettings(hooksPath, now.hooks, (root) => {
+      if (!root.hooks || typeof root.hooks !== "object") return;
+      for (const { event } of EVENTS) {
+        if (!Array.isArray(root.hooks[event])) continue;
+        const placed = placeOurGroup(root.hooks[event], ours, undefined);
+        moved.push(...placed.moved.map((m) => ({ event, ...m })));
+        if (placed.groups.length > 0) root.hooks[event] = placed.groups;
+        else delete root.hooks[event];
+      }
+      if (Object.keys(root.hooks).length === 0) delete root.hooks;
+    });
+    const hooks = (now.hooks === undefined ? undefined : restoredText(hooksPath, now.hooks, record?.hooks)) ?? unwired;
+    const current = now.config;
+    if (current === undefined) return { next: { hooks } };
 
-  const configPath = join(codexDir, "config.toml");
-  const current = existsSync(configPath) ? readFileSync(configPath, "utf8") : undefined;
-  let next = current;
-  if (current !== undefined) {
     const trustKeys = mine.map((entry) => entry.key);
     const removed = removeHookTrust(current, trustKeys);
     // Taking ours out moves every entry after it: their trust goes along.
@@ -288,18 +362,24 @@ export function uninstallCodex({ codexDir, dryRun = false }: { codexDir: string;
     // theirs: then only what secretgate marked as its own goes (its
     // `hooks = true # secretgate` line), and a managed block Codex wrote more
     // settings into stays.
-    if (hasHandlers((planned as HooksRoot).hooks) || configDefinesHooks(pruned.content)) next = pruned.content;
-    else next = disableHooksFeature(pruned.content, { markedOnly: configHasPlugins(pruned.content) }).content;
-    assertSafeTomlEdit(current, next, [...trustKeys, ...moves.keys(), ...moves.values(), ...stale]);
-  }
+    const gateStays = hasHandlers((parseSettings(hooksPath, hooks) as HooksRoot).hooks) || configDefinesHooks(pruned.content);
+    const config = gateStays
+      ? pruned.content
+      : (restoredText(join(codexDir, "config.toml"), current, record?.config) ??
+        disableHooksFeature(pruned.content, { markedOnly: configHasPlugins(pruned.content) }).content);
+    assertSafeTomlEdit(current, config, [...trustKeys, ...moves.keys(), ...moves.values(), ...stale]);
+    return { next: { hooks, config } };
+  };
 
-  const configChanged = current !== undefined && next !== current;
-  if (dryRun) {
-    assertWithin(hooksPath, within);
-    const changed = hooksExist && JSON.stringify(planned) !== JSON.stringify(readHooksRoot(hooksPath));
-    return { hooks: { path: hooksPath, changed }, configChanged, config: next, ...(hooksExist ? { hooksRoot: planned } : {}) };
-  }
-  const hooksReport: EditReport = hooksExist ? editJsonFile(hooksPath, unwire, { within }) : { path: hooksPath, changed: false };
-  if (configChanged) writeTextWithBackup(configPath, next!);
-  return { hooks: hooksReport, configChanged, config: next, ...(hooksExist ? { hooksRoot: planned } : {}) };
+  let done = updatePair(codexDir, hooksPath, true, plan);
+  // Nothing to take out: nothing is written, not even the lock.
+  const ownFiles = [LOCK, PENDING, OWNERSHIP].some((name) => existsSync(join(codexDir, name)));
+  if (!dryRun && (done.hooks.changed || done.configChanged || ownFiles)) done = updatePair(codexDir, hooksPath, false, plan);
+  const { hooks, config } = done.next;
+  return {
+    hooks: done.hooks,
+    configChanged: done.configChanged,
+    ...(config === undefined ? {} : { config }),
+    ...(hooks === undefined ? {} : { hooksRoot: parseSettings(hooksPath, hooks) }),
+  };
 }

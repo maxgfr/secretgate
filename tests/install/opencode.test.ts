@@ -7,7 +7,7 @@ import { installOpencode, uninstallOpencode } from "../../src/install/opencode.j
 
 let dir: string;
 let bundle: string;
-const bundleContent = `#!/usr/bin/env node\n// fake bundle\nexport const SecretgatePlugin = async () => ({});\n`;
+const bundleContent = `#!/usr/bin/env node\n\n// src/adapters/opencode-plugin.ts\nvar SecretgatePlugin = async () => ({});\n`;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "secretgate-oc-install-"));
@@ -49,6 +49,28 @@ describe("installOpencode (self-contained plugin file)", () => {
   });
 });
 
+describe("a plugin of the user's own at our path", () => {
+  const foreign = "export const MySecretgatePlugin = async () => ({})";
+  const file = (sub: string) => join(configDir(), sub, "secretgate.js");
+
+  it.each(["plugins", "plugin"])("in %s/ is never overwritten nor deleted, whatever it names, and the conflict is reported", (sub) => {
+    mkdirSync(join(configDir(), sub), { recursive: true });
+    writeFileSync(file(sub), foreign);
+    if (sub === "plugins") expect(() => installOpencode({ configDir: configDir(), pluginSource: bundle })).toThrow(/not ours/);
+    else installOpencode({ configDir: configDir(), pluginSource: bundle });
+    const r = uninstallOpencode({ configDir: configDir() });
+    expect(readFileSync(file(sub), "utf8")).toBe(foreign);
+    if (sub === "plugins") expect(r.failed?.message).toMatch(/not secretgate's/);
+  });
+
+  it("the bundle this repository ships has the signature that tells it apart", () => {
+    const shipped = join(__dirname, "..", "..", "scripts", "secretgate-opencode.mjs");
+    installOpencode({ configDir: configDir(), pluginSource: shipped, invocation: { file: "/usr/bin/node", args: ["/x.mjs"] } });
+    expect(uninstallOpencode({ configDir: configDir() })).toMatchObject({ changed: true });
+    expect(existsSync(file("plugins"))).toBe(false);
+  });
+});
+
 describe("the plugin/ (singular) copy earlier releases wrote", () => {
   const stale = () => join(configDir(), "plugin", "secretgate.js");
   const writeStale = (text: string) => {
@@ -57,7 +79,7 @@ describe("the plugin/ (singular) copy earlier releases wrote", () => {
   };
 
   it("is removed by install, so OpenCode does not load the plugin twice", () => {
-    writeStale("// old SecretgatePlugin bundle\n");
+    writeStale(`${bundleContent}// an older release\n`);
     expect(installOpencode({ configDir: configDir(), pluginSource: bundle }).changed).toBe(true);
     expect(existsSync(stale())).toBe(false);
     expect(existsSync(join(configDir(), "plugins", "secretgate.js"))).toBe(true);
@@ -65,13 +87,13 @@ describe("the plugin/ (singular) copy earlier releases wrote", () => {
 
   it("is removed even when the new file is already up to date", () => {
     installOpencode({ configDir: configDir(), pluginSource: bundle });
-    writeStale("// old SecretgatePlugin bundle\n");
+    writeStale(`${bundleContent}// an older release\n`);
     expect(installOpencode({ configDir: configDir(), pluginSource: bundle }).changed).toBe(true);
     expect(existsSync(stale())).toBe(false);
   });
 
   it("is removed by uninstall", () => {
-    writeStale("// old SecretgatePlugin bundle\n");
+    writeStale(`${bundleContent}// an older release\n`);
     expect(uninstallOpencode({ configDir: configDir() }).changed).toBe(true);
     expect(existsSync(stale())).toBe(false);
   });
@@ -141,6 +163,20 @@ describe("uninstallOpencode — JSONC configs", () => {
     expect(after).toContain("// my theme");
     expect(after).toContain('"other"');
     expect(after).not.toContain("secretgate@");
+  });
+
+  it.each([
+    ['{\n "plugin": [\n // keep this\n "foo", "secretgate@1",\n ],\n "model":"x"\n}\n', '{\n "plugin": [\n // keep this\n "foo",\n ],\n "model":"x"\n}\n'],
+    ['{"plugin":["a", "secretgate@1"],"x":1}', '{"plugin":["a"],"x":1}'],
+    ['{"plugin":["secretgate@1", "a"],"x":1}', '{"plugin":["a"],"x":1}'],
+    ['{\r\n  "plugin": [\r\n    "a", // mine\r\n    "secretgate@1"\r\n  ]\r\n}', '{\r\n  "plugin": [\r\n    "a" // mine\r\n  ]\r\n}'],
+    ['{\n  "x": 1, // one\n  "plugin": ["secretgate@1"]\n}\n', '{\n  "x": 1 // one\n}\n'],
+    ['{\n  "plugin": [\n    // none yet\n    "secretgate@1"\n  ]\n}\n', '{\n  "plugin": [\n    // none yet\n  ]\n}\n'],
+  ])("takes the pin out of %j and leaves every other byte", (text, expected) => {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(join(configDir(), "opencode.jsonc"), text);
+    expect(uninstallOpencode({ configDir: configDir() }).changed).toBe(true);
+    expect(readFileSync(join(configDir(), "opencode.jsonc"), "utf8")).toBe(expected);
   });
 
   it("removes the plugin even when a config cannot be parsed, and reports one that names the pin", () => {

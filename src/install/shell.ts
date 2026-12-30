@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { rewriteFileAtomic, writeFileAtomic } from "../fs-atomic.js";
@@ -263,9 +263,18 @@ export function installShell(shell: Shell, path: string): boolean {
       original = latest;
       continue;
     }
-    if (next !== original.text) rewriteRc(path, original, next);
-    recordRc(path, true);
-    return next !== original.text;
+    // On record before the block is in the file: a run killed in between
+    // leaves a name too many, never a block uninstall does not know of.
+    const known = installedRcPaths().includes(resolve(path));
+    if (!known) recordRc(path, true);
+    if (next === original.text) return false;
+    try {
+      rewriteRc(path, original, next);
+    } catch (err) {
+      if (!known) recordRc(path, false);
+      throw err;
+    }
+    return true;
   }
   throw new Error("rc file changed concurrently; no changes written, retry installation");
 }
@@ -273,7 +282,10 @@ export function installShell(shell: Shell, path: string): boolean {
 export function uninstallShell(path: string): boolean {
   const original = snapshotRc(path);
   const next = withoutBlock(original.text);
-  if (next === original.text) return false;
+  if (next === original.text) {
+    if (installedRcPaths().includes(resolve(path))) recordRc(path, false);
+    return false;
+  }
   rewriteRc(path, original, next);
   recordRc(path, false);
   return true;
@@ -297,5 +309,6 @@ function recordRc(path: string, installed: boolean): void {
   if (installed) paths.add(resolve(path));
   else paths.delete(resolve(path));
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  writeFileAtomic(rcState(), JSON.stringify([...paths]), 0o600);
+  if (paths.size === 0) rmSync(rcState(), { force: true });
+  else writeFileAtomic(rcState(), JSON.stringify([...paths]), 0o600);
 }

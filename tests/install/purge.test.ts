@@ -57,6 +57,7 @@ let sg: string;
 let project: string;
 let children: ChildProcess[];
 
+const PLUGIN = "#!/usr/bin/env node\n\n// src/adapters/opencode-plugin.ts\nvar SecretgatePlugin = {};\n";
 const command = () => `"${join(sg, "bin", "secretgate")}"`;
 const skill = (name: string) => `---\nname: ${name}\ndescription: test\n---\n\n# ${name}\n`;
 
@@ -147,7 +148,7 @@ function install(): void {
 
   // OpenCode: the plugin, and a legacy npm pin uninstall takes out (leaving a backup).
   const opencode = join(home, ".config", "opencode");
-  installOpencode({ configDir: opencode, pluginContent: "export const SecretgatePlugin = async () => ({});\n" });
+  installOpencode({ configDir: opencode, pluginContent: PLUGIN });
   writeFileSync(join(opencode, "opencode.json"), '{ "plugin": ["secretgate@1.0.0", "other-plugin"] }\n');
 
   // The shell wrapper.
@@ -491,6 +492,13 @@ describe("uninstall --purge", () => {
     expect(dry.removed.filter((line) => !real.removed.includes(line))).toEqual([]);
   });
 
+  it.each(["12345678-1234-4abc-8123-123456789abc", "stale"])("the guard a killed process left of a vault lock (.lock.%s) is secretgate's", async (suffix) => {
+    writeFileSync(join(sg, `vault.json.lock.${suffix}`), "");
+    const dry = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
+    expect([dry.homeKept, dry.homeKeptReason]).toEqual([false, undefined]);
+    expect(dry.removed).toContain(sg);
+  });
+
   it("--dry-run without anyone to confirm says the vault would stay", async () => {
     const dry = await purge({ cwd: project, dryRun: true, out });
     expect(dry.removed).not.toContain(sg);
@@ -653,7 +661,7 @@ describe("uninstall --purge", () => {
     expect(real.errors.filter((e) => e.includes("opencode"))).toEqual([]);
     expect(readFileSync(config, "utf8")).toBe('{ "theme": "x" ');
     // One that names the pin and cannot be parsed is reported, in both runs, and the plugin still goes.
-    installOpencode({ configDir: join(home, ".config", "opencode"), pluginContent: "export const SecretgatePlugin = async () => ({});\n" });
+    installOpencode({ configDir: join(home, ".config", "opencode"), pluginContent: PLUGIN });
     writeFileSync(config, '{ "plugin": ["secretgate@1.0.0" ');
     const dry2 = await purge({ cwd: project, dryRun: true, confirm: async () => true, out });
     expect(dry2.errors.some((e) => e.includes("opencode"))).toBe(true);

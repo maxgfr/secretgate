@@ -1195,6 +1195,19 @@ describe("where secretgate is wired, and taken out", () => {
     expect(readFileSync(settings("work-profile"), "utf8")).toBe("{");
   });
 
+  it("a plugin of the user's own under our name is reported and left alone, and the exit code says so", async () => {
+    vi.stubEnv("OPENCODE_CONFIG_DIR", join(home, "oc"));
+    const plugin = join(home, "oc", "plugins", "secretgate.js");
+    mkdirSync(join(home, "oc", "plugins"), { recursive: true });
+    writeFileSync(plugin, "export const MySecretgatePlugin = async () => ({})");
+    for (const action of ["install", "uninstall"]) {
+      const c = capture();
+      expect(await run([action, "--opencode"], c.io), action).toBe(2);
+      expect(c.errText()).toContain(plugin);
+      expect(readFileSync(plugin, "utf8")).toBe("export const MySecretgatePlugin = async () => ({})");
+    }
+  });
+
   it("uninstall --shell takes the block out of every rc file it was put in", async () => {
     const block = `# >>> secretgate shell >>>\neval "$(secretgate shell-init zsh)"\n# <<< secretgate shell <<<\n`;
     const rc = join(work, "work.zsh");

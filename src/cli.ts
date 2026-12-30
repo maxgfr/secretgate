@@ -109,7 +109,7 @@ import {
   trustedPackageVersion,
 } from "./self.js";
 import { PLACEHOLDER_PREFIX } from "./vault/placeholder.js";
-import { Vault, type VaultListing, defaultVaultHome } from "./vault/vault.js";
+import { HOOK_LOCK_WAIT_MS, Vault, type VaultListing, defaultVaultHome, setLockPatience } from "./vault/vault.js";
 import { VERSION } from "./version.js";
 
 export interface Io {
@@ -845,6 +845,7 @@ async function cmdHook(args: string[], io: Io): Promise<number> {
     io.stderr("hook: usage: secretgate hook <agent> <event>\n");
     return 2;
   }
+  setLockPatience(HOOK_LOCK_WAIT_MS);
   let raw: string;
   try {
     const read = await readIoStdinCapped(io, HARD_READ_CAP);

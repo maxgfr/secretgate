@@ -1,6 +1,7 @@
 import { placeOurGroup } from "./hook-groups.js";
 import { isSecretgateHook } from "./hook-marker.js";
 import { assertWithin, type EditReport, editJsonFile } from "./json-merge.js";
+import { nextRestorePoint } from "./restore-point.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -217,6 +218,8 @@ interface HookGroup {
 
 const ours = (handler: unknown): boolean => isSecretgateHook((handler as { command?: unknown } | null)?.command, "claude-code");
 
+const holdsOurs = (groups: unknown): boolean => Array.isArray(groups) && groups.some((g) => Array.isArray(g?.hooks) && g.hooks.some(ours));
+
 // Our group for an event updated where it is, or taken out (group undefined);
 // every other entry stays where it was, as it was (see hook-groups.ts).
 function placeOurs(hooks: Record<string, unknown>, event: string, group: HookGroup | undefined): void {
@@ -255,9 +258,12 @@ function settingsTree(settingsPath: string, root: string | undefined): { ownersh
 export function installClaudeCode({ settingsPath, command, root, claudeVersion, skillCommands = false }: InstallOptions): EditReport {
   const { ownershipPath, within } = settingsTree(settingsPath, root);
   const previous = existsSync(ownershipPath) ? JSON.parse(readFileSync(ownershipPath, "utf8")) : {};
+  // Nothing of secretgate's in the file yet: what it holds is what an uninstall gives back.
+  let clean = true;
   const report = editJsonFile(
     settingsPath,
     (s) => {
+      if (EVENTS.some(({ event }) => holdsOurs(s.hooks?.[event]))) clean = false;
       s.hooks ??= {};
       for (const { event, arg, matcher, since, optional, mustRun } of EVENTS) {
         if ((since && !atLeast(claudeVersion, since)) || (optional && !skillCommands)) {
@@ -279,6 +285,7 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion, 
       const strings = current.filter((r): r is string => typeof r === "string");
       const retired = new Set([...owned, ...retiredRulesToRemove(strings, owned), ...unrecordedLegacyRules(current, previous.deny)]);
       const deny = current.filter((r) => !(typeof r === "string" && retired.has(r)));
+      if (deny.length < current.length) clean = false;
       if (s.permissions && typeof s.permissions === "object") {
         if (deny.length > 0) s.permissions.deny = deny;
         else delete s.permissions.deny;
@@ -292,6 +299,10 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion, 
     (state) => {
       // Nothing is owned any more: the rules it recorded are retired above.
       state.deny = [];
+      const { before, after, backupPath } = report;
+      const restore = after === undefined ? undefined : nextRestorePoint({ previous: previous.restore, before, after, backupPath, clean });
+      if (restore) state.restore = restore;
+      else delete state.restore;
     },
     { latestBackupOnly: true, within },
   );
@@ -301,7 +312,8 @@ export function installClaudeCode({ settingsPath, command, root, claudeVersion, 
 /** `dryRun`: the same reads and checks (parse, links), nothing written. */
 export function uninstallClaudeCode({ settingsPath, root, dryRun = false }: { settingsPath: string; root?: string; dryRun?: boolean }): EditReport {
   const { ownershipPath, within } = settingsTree(settingsPath, root);
-  const recorded: string[] | undefined = existsSync(ownershipPath) ? (JSON.parse(readFileSync(ownershipPath, "utf8")).deny ?? []) : undefined;
+  const record = existsSync(ownershipPath) ? JSON.parse(readFileSync(ownershipPath, "utf8")) : undefined;
+  const recorded: string[] | undefined = record && (record.deny ?? []);
   const report = editJsonFile(
     settingsPath,
     (s) => {
@@ -320,7 +332,7 @@ export function uninstallClaudeCode({ settingsPath, root, dryRun = false }: { se
         if (Object.keys(s.permissions).length === 0) delete s.permissions;
       }
     },
-    { within, dryRun },
+    { within, dryRun, restore: record?.restore },
   );
   if (!dryRun && existsSync(ownershipPath)) rmSync(ownershipPath);
   return report;
