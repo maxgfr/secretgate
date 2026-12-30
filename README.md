@@ -6,6 +6,8 @@ them to stable placeholders, and restores the real values locally when the
 agent writes them back. Works with **Claude Code**, **OpenAI Codex CLI** and
 **OpenCode 2**. 100% local — no proxy, no network calls, no keys.
 
+Website: <https://secretgate.maxgfr.fr>
+
 ```
 you paste a token in a prompt        -> the model sees SECRETGATE_a1b2c3d4e5f6
 the agent reads .env                 -> it runs; every value comes back as a placeholder

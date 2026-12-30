@@ -13,3 +13,6 @@ build/
 .agents/skills/
 .claude/skills/
 skills-lock.json
+
+# local design review artifacts
+.impeccable/

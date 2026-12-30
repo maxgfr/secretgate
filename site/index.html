@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>secretgate: keep secrets out of your coding agent</title>
+  <meta name="description" content="A local firewall for Claude Code, Codex CLI and OpenCode. It swaps credentials for placeholders before they reach the model, and restores them when the agent writes a file.">
+  <link rel="canonical" href="https://secretgate.maxgfr.fr/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="secretgate">
+  <meta property="og:title" content="secretgate: keep secrets out of your coding agent">
+  <meta property="og:description" content="A local firewall for Claude Code, Codex CLI and OpenCode. It swaps credentials for placeholders before they reach the model, and restores them when the agent writes a file.">
+  <meta property="og:url" content="https://secretgate.maxgfr.fr/">
+  <meta property="og:image" content="https://secretgate.maxgfr.fr/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Your agent reads .env. The model sees placeholders.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="familjen-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="hero tinted">
+  <div class="wrap">
+    <nav aria-label="Main">
+      <a class="brand" href="/" aria-label="secretgate home"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="5" fill="#fff"/><path d="M6 8h8v4H6zM6 20h13v4H6z" fill="#24418f"/><path d="M6 14h20v4H6z" fill="#8fa8ec"/></svg>secretgate</a>
+      <div class="navlinks"><a class="minor" href="#how">How it works</a><a href="#coverage">Coverage</a><a href="#limits">Limits</a><a href="https://github.com/maxgfr/secretgate">GitHub</a></div>
+    </nav>
+    <div class="pitch">
+      <h1>Your agent reads .env. The model sees placeholders.</h1>
+      <div>
+        <p>secretgate is a local firewall for Claude Code, Codex CLI and OpenCode. It masks credentials before they are sent to the model, and puts the real values back when the agent writes them to a file.</p>
+        <div class="install"><pre id="install">brew install maxgfr/tap/secretgate
+secretgate init</pre><button type="button" data-copy="install" hidden>Copy</button></div>
+        <p class="aside">macOS and Linux. No Homebrew? <a href="https://github.com/maxgfr/secretgate#install">Install it as an agent skill</a>.</p>
+      </div>
+    </div>
+    <div class="letters">
+      <figure class="letter"><figcaption>.env, on your disk</figcaption>
+<pre><span class="note"># local development</span>
+DB_PASSWORD=Blu3Moon9xyz
+SESSION_SECRET=keyboardcat2024
+PORT=5432</pre></figure>
+      <figure class="letter"><figcaption><code>cat .env</code>, as the model reads it</figcaption>
+<pre><span class="note"># local development</span>
+DB_PASSWORD=<span class="cover">SECRETGATE_61e50f0c097d</span>
+SESSION_SECRET=<span class="cover two">SECRETGATE_45d1b05115b3</span>
+PORT=<span class="cover three">SECRETGATE_80f45ff668f9</span></pre></figure>
+    </div>
+  </div>
+  <p class="sr" role="status" id="feedback"></p>
+</header>
+
+<main id="main">
+  <section class="wrap" id="how">
+    <h2>What changes in a session</h2>
+    <p class="lead">Hooks check every prompt and tool call, not the model. Once <code>secretgate init</code> has run, there is nothing to call and nothing to remember.</p>
+    <dl class="moments">
+      <div><dt>You paste a token in a prompt</dt><dd>The model gets <code>SECRETGATE_a1b2c3d4e5f6</code> instead. The same secret always has the same placeholder, so the agent can still reason about it.</dd></div>
+      <div><dt>The agent reads a sensitive file</dt><dd>The read runs. In a <code>.env</code>, a private key, <code>~/.aws</code> or a Terraform state, every value is masked, whether or not a rule knows it.</dd></div>
+      <div><dt>A command prints a credential</dt><dd>221 rules converted from gitleaks, plus secretgate’s own, find it in the output. Base64, hex and percent-encoding are decoded one layer deep.</dd></div>
+      <div><dt>The agent writes the placeholder to a file</dt><dd>The real value lands on disk. It comes from a vault on your machine, and the model never had it.</dd></div>
+      <div><dt>The agent leaves the folders you allow</dt><dd>With a <a href="https://github.com/maxgfr/secretgate#scope">project scope</a>, the call runs and its output is withheld from the model.</dd></div>
+      <div><dt>The session ends</dt><dd>Prompt histories and transcripts the agents keep on your disk are masked in the background.</dd></div>
+    </dl>
+  </section>
+
+  <section class="quiet" id="quiet">
+    <div class="wrap">
+      <div><h2>It never stops the agent</h2><p class="lead">secretgate does not ask for approval, end a turn or close a session. It masks what it must, and the work goes on.</p></div>
+      <div>
+        <h3>One kind of prompt is held back</h3>
+        <p>Claude Code and Codex do not let a hook rewrite a prompt. One that holds a secret, or mentions a sensitive file, is held back and its masked copy is sent in its place. Under <code>secretgate run</code>, which <code>init</code> sets up in your shell, that happens by itself. Without it, type <code>go</code>.</p>
+        <h3>One kind of write is refused</h3>
+        <p>A single call that writes placeholders both to a file your agent loads on every session, such as <code>AGENTS.md</code>, and to an ordinary one. If the two cannot be told apart, no answer is safe.</p>
+        <h3>It stays on your machine</h3>
+        <p>No proxy, no account, no network call. A typical hook took about 50 ms on an Apple Silicon Mac. Long scans of your history run in the background, and no hook waits for them.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap" id="coverage">
+    <h2>Coverage by agent</h2>
+    <p class="lead">Each agent gives hooks different powers, so the result differs too.</p>
+    <div class="scroller" tabindex="0" role="region" aria-label="Coverage by agent">
+      <table>
+        <thead><tr><td></td><th scope="col">Claude Code</th><th scope="col">Codex CLI</th><th scope="col">OpenCode</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Secret in a prompt</th><td>Masked as you paste, or held back and resent masked</td><td>Masked as you paste, or held back and resent masked</td><td>Masked in place</td></tr>
+          <tr><th scope="row">Sensitive file read</th><td>Every value masked</td><td>Every value masked</td><td>Every value masked</td></tr>
+          <tr><th scope="row">Secret in tool output</th><td>Masked. <span class="partly">Partly</span> for a failed call: masked in some cases, reported in the others</td><td>Masked. <span class="partly">Not</span> for what a command prints while it is still running</td><td>Masked, error messages included</td></tr>
+          <tr><th scope="row">Placeholder written to a file</th><td>Real value restored</td><td>Real value restored</td><td>Real value restored</td></tr>
+          <tr><th scope="row">Local prompt history</th><td>Masked in the background</td><td>Masked in the background</td><td>Masked in the background</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="wrap" id="limits">
+    <h2>What it does not cover</h2>
+    <p class="lead">secretgate catches honest mistakes. It is not a sandbox, and these gaps are real. The <a href="https://github.com/maxgfr/secretgate#coverage-per-agent-honest-threat-model">full threat model</a> lists all of them.</p>
+    <ul class="limits">
+      <li><h3>An agent set on getting around it</h3><p>It runs as you, so it can reach what you can. Use the operating system’s sandbox as the hard boundary.</p></li>
+      <li><h3>What a program works out as it runs</h3><p>Shell commands are analysed, not executed. A script that opens a secret file by itself is judged by its output only.</p></li>
+      <li><h3>Weak passwords in plain text</h3><p>Outside a sensitive file, <code>password: hunter2</code> looks like prose. Flagging it would flag far too much else.</p></li>
+      <li><h3>Images and screenshots</h3><p>Text inside a picture is not read.</p></li>
+      <li><h3>What was sent before you installed it</h3><p>Start a new session, and rotate any secret an earlier one has seen.</p></li>
+      <li><h3>A restored value that is then uploaded</h3><p>The real value is in your file. Restoring inside shell commands is off by default for that reason.</p></li>
+    </ul>
+  </section>
+
+  <section class="control" id="control">
+    <div class="wrap">
+      <h2>Turn it off, or take it out</h2>
+      <div><h3>Pause one session</h3><p>Type this as the first line of a prompt:</p>
+<pre>/secretgate off</pre>
+        <p>A new conversation is protected again. A cloned repository cannot turn it off for you.</p></div>
+      <div><h3>Uninstall</h3><p>This removes hooks, plugin and shell wrapper, and then the vault once you confirm:</p>
+<pre>secretgate uninstall --purge</pre>
+        <p>Add <code>--dry-run</code> to see what would go first.</p></div>
+    </div>
+  </section>
+</main>
+
+<footer class="tinted"><div class="wrap">
+  <p>secretgate is open source under the MIT license.</p>
+  <ul><li><a href="https://github.com/maxgfr/secretgate">Source</a></li><li><a href="https://github.com/maxgfr/secretgate/releases">Releases</a></li><li><a href="https://github.com/maxgfr/secretgate/issues">Report a problem</a></li><li><a href="https://maxgfr.fr/">maxgfr</a></li></ul>
+</div></footer>
+</body>
+</html>
