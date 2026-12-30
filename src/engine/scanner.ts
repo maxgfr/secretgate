@@ -415,6 +415,33 @@ const BUILTIN_RULES: Array<Omit<CompiledRule, "source" | "lead" | "command">> = 
     // password manager — the same trade-off the README already states.
     post: (secret) => !/\s/.test(secret) && !looksLikePlaceholder(secret) && !looksLikeFilesystemPath(secret),
   },
+  // Passwords where no `=` or `:` names them: an argument of the few programs
+  // that take one on their command line, a .netrc, an XML setting (Web.config).
+  {
+    id: "command-line-password",
+    re: /(?:\bsshpass\s+-p\s*|\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\s(?:[^\n;|&]{0,300}?\s)?-p|\bredis-cli\s(?:[^\n;|&]{0,300}?\s)?(?:-a|--pass)\s+|\b(?:docker|podman|nerdctl|helm registry|oras|crane auth)\s+login\s(?:[^\n;|&]{0,300}?\s)?(?:-p|--password)[\s=]+)(?:"([^"\s\\]{6,256})"|'([^'\s\\]{6,256})'|([^\s"'`$<>(){}|;&\\-][^\s"'`<>|;&\\]{5,255}))/dg,
+    keywords: ["sshpass", "mysql", "mariadb", "redis-cli", "login"],
+    entropy: 3,
+    allowlists: [],
+    // A port or an address (`-p3306:3306`) holds no letter.
+    post: (secret) => /[A-Za-z]/.test(secret) && !secret.startsWith("$") && !looksLikeFilesystemPath(secret),
+  },
+  {
+    id: "netrc-password",
+    re: /\bmachine\s{1,16}\S{1,253}\s{1,16}login\s{1,16}\S{1,256}\s{1,16}password\s{1,16}([^\s"'\\]{6,256})/dg,
+    keywords: ["machine"],
+    entropy: 3,
+    allowlists: [],
+    post: (secret) => !/^[$<{]/.test(secret),
+  },
+  {
+    id: "xml-setting-secret",
+    re: /<(?:add|setting|entry|property|param)\s{1,16}(?:key|name)\s{0,4}=\s{0,4}\\{0,3}["'][^"'<>\\]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\\{0,3}["']\s{1,16}value\s{0,4}=\s{0,4}\\{0,3}["']([^"'\s<>\\]{6,256})/dgi,
+    keywords: ["value"],
+    entropy: 3,
+    allowlists: [],
+    post: (secret) => !/^[$#{%]/.test(secret) && !looksLikeFilesystemPath(secret),
+  },
   // Credentials a coding agent's .env commonly holds and gitleaks ships no rule
   // for (fed one by one to both engines, gitleaks 8.30 missed them all). The
   // vendor prefix carries the confidence, so no keyword context is required;

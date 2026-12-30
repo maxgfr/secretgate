@@ -76,3 +76,47 @@ describe("values after an escape, before a separator", () => {
     expect(secrets(`<api_key>${first}${second}</api_key>`).join()).not.toContain("</");
   });
 });
+
+describe("passwords no = or : names", () => {
+  const p = first;
+  it.each([
+    `sshpass -p '${p}' ssh a@b`,
+    `sshpass -p${p} ssh a@b`,
+    `mysql -h db -uroot -p${p} shop`,
+    `mysqldump --single-transaction -p"${p}" shop`,
+    `redis-cli -h cache -a ${p} ping`,
+    `docker login -u me -p ${p} ghcr.io`,
+    `docker login --username me --password=${p} ghcr.io`,
+    `machine api.example.org login me password ${p}`,
+    `machine api.example.org\n  login me\n  password ${p}\n`,
+    `<add key="ApiSecret" value="${p}" />`,
+    `<property name="db.password" value="${p}"/>`,
+  ])("%s", (text) => expect(secrets(text)).toContain(p));
+
+  it("and what only stands in the same place is left alone", () => {
+    for (const text of [
+      "docker run --name mysql -p3306:3306 mysql:8",
+      "docker run mysql -p127.0.0.1:33060:3306",
+      "mysql -u root -p shop",
+      'mysql -uroot -p"$MYSQL_PASSWORD" shop',
+      "sshpass -p $PASS ssh a@b",
+      "sshpass -f pass.txt ssh a@b",
+      "echo $T | docker login -u me --password-stdin ghcr.io",
+      "docker login ghcr.io -p <password>",
+      "redis-cli -h cache -p 6379 --scan --pattern 'session:*'",
+      "the machine will login and ask for a password whenever it restarts",
+      '<add key="TokenPath" value="/var/run/secrets/token" />',
+      '<add key="Theme" value="solarized-dark-v2" />',
+      '<property name="db.password" value="${db.password}"/>',
+    ])
+      expect(secrets(text), text).toEqual([]);
+  });
+
+  it("stays linear on a text that names a command over and over", () => {
+    for (const word of ["mysql ", "redis-cli ", "docker login ", "machine a login b "]) {
+      const small = medianCpuMs(() => scan(word.repeat(2000)), 3);
+      const large = medianCpuMs(() => scan(word.repeat(16_000)), 3);
+      expect(large, word).toBeLessThan(Math.max(small, 1) * 24);
+    }
+  });
+});
