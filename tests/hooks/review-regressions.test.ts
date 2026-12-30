@@ -86,15 +86,13 @@ describe("1 · tamper guard reads argv, not text", () => {
     expect(await bash(command)).toBe("warn");
   });
 
-  it.each([
-    "git commit -m 'docs: explain secretgate disable --scope'",
-    "grep -rn 'secretgate trust' docs",
-    'rg "secretgate allow" src',
-    "secretgate status",
-  ])("does not warn for %s", async (command) => {
-    scope(undefined);
-    expect(await bash(command)).toBeUndefined();
-  });
+  it.each(["git commit -m 'docs: explain secretgate disable --scope'", "grep -rn 'secretgate trust' docs", 'rg "secretgate allow" src', "secretgate status"])(
+    "does not warn for %s",
+    async (command) => {
+      scope(undefined);
+      expect(await bash(command)).toBeUndefined();
+    },
+  );
 
   it("still warns while secretgate is paused for this session", async () => {
     scope(undefined);
@@ -374,15 +372,13 @@ describe("GLM review · in-place editors are modifications of policy files", () 
     expect(await bash(command)).toBe("withhold-output");
   });
 
-  it.each([
-    "sed -n 1,5p .secretgate.json",
-    "awk 1 .secretgate.json",
-    "cat ~/.claude/settings.json",
-    "jq . .secretgate.json",
-  ])("reading is fine: %s", async (command) => {
-    scope(undefined);
-    expect(await bash(command)).toBeUndefined();
-  });
+  it.each(["sed -n 1,5p .secretgate.json", "awk 1 .secretgate.json", "cat ~/.claude/settings.json", "jq . .secretgate.json"])(
+    "reading is fine: %s",
+    async (command) => {
+      scope(undefined);
+      expect(await bash(command)).toBeUndefined();
+    },
+  );
 });
 
 describe("GLM review · restore through built-in editors, never through MCP", () => {

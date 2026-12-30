@@ -45,15 +45,18 @@ describe("Codex PreToolUse", () => {
     ["Bash", { command: "cat ~/.ssh/id_rsa" }, "command"],
     ["exec_command", { cmd: "cat ~/.ssh/id_rsa" }, "cmd"],
     ["shell", { command: ["bash", "-lc", "head -1 ~/.aws/credentials"] }, "command"],
-  ])("lets a sensitive read through %s run, its output masked in its own shell under approval policy `never` (Codex's PostToolUse fires for a successful call only)", async (tool, input, key) => {
-    // Codex sends bypassPermissions for approval policy `never`: nothing asks, so the rewrite changes no outcome.
-    const out = JSON.parse(
-      (await handleCodex("pre-tool-use", ev("PreToolUse", { tool_name: tool, tool_input: input, permission_mode: "bypassPermissions" }))).stdout,
-    );
-    expect(out.hookSpecificOutput.permissionDecision).toBe("allow");
-    expect(JSON.stringify(out.hookSpecificOutput.updatedInput[key])).toContain("mask-stream --sensitive --wrap");
-    expect(out.systemMessage).toBeUndefined();
-  });
+  ])(
+    "lets a sensitive read through %s run, its output masked in its own shell under approval policy `never` (Codex's PostToolUse fires for a successful call only)",
+    async (tool, input, key) => {
+      // Codex sends bypassPermissions for approval policy `never`: nothing asks, so the rewrite changes no outcome.
+      const out = JSON.parse(
+        (await handleCodex("pre-tool-use", ev("PreToolUse", { tool_name: tool, tool_input: input, permission_mode: "bypassPermissions" }))).stdout,
+      );
+      expect(out.hookSpecificOutput.permissionDecision).toBe("allow");
+      expect(JSON.stringify(out.hookSpecificOutput.updatedInput[key])).toContain("mask-stream --sensitive --wrap");
+      expect(out.systemMessage).toBeUndefined();
+    },
+  );
 
   it("leaves a sensitive read as it is where Codex judges its approval policy on the rewrite (permission_mode default)", async () => {
     // untrusted, on-request, granular: a rewritten command could ask where the original ran.

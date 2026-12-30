@@ -266,19 +266,16 @@ it("warns when Bash sources a different file with a similar name", async () => {
   expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("does not source ~/.bashrc"));
 });
 
-it.each([
-  ". ~/.bashrc",
-  'source "$HOME/.bashrc"',
-  `source "\${HOME}/.bashrc"`,
-  "[ -f ~/.bashrc ] && . ~/.bashrc",
-  "if [ -f ~/.bashrc ]; then . ~/.bashrc; fi",
-])("recognizes literal Bash login sourcing: %s", async (line) => {
-  vi.stubEnv("SHELL", "/bin/bash");
-  writeFileSync(join(home, ".bash_profile"), line + "\n");
-  const { io } = capture();
-  expect(await run(["install", "--shell"], io)).toBe(0);
-  expect(io.stderr).not.toHaveBeenCalled();
-});
+it.each([". ~/.bashrc", 'source "$HOME/.bashrc"', `source "\${HOME}/.bashrc"`, "[ -f ~/.bashrc ] && . ~/.bashrc", "if [ -f ~/.bashrc ]; then . ~/.bashrc; fi"])(
+  "recognizes literal Bash login sourcing: %s",
+  async (line) => {
+    vi.stubEnv("SHELL", "/bin/bash");
+    writeFileSync(join(home, ".bash_profile"), line + "\n");
+    const { io } = capture();
+    expect(await run(["install", "--shell"], io)).toBe(0);
+    expect(io.stderr).not.toHaveBeenCalled();
+  },
+);
 
 it("does not count quoted examples as Bash login sourcing", async () => {
   vi.stubEnv("SHELL", "/bin/bash");

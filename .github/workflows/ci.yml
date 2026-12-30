@@ -74,7 +74,7 @@ jobs:
 
       - name: Install gitleaks
         run: |
-          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz | tar -xz gitleaks
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
           sudo mv gitleaks /usr/local/bin/
           gitleaks version
 
@@ -163,9 +163,9 @@ jobs:
         shell: bash
         run: |
           case "${{ matrix.agent }}" in
-            claude-code) npm install -g @anthropic-ai/claude-code@2.1.263 ;;
-            codex) npm install -g @openai/codex@0.174.0 ;;
-            opencode) npm install -g @opencode/cli@2.1.0 ;;
+            claude-code) npm install -g @anthropic-ai/claude-code@2.1.358 ;;
+            codex) npm install -g @openai/codex@0.180.0 ;;
+            opencode) npm install -g @opencode/cli@2.7.0 ;;
           esac
       - name: Inspect real model-bound requests against loopback provider
         run: node tests/e2e/live-agents.mjs ${{ matrix.agent }}

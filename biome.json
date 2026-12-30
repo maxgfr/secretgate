@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.3/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "files": {
     "includes": ["src/**", "tests/**", "*.ts", "!tests/fixtures", "!src/engine/rules.gen.ts", "!src/verifier/sg-cand-1"]
   },
