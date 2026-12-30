@@ -309,6 +309,7 @@ it.each([
     ],
   ],
   ["opencode", ["--port", "--hostname", "--model", "-m", "--agent", "--log-level"]],
+  ["claude", ["--settings", "--mcp-config", "--permission-mode", "--append-system-prompt", "--plugin-dir", "--output-format", "--tools", "-n"]],
 ] as const)("skips each known value-taking option of %s", (agent, options) => {
   for (const name of [agent, "codex-local"]) {
     for (const option of options) {

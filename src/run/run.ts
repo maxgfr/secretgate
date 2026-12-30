@@ -118,7 +118,7 @@ function plain(cmd: string, args: string[], io: Io, env: NodeJS.ProcessEnv, inpu
   });
 }
 
-// Union of the Codex and OpenCode value-taking options, including for aliases.
+// Union of the Claude Code, Codex and OpenCode value-taking options, including for aliases.
 const VALUE_OPTIONS = new Set([
   "-c",
   "--config",
@@ -143,6 +143,34 @@ const VALUE_OPTIONS = new Set([
   "--hostname",
   "--agent",
   "--log-level",
+  "--agents",
+  "--allowedTools",
+  "--allowed-tools",
+  "--append-system-prompt",
+  "--append-system-prompt-file",
+  "--betas",
+  "--debug-file",
+  "--disallowedTools",
+  "--disallowed-tools",
+  "--effort",
+  "--fallback-model",
+  "--file",
+  "--input-format",
+  "--json-schema",
+  "--max-budget-usd",
+  "--max-turns",
+  "--mcp-config",
+  "-n",
+  "--name",
+  "--output-format",
+  "--permission-mode",
+  "--plugin-dir",
+  "--session-id",
+  "--setting-sources",
+  "--settings",
+  "--system-prompt",
+  "--system-prompt-file",
+  "--tools",
 ]);
 
 export function machineProtocol(_cmd: string, args: string[]): boolean {

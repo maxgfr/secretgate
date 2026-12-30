@@ -85,6 +85,9 @@ function words(text: string): string[] | undefined {
   return result;
 }
 
+// Words that are the shell's own, not a program `secretgate run` could start.
+const SHELL_WORDS = new Set(["noglob", "nocorrect", "command", "builtin", "exec", "eval", "time", "-"]);
+
 export function aliasWords(shell: Shell, alias: string): string | undefined {
   // Bash 3.2 prints alias name='value' (with shell-escaped single quotes).
   const raw = shell === "bash" ? words(alias.replace(/^alias [A-Za-z]+=/, "")) : [alias];
@@ -92,7 +95,9 @@ export function aliasWords(shell: Shell, alias: string): string | undefined {
   const argv = words(raw[0]!);
   if (!argv?.length) return undefined;
   const assignments = argv.findIndex((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
-  if (assignments < 0) return undefined;
+  if (assignments < 0 || SHELL_WORDS.has(argv[assignments]!)) return undefined;
+  // `SECRETGATE_DISABLE=1 claude` asks for the command without secretgate, and `run` takes no such name.
+  if (argv.slice(0, assignments).some((word) => word.startsWith("SECRETGATE_"))) return undefined;
   return [...argv.slice(0, assignments).flatMap((assignment) => ["--env", assignment]), "--", ...argv.slice(assignments)].map(quote).join(" ");
 }
 
@@ -120,6 +125,15 @@ export function shellInit(shell: Shell): string {
     "  printf 'secretgate is no longer installed: running the command without it (open a new shell to drop its wrapper)\\n' >&2\n" +
     '  ( while [ "$1" = "--env" ]; do export "$2"; shift 2; done; [ "$1" = "--" ] && shift; command "$@" )\n' +
     "}\n" +
+    // Whether what an alias runs (`<name> --env A=b -- cmd args`) is a program:
+    // another alias or a function only the shell itself can run.
+    "_secretgate_program() {\n" +
+    '  local _sg_name="$1"; shift\n' +
+    '  while [ "$1" = "--env" ]; do shift 2; done; shift\n' +
+    '  if [ "$1" != "$_sg_name" ] && alias "$1" >/dev/null 2>&1; then return 1; fi\n' +
+    `  if ${functionCheck}; then return 1; fi\n` +
+    `  [ -n "$(${shell === "zsh" ? "whence -p" : "type -P"} "$1")" ]\n` +
+    "}\n" +
     "_secretgate_wrap() {\n" +
     '  local _sg_target="" _sg_words=""\n' +
     '  command -v "$1" >/dev/null 2>&1 || return 0\n' +
@@ -128,7 +142,7 @@ export function shellInit(shell: Shell): string {
     `    ${functionCheck} && return 0\n` +
     "    _sg_words='-- '$1\n" +
     "  else\n" +
-    `    if ! _sg_words=$(${inv} shell-alias ${shell} "$_sg_target"); then\n` +
+    `    if ! _sg_words=$(${inv} shell-alias ${shell} "$_sg_target") || ! eval "_secretgate_program $1 $_sg_words"; then\n` +
     '      printf "secretgate: complex alias for %s left unchanged; paste firewall not wired for it\\n" "$1" >&2\n' +
     "      return 0\n" +
     "    fi\n" +
@@ -140,7 +154,7 @@ export function shellInit(shell: Shell): string {
     quote(`if ${present}; then ${run}`) +
     ' " $_sg_words \\"\\$@\\"; else _secretgate_direct $_sg_words \\"\\$@\\"; fi; }"\n' +
     "}\n" +
-    "_secretgate_wrap claude\n_secretgate_wrap codex\n_secretgate_wrap opencode\nunset -f _secretgate_wrap\n"
+    "_secretgate_wrap claude\n_secretgate_wrap codex\n_secretgate_wrap opencode\nunset -f _secretgate_wrap _secretgate_program\n"
   );
 }
 

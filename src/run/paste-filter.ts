@@ -13,7 +13,7 @@ const TERMINAL_REPORT =
   /\x1b\[[IO]|\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[\d+;\d+;\d+M|\x1b\[M[\s\S]{3}|\x1b\[\d+;\d+R|\x1b\[[?>=][\d;]*c|\x1b\[\??[\d;]*n|\x1b\[\??[\d;]*\$y|\x1b\[\?\d*u|\x1b\[[\d;]*t|\x1b\][\s\S]*?(?:\x07|\x1b\\)|\x1bP[\s\S]*?\x1b\\/g;
 
 /** `text` without what the terminal wrote on its own. */
-export function withoutTerminalReports(text: string): string {
+function withoutTerminalReports(text: string): string {
   return text.replace(TERMINAL_REPORT, "");
 }
 
@@ -169,9 +169,6 @@ export function createPasteFilter({ redact, window = MASK_WINDOW }: { redact: (t
     },
     get userEnter(): boolean {
       return userEnter && mode === "normal" && !pending;
-    },
-    get discarding(): boolean {
-      return mode === "discard";
     },
     get inPaste(): boolean {
       return mode === "paste";

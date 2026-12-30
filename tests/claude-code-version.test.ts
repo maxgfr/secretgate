@@ -9,7 +9,7 @@ import { run } from "../src/cli.js";
 
 let home: string;
 let work: string;
-const saved = { HOME: process.env.HOME, PATH: process.env.PATH, cwd: process.cwd() };
+const saved = { HOME: process.env.HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, PATH: process.env.PATH, cwd: process.cwd() };
 
 function capture() {
   const out: string[] = [];
@@ -53,6 +53,7 @@ beforeEach(() => {
   work = realpathSync(mkdtempSync(join(tmpdir(), "secretgate-ccv-work-")));
   process.env.SECRETGATE_HOME = join(home, ".secretgate");
   process.env.HOME = home;
+  process.env.CLAUDE_CONFIG_DIR = join(home, ".claude");
   delete process.env.SECRETGATE_CLAUDE_CODE_VERSION;
   process.chdir(work);
 });
@@ -60,6 +61,7 @@ beforeEach(() => {
 afterEach(() => {
   process.chdir(saved.cwd);
   process.env.HOME = saved.HOME;
+  process.env.CLAUDE_CONFIG_DIR = saved.CLAUDE_CONFIG_DIR;
   process.env.PATH = saved.PATH;
   delete process.env.SECRETGATE_HOME;
   rmSync(home, { recursive: true, force: true });

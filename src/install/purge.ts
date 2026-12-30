@@ -251,11 +251,12 @@ const HOME_ENTRIES = new Set([
   "verifier",
   "verifier-batch",
 ]);
-// What follows a known name in one of its siblings: a lock (`vault.json.lock`),
+// What follows a known name in one of its siblings: a lock (`vault.json.lock`, or one set
+// aside as stale, `vault.json.lock.<uuid>`),
 // an atomic write's temporary file (`<name>.<pid>.<hex>.tmp`, fs-atomic.ts), a
 // corrupt vault set aside (`vault.json.corrupt-<time>-<hex>`). Nothing else:
 // `run.sh` or `config.json.bak` is not secretgate's.
-const OUR_SUFFIX = /^\.(?:lock|\d+\.[0-9a-f]{8}\.tmp|corrupt-[\w-]+)$/;
+const OUR_SUFFIX = /^\.(?:lock(?:\.[0-9a-f-]{36})?|\d+\.[0-9a-f]{8}\.tmp|corrupt-[\w-]+)$/;
 const ourHomeEntry = (name: string): boolean =>
   HOME_ENTRIES.has(name) || [...HOME_ENTRIES].some((known) => name.startsWith(`${known}.`) && OUR_SUFFIX.test(name.slice(known.length)));
 // What only secretgate's home holds: the vault, its key and salt, the pinned
@@ -442,8 +443,6 @@ function readJson(path: string): unknown {
   }
 }
 
-// A settings file that cannot be parsed and names secretgate: its hooks may
-// still be wired, and nothing can tell which.
 // Settings that cannot be read as JSON and do not name secretgate.
 function unparseableForeign(path: string): boolean {
   let text: string;
@@ -801,7 +800,7 @@ function underHomebrew(file: string | undefined): boolean {
 }
 
 /** Is secretgate a Homebrew install: the running program, or the one on PATH? Purge never removes it. */
-export function homebrewInstall(): boolean {
+function homebrewInstall(): boolean {
   const ctx = currentContext();
   const running = selfForm(ctx.modulePath) === "binary" ? ctx.execPath : ctx.modulePath;
   return underHomebrew(running) || underHomebrew(findTrustedExecutable("secretgate"));

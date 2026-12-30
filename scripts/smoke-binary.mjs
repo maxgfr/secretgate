@@ -100,7 +100,7 @@ try {
   } else check(false, "claude-code: a user-prompt-submit hook is wired");
 
   // A large tool output must come back whole: a truncated JSON answer is no
-  // answer. Kept under the hooks' 2 MB scan cap, past which output is withheld.
+  // answer. Larger than a pipe's buffer, small enough to be scanned whole in time on any runner.
   const big = `${"log line\n".repeat(150000)}TOKEN=${fake}\n`;
   const post = exec(pinned, ["hook", "claude-code", "post-tool-use"], JSON.stringify({ hook_event_name: "PostToolUse", cwd: home, tool_name: "Bash", tool_input: { command: "cat big.log" }, tool_response: big }));
   let redacted = "";

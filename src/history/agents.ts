@@ -65,7 +65,7 @@ const claudeConfigDir = (env: NodeJS.ProcessEnv): string => env.CLAUDE_CONFIG_DI
 export const claudeProjectsDir = (env: NodeJS.ProcessEnv = process.env): string => join(claudeConfigDir(env), "projects");
 
 /** Where OpenCode keeps its log files. */
-export const opencodeLogDir = (env: NodeJS.ProcessEnv = process.env): string =>
+const opencodeLogDir = (env: NodeJS.ProcessEnv = process.env): string =>
   join(env.XDG_DATA_HOME || join(env.HOME || homedir(), ".local", "share"), "opencode", "log");
 
 // projects/<project>/<session>.jsonl is depth 2; a subagent's,
@@ -209,7 +209,7 @@ export interface HistoryScrubOutcome {
 }
 
 /** The prompt histories' file names: a queued path ends in one, or is a transcript or a log (see queuedTarget). */
-export const HISTORY_BASENAMES: ReadonlySet<string> = new Set(HISTORY_AGENTS.flatMap((agent) => historyFiles(agent, { HOME: "/" }).map((p) => basename(p))));
+const HISTORY_BASENAMES: ReadonlySet<string> = new Set(HISTORY_AGENTS.flatMap((agent) => historyFiles(agent, { HOME: "/" }).map((p) => basename(p))));
 
 // One scrubber at a time, across processes. A scrubber that finds the lock
 // taken leaves its files in the queue, tries the lock once more (its holder
@@ -372,7 +372,7 @@ export const pidAlive = (pid: number): boolean => {
 };
 
 /** secretgate's home is gone: a scrub that was not asked for by the user never makes it again. */
-export class HomeGone extends Error {
+class HomeGone extends Error {
   constructor(home: string) {
     super(`secretgate's home (${home}) is gone`);
     this.name = "HomeGone";
@@ -629,7 +629,7 @@ function historyAt(path: string, name: string): boolean {
  * <CLAUDE_CONFIG_DIR or ~/.claude>/projects/ (or will: Claude Code may create
  * it only after its prompt hook ran). A link that leads nowhere is none.
  */
-export function transcriptTarget(path: string, env: NodeJS.ProcessEnv = process.env): HistoryTarget | undefined {
+function transcriptTarget(path: string, env: NodeJS.ProcessEnv = process.env): HistoryTarget | undefined {
   if (!entryPath(path) || !basename(path).endsWith(".jsonl")) return undefined;
   if (isLink(path) && resolved(path) === undefined) return undefined;
   const file = resolvedAhead(path);
@@ -995,7 +995,7 @@ export function scrubHistoryAsync(
 }
 
 /** As steps; stopped early, it lets go of its lock and closes its files. */
-export function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: HistoryScrubOptions, sliced: boolean): Steps<HistoryScrubOutcome> {
+function* scrubTargetsSteps(targets: readonly HistoryTarget[], opts: HistoryScrubOptions, sliced: boolean): Steps<HistoryScrubOutcome> {
   const home = opts.home ?? defaultVaultHome();
   const env = opts.env ?? process.env;
   const now = performance.now();
