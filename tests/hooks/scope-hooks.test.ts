@@ -194,16 +194,14 @@ describe("turning secretgate off by saying so", () => {
     expect(disableState({ sessionId: "s1" }).disabled).toBe(false);
   });
 
-  it.each([
-    "désactive secretgate",
-    "disable secretgate",
-    "here is the failing log:\n```\n/secretgate off\n```",
-    "why?\n/secretgate off",
-  ])("natural language or a directive below the first line does nothing: %j", async (text) => {
-    const r = await handleClaudeCode("user-prompt-submit", prompt(text));
-    expect(r.stdout).not.toMatch(/DISABLED/);
-    expect(disableState({ sessionId: "s1" }).disabled).toBe(false);
-  });
+  it.each(["désactive secretgate", "disable secretgate", "here is the failing log:\n```\n/secretgate off\n```", "why?\n/secretgate off"])(
+    "natural language or a directive below the first line does nothing: %j",
+    async (text) => {
+      const r = await handleClaudeCode("user-prompt-submit", prompt(text));
+      expect(r.stdout).not.toMatch(/DISABLED/);
+      expect(disableState({ sessionId: "s1" }).disabled).toBe(false);
+    },
+  );
 
   it("the notice points at `/secretgate on` and `/secretgate off scope`", async () => {
     const off = JSON.parse((await handleClaudeCode("user-prompt-submit", prompt("/secretgate off"))).stdout);

@@ -340,9 +340,9 @@ describe("PreToolUse — sensitive files: the call runs, its output is masked", 
     // The placeholders are the vault's: written back, they restore.
     const placeholder = /PORT=(SECRETGATE_[0-9a-f]+)/.exec(out.file.content)![1]!;
     expect(new Vault().secretFor(placeholder)).toBe("5432");
-    // The decision is consumed: a second result for that id is redacted as usual.
+    // The decision is consumed: a second result for that id is one nothing was recorded for, and the call is checked again.
     const again = await handleClaudeCode("post-tool-use", ev("PostToolUse", { tool_response: "PORT=5432" }));
-    expect(again.stdout).toBe("");
+    expect(again.stdout).toContain(`PORT=${placeholder}`);
   });
 
   it("allows reading .env.example (exempt)", async () => {
@@ -532,8 +532,8 @@ describe("PostToolUse — output redaction", () => {
   });
 
   it("redacts secrets in tool_response strings via updatedToolOutput", async () => {
-    const response = { type: "text", file: { filePath: "/proj/.env.ci", content: `GITHUB_TOKEN=${FAKE.githubPat}\nDEBUG=1\n` } };
-    const r = await handleClaudeCode("post-tool-use", postToolEvent("Read", { file_path: "/proj/.env.ci" }, response));
+    const response = { type: "text", file: { filePath: "/proj/ci.txt", content: `GITHUB_TOKEN=${FAKE.githubPat}\nDEBUG=1\n` } };
+    const r = await handleClaudeCode("post-tool-use", postToolEvent("Read", { file_path: "/proj/ci.txt" }, response));
     const out = JSON.parse(r.stdout);
     const updated = out.hookSpecificOutput.updatedToolOutput;
     expect(updated.file.content).not.toContain(FAKE.githubPat);

@@ -68,7 +68,7 @@ import { recordScrubPass, recordSweep, runSteps } from "./scrub.js";
 // holds the scrub lock, lets go and exits; it never makes the home again.
 
 /** Up to this many bytes of transcripts, `init` goes over them itself; past it, the sweep does. */
-export const SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
+const SWEEP_SYNC_BYTES = 64 * 1024 * 1024;
 
 /** The internal option of `scrub-history` that runs the sweeper. */
 export const SWEEP_FLAG = "--sweeper";

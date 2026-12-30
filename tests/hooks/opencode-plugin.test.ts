@@ -79,6 +79,24 @@ describe("prompt — redaction (OpenCode can rewrite, not just block)", () => {
     expect(parts[1].text).not.toContain(FAKE.githubPat);
   });
 
+  it("a tag inside an attached sensitive file does not exempt what the user typed", async () => {
+    writeFileSync(join(home, ".env"), "[allow-secret]\nPORT=5432\n");
+    const prompt = await sendPrompt(`deploy with ${FAKE.githubPat}`, "oc-tag", [{ uri: `file://${join(home, ".env")}`, filename: ".env", mime: "text/plain" }]);
+    expect(prompt.text).toMatch(/^deploy with SECRETGATE_/);
+    expect(prompt.text).not.toContain(FAKE.githubPat);
+  });
+
+  it("a prompt sent with [allow-secret] and a sensitive file stays as typed, in the history too", async () => {
+    writeFileSync(join(home, ".env"), "DB_PASSWORD=Blu3Moon9xyz\n");
+    const typed = `[allow-secret] deploy with ${FAKE.githubPat}`;
+    const prompt = await sendPrompt(typed, "oc-tag", [{ uri: `file://${join(home, ".env")}`, filename: ".env", mime: "text/plain" }]);
+    expect(prompt.text.startsWith(typed)).toBe(true);
+    expect(prompt.text).not.toContain("Blu3Moon9xyz");
+    const event = { sessionID: "oc-tag", messages: [{ role: "user", content: [{ type: "text", text: prompt.text }] }] };
+    await hooks.context!(event);
+    expect((event.messages[0]!.content[0] as any).text).toBe(prompt.text);
+  });
+
   it("redacts secrets by mutating the draft IN PLACE (same object)", async () => {
     const prompt: any = { text: `deploy with ${FAKE.githubPat} please`, files: [] };
     await hooks.prompt!({ sessionID: "oc1", prompt });

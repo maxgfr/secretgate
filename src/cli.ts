@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadConfig, projectConfigFiles, readJsonFile, type SecretgateConfig, setTrust } from "./config.js";
 import { describeScope, pathOutOfScope } from "./scope.js";
@@ -88,7 +88,7 @@ import { CODEX_HOOK_COUNT, codexHome, codexWiringStatus, installCodex, uninstall
 import { isSecretgateHook } from "./install/hook-marker.js";
 import { installOpencode, opencodeConfigDir, opencodePluginFile, uninstallOpencode } from "./install/opencode.js";
 import { confirmOnTerminal, purge } from "./install/purge.js";
-import { aliasWords, installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
+import { aliasWords, installedRcPaths, installShell, loginShell, rcPath, shellInit, shellWired, uninstallShell } from "./install/shell.js";
 import { runWrapped } from "./run/run.js";
 import { leakingSkills } from "./skill-commands.js";
 import { redactText } from "./redact.js";
@@ -159,8 +159,8 @@ touching any state. None stop placeholder restore or the project scope, and
 \`scan\`/\`pipe\` always run.
 
 Scope: a "scope" in .secretgate.json keeps the agent inside some directories of
-the project (reads, edits, searches, shell commands, @mentions). The nearest
-.secretgate.json from the working directory up to the repository root is used.
+the project (reads, edits, searches, shell commands, @mentions). Every
+.secretgate.json from the working directory up to the repository root applies.
 `;
 
 // Read stdin, but STOP once we exceed `cap` bytes — an unbounded read would OOM
@@ -576,7 +576,7 @@ async function cmdScope(args: string[], io: Io): Promise<number> {
     return 2;
   }
   if (cfg.scopes.length === 0) {
-    io.stdout("secretgate: no scope — the agent may read any file here (sensitive files excepted).\n");
+    io.stdout("secretgate: no scope — the agent may read any file here (the values in sensitive ones are masked).\n");
     io.stdout('Declare one in .secretgate.json: { "scope": { "allow": ["src/**"], "deny": [], "bash": "paths" } }\n');
     return 0;
   }
@@ -1060,11 +1060,21 @@ function opencodePlugin(): { pluginContent: string } | { pluginSource: string } 
   return { pluginSource: found };
 }
 
+// Claude Code's own directory: CLAUDE_CONFIG_DIR, else ~/.claude.
+const claudeUserDir = (): string => resolve(process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude"));
+
 function claudeSettingsPath(project: boolean): string {
-  return project ? join(process.cwd(), ".claude", "settings.json") : join(homedir(), ".claude", "settings.json");
+  return join(project ? join(process.cwd(), ".claude") : claudeUserDir(), "settings.json");
 }
 
-// From the home directory, <cwd>/.claude/settings.json IS the global file — the
+// Where `uninstall` looks: a secretgate up to 1.14.1 wired ~/.claude whatever
+// CLAUDE_CONFIG_DIR said, and the variable may be set in some shells only.
+function claudeSettingsToClean(project: boolean): string[] {
+  if (project) return [claudeSettingsPath(true)];
+  return [...new Set([claudeSettingsPath(false), join(homedir(), ".claude", "settings.json")])];
+}
+
+// From the home directory (or the one that holds CLAUDE_CONFIG_DIR), <cwd>/.claude/settings.json IS the global file — the
 // "project" scope has no separate existence there. Compare realpaths so symlinked
 // homes (macOS /var -> /private/var, tests) are recognized.
 function projectSettingsAliasesGlobal(): boolean {
@@ -1075,7 +1085,8 @@ function projectSettingsAliasesGlobal(): boolean {
       return resolve(p);
     }
   };
-  return canon(process.cwd()) === canon(homedir());
+  const user = claudeUserDir();
+  return basename(user) === ".claude" && canon(process.cwd()) === canon(dirname(user));
 }
 
 interface InstallOutcome {
@@ -1226,7 +1237,7 @@ async function cmdInstall(args: string[], io: Io): Promise<number> {
 // Which agents are present on this machine (config dir / home exists).
 function detectAgents(): AgentFlags {
   return {
-    claudeCode: existsSync(join(homedir(), ".claude")),
+    claudeCode: existsSync(claudeUserDir()) || existsSync(join(homedir(), ".claude")),
     codex: existsSync(codexHome()),
     opencode: existsSync(opencodeConfigDir()),
     project: false,
@@ -2001,14 +2012,16 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
       failed = true;
     }
   };
-  if (flags.claudeCode)
-    attempt(() => {
-      if (flags.project && projectSettingsAliasesGlobal()) {
-        io.stdout("claude-code: note — the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
-      }
-      const r = uninstallClaudeCode({ settingsPath: claudeSettingsPath(flags.project) });
-      io.stdout(`claude-code: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})\n`);
-    });
+  if (flags.claudeCode) {
+    if (flags.project && projectSettingsAliasesGlobal()) {
+      io.stdout("claude-code: note — the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
+    }
+    for (const [i, settingsPath] of claudeSettingsToClean(flags.project).entries())
+      attempt(() => {
+        const r = uninstallClaudeCode({ settingsPath });
+        if (i === 0 || r.changed) io.stdout(`claude-code: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})\n`);
+      });
+  }
   if (flags.opencode)
     attempt(() => {
       const r = uninstallOpencode({ configDir: opencodeConfigDir() });
@@ -2022,15 +2035,20 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
     });
   if (flags.shell) {
     const shell = loginShell();
-    const path = flags.rc ?? (shell && rcPath(shell));
-    if (path) {
+    const own = flags.rc ?? (shell && rcPath(shell));
+    // Without --rc, every file `install --shell` was given counts.
+    const paths = new Set([...(own ? [resolve(own)] : []), ...(flags.rc ? [] : installedRcPaths())]);
+    let shellFailed = false;
+    for (const path of paths) {
       try {
-        io.stdout(`shell: ${uninstallShell(path) ? "unwired" : "nothing to remove"} (${path})\n`);
+        const removed = uninstallShell(path);
+        if (removed || path === (own && resolve(own))) io.stdout(`shell: ${removed ? "unwired" : "nothing to remove"} (${path})\n`);
       } catch (err) {
         io.stderr(`shell: could not uninstall — ${err instanceof Error ? err.message : String(err)}\n`);
-        return 1;
+        shellFailed = true;
       }
     }
+    if (shellFailed) return 1;
   }
   io.stdout("secretgate: the vault (~/.secretgate) is kept — `secretgate uninstall --purge` removes it, with every other trace.\n");
   return failed ? 2 : 0;

@@ -65,7 +65,7 @@ const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes)
 export type AssetState = "verified" | "missing" | "mismatch";
 
 /** Whether `bytes` are the pinned file. */
-export function matchesPin(file: AssetName, bytes: Uint8Array): boolean {
+function matchesPin(file: AssetName, bytes: Uint8Array): boolean {
   const pin = pinOf(file);
   return bytes.length === pin.bytes && sha256(bytes) === pin.sha256;
 }

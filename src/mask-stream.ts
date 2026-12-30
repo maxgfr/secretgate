@@ -51,7 +51,7 @@ const LOOKBACK = WINDOW_OVERLAP;
 /** Text before a value a rule may need with it (its keyword): never cut from the value. */
 const KEYWORD_CONTEXT = 256;
 /** Quiet time after which complete lines are masked and written. */
-export const IDLE_MS = 100;
+const IDLE_MS = 100;
 /** Quiet time after which an unfinished line (a prompt, a progress bar) is written too. */
 export const LINE_IDLE_MS = 1000;
 /** How long, once that time is up, a last word that may be the start of a secret is still held back. */

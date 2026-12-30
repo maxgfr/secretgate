@@ -266,19 +266,16 @@ it("warns when Bash sources a different file with a similar name", async () => {
   expect(io.stderr).toHaveBeenCalledWith(expect.stringContaining("does not source ~/.bashrc"));
 });
 
-it.each([
-  ". ~/.bashrc",
-  'source "$HOME/.bashrc"',
-  `source "\${HOME}/.bashrc"`,
-  "[ -f ~/.bashrc ] && . ~/.bashrc",
-  "if [ -f ~/.bashrc ]; then . ~/.bashrc; fi",
-])("recognizes literal Bash login sourcing: %s", async (line) => {
-  vi.stubEnv("SHELL", "/bin/bash");
-  writeFileSync(join(home, ".bash_profile"), line + "\n");
-  const { io } = capture();
-  expect(await run(["install", "--shell"], io)).toBe(0);
-  expect(io.stderr).not.toHaveBeenCalled();
-});
+it.each([". ~/.bashrc", 'source "$HOME/.bashrc"', `source "\${HOME}/.bashrc"`, "[ -f ~/.bashrc ] && . ~/.bashrc", "if [ -f ~/.bashrc ]; then . ~/.bashrc; fi"])(
+  "recognizes literal Bash login sourcing: %s",
+  async (line) => {
+    vi.stubEnv("SHELL", "/bin/bash");
+    writeFileSync(join(home, ".bash_profile"), line + "\n");
+    const { io } = capture();
+    expect(await run(["install", "--shell"], io)).toBe(0);
+    expect(io.stderr).not.toHaveBeenCalled();
+  },
+);
 
 it("does not count quoted examples as Bash login sourcing", async () => {
   vi.stubEnv("SHELL", "/bin/bash");
@@ -327,3 +324,44 @@ describe("the shell wrapper by default", () => {
     expect(fish.text()).toContain("shell: not wired (it needs zsh or bash)");
   });
 });
+
+it("leaves an alias that asks for no secretgate, or starts with a word of the shell, as it is", () => {
+  for (const alias of ["SECRETGATE_DISABLE=1 claude", "A=1 SECRETGATE_DISABLE=1 claude", "noglob claude", "nocorrect claude", "command claude"])
+    expect(aliasWords("zsh", alias), alias).toBeUndefined();
+});
+
+for (const shell of ["bash", "zsh"] as const) {
+  const executable = findTrustedExecutable(shell);
+  it.skipIf(!executable)(`${shell}: an alias to a function, to another alias or without secretgate still runs`, async () => {
+    const { io, text } = capture();
+    expect(await run(["shell-init", shell], io)).toBe(0);
+    for (const name of ["claude", "codex", "opencode"]) writeFileSync(join(home, "bin", name), `#!/bin/sh\nprintf "${name}[%s]" "$@"; echo\n`, { mode: 0o755 });
+    const script = join(home, "wrappers");
+    writeFileSync(script, text());
+    // Aliases are expanded as a line is read: the calls are on lines of their own, in a file read after them.
+    writeFileSync(join(home, "calls"), "claude a\ncodex b\nopencode c\n");
+    const r = spawnSync(
+      executable!,
+      [
+        "-c",
+        `
+      ${shell === "bash" ? "shopt -s expand_aliases" : ""}
+      mine() { printf 'mine<%s>' "$@"; echo; }
+      alias other='claude --other'
+      alias claude='mine --flag'
+      alias codex='SECRETGATE_DISABLE=1 codex'
+      alias opencode='other'
+      source "$1"
+      typeset -f _secretgate_program >/dev/null && echo leftover
+      source "$2"
+    `,
+        shell,
+        script,
+        join(home, "calls"),
+      ],
+      { env: { ...process.env, PATH: join(home, "bin") }, encoding: "utf8" },
+    );
+    expect(r.stdout).toBe("mine<--flag>mine<a>\ncodex[b]\nmine<--flag>mine<--other>mine<c>\n");
+    expect(r.stderr.match(/left unchanged/g)).toHaveLength(3);
+  });
+}

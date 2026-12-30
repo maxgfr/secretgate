@@ -229,7 +229,7 @@ const STATE_ENTRIES = [
 ];
 
 /** Is `abs` one of secretgate's own state files (under SECRETGATE_HOME)? */
-export function isSecretgateState(abs: string): boolean {
+function isSecretgateState(abs: string): boolean {
   const home = defaultVaultHome();
   return STATE_ENTRIES.some((entry) => covers(join(home, entry), abs));
 }
@@ -260,7 +260,12 @@ export function isPolicyFile(abs: string, projectRoot?: string): boolean {
   if (installedRcPaths().some((path) => canonical(path) === canonical(abs))) return true;
   const name = fold(basename(abs));
   if (name === ".secretgate.json" || name === "opencode.json" || name === "opencode.jsonc") return true;
-  if (fold(basename(dirname(abs))) === ".claude" && /^settings(?:\.[\w-]+)?\.json$/.test(name)) return true;
+  if (/^settings(?:\.[\w-]+)?\.json$/.test(name)) {
+    if (fold(basename(dirname(abs))) === ".claude") return true;
+    // Claude Code's own directory, when it was given another place.
+    const claudeDir = process.env.CLAUDE_CONFIG_DIR?.trim();
+    if (claudeDir && canonical(claudeDir) === canonical(dirname(abs))) return true;
+  }
   const roots = projectRoot ? [...agentConfigRoots(), join(projectRoot, ".codex"), join(projectRoot, ".opencode")] : agentConfigRoots();
   return isSecretgateState(abs) || roots.some((root) => covers(root, abs));
 }
@@ -626,20 +631,71 @@ function filterValue(scopes: ScopeConfig[], value: unknown, cwd: string): { valu
 
 // ---------------------------------------------------------------- prompts
 
-/** The files/directories a prompt `@`-mentions (the host inlines them without
- *  firing any tool hook). "@docs team" is prose; a directory mention is
- *  written `@docs/` or `@a/b`. */
+// What may stand right before an `@` for it to be a mention, and what ends
+// a sentence rather than a file's name (`look at @.env?`, `[@.env]`), the
+// full-width marks of Chinese and Japanese included.
+const MENTION_LEAD = "[\\s([{\u3001\u3002\uff0c\uff01\uff1f\uff1a\uff1b\uff08\u300c]";
+const WIDE_END = "\u3001\u3002\uff0c\uff01\uff1f\uff1a\uff1b\uff09\u300d";
+const MENTION_END = `.:?!\\]}>${WIDE_END}`;
+const MENTIONS = new RegExp(`(?:^|${MENTION_LEAD})@("[^"]+"|(?:(?![${WIDE_END}]@)[^\\s,;)'"\`])+)`, "g");
+const LAST_MARK = new RegExp(`[${MENTION_END}]$`);
+const FIRST_WIDE = new RegExp(`[${WIDE_END}]`);
+
+const mentionPath = (raw: string, cwd: string): string => resolve(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
+
+// The name a mention holds: the whole word when a file has that name, else
+// the longest that names one once the marks that end it are left out.
+function mentionName(word: string, cwd: string): string {
+  if (word.startsWith('"')) return word.slice(1, -1);
+  const wide = word.search(FIRST_WIDE);
+  for (const start of wide > 0 ? [word, word.slice(0, wide)] : [word]) {
+    let name = start;
+    // A name ends with few of them: a run of thousands is no name.
+    for (let i = 0; i < 16 && name; i++) {
+      if (exists(mentionPath(name, cwd))) return name;
+      if (!LAST_MARK.test(name)) break;
+      name = name.slice(0, -1);
+    }
+  }
+  return word.replace(/[.:]+$/, "");
+}
+
+/** Every word after an `@` that may name a file, and where it stands, the `@` (and the quotes) included. */
+function* mentionsIn(text: string, cwd: string): Generator<{ raw: string; start: number; end: number }> {
+  for (const m of text.matchAll(MENTIONS)) {
+    const word = m[1]!;
+    const raw = mentionName(word, cwd);
+    const at = m.index + m[0].length - word.length;
+    if (raw) yield { raw, start: at - 1, end: at + (word.startsWith('"') ? word.length : raw.length) };
+  }
+}
+
+/** The files/directories a prompt `@`-mentions, once each (the host inlines
+ *  them without firing any tool hook). "@docs team" is prose; a directory
+ *  mention is written `@docs/` or `@a/b`. */
 export function promptMentions(prompt: string, cwd: string): Array<{ raw: string; abs: string }> {
-  const out: Array<{ raw: string; abs: string }> = [];
-  for (const m of prompt.matchAll(/(?:^|[\s(])@("[^"]+"|[^\s,;)'"`]+)/g)) {
-    const raw = m[1]!.replace(/^"|"$/g, "").replace(/[.:]+$/, "");
+  const out = new Map<string, { raw: string; abs: string }>();
+  for (const { raw } of mentionsIn(prompt, cwd)) {
+    if (out.has(raw)) continue;
     const explicit = raw.startsWith("/") || raw.startsWith("~") || raw.startsWith("./") || raw.startsWith("../");
-    const abs = resolve(cwd, expandHome(raw.replace(/#L?\d+(?:-\d+)?$/, "")));
+    const abs = mentionPath(raw, cwd);
     if (!explicit && !exists(abs)) continue;
     if (!explicit && !raw.includes("/") && isDirectory(abs)) continue;
-    out.push({ raw, abs });
+    out.set(raw, { raw, abs });
   }
-  return out;
+  return [...out.values()];
+}
+
+/** The text with every mention of `raw`, as promptMentions names it, replaced. */
+export function replaceMention(text: string, raw: string, replacement: string, cwd: string): string {
+  let out = "";
+  let from = 0;
+  for (const m of mentionsIn(text, cwd)) {
+    if (m.raw !== raw) continue;
+    out += text.slice(from, m.start) + replacement;
+    from = m.end;
+  }
+  return out + text.slice(from);
 }
 
 /** Every @mention of the prompt that falls outside a scope, with the reason. */

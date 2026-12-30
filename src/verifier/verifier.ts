@@ -34,7 +34,7 @@ export const VERIFIER_BUDGET_MS = 750;
 /** Candidates judged per event. */
 export const VERIFIER_MAX_CANDIDATES = 200;
 /** A longer string is not given to the generator. */
-export const VERIFIER_MAX_TEXT = 1024 * 1024;
+const VERIFIER_MAX_TEXT = 1024 * 1024;
 /** An early skip only: a string whose generic-keyword estimate is higher is not given to the generator (see genericKeywordCost). */
 export const GENERIC_KEYWORD_COST_LIMIT = 50_000_000;
 
@@ -68,7 +68,7 @@ function asset(file: AssetName, dir: string | undefined): Uint8Array {
 }
 
 /** Which build a module of this runtime compiles: the relaxed-SIMD one when the runtime validates it. */
-export function compileEngine(dir?: string, force?: EngineBuild): { build: EngineBuild; module: WasmModule } {
+function compileEngine(dir?: string, force?: EngineBuild): { build: EngineBuild; module: WasmModule } {
   if (force !== "simd128") {
     const relaxed = asset("sky_web_relaxed_bg.wasm", dir);
     // Compiling validates: a runtime without relaxed SIMD refuses the module.

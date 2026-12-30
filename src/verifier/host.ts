@@ -66,7 +66,7 @@ function roleOf(name: string): Role | null {
 }
 
 /** The import name of each role; throws unless the module asks for exactly the five imports. */
-export function checkImports(module: WasmModule): Record<Role, string> {
+function checkImports(module: WasmModule): Record<Role, string> {
   const names: Partial<Record<Role, string>> = {};
   for (const i of webAssembly().Module.imports(module)) {
     const role = i.module === IMPORT_MODULE && i.kind === "function" ? roleOf(i.name) : null;

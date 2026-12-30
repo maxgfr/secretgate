@@ -31,8 +31,8 @@ import { dedupeFindings, type ExtraRule, type MatchGate, scan, type TracedMatch,
 //             stopwords; the filters on what a value says of itself; inline
 //             pragmas. Each is recorded in `filters` instead.
 
-export const GENERATOR = "sg-cand-1";
-export const REVISION = 1;
+const GENERATOR = "sg-cand-1";
+const REVISION = 1;
 
 // The credential keywords of a `generic-keyword` name.
 const KEYWORDS = ["password", "passwd", "pwd", "pass", "secret", "token", "key", "api", "auth", "credential", "cred", "nonce", "salt"];
@@ -84,7 +84,7 @@ export const GENERIC_KEYWORD: Readonly<ExtraRule> = Object.freeze({
 // auth-scheme: the value after `Bearer` or `Basic`, wherever the header name
 // is. 16 to 512 characters of the set; a longer run is not a candidate.
 const AUTH_VALUE_CHAR = "[A-Za-z0-9._~+/=-]";
-export const AUTH_SCHEME: Readonly<ExtraRule> = Object.freeze({
+const AUTH_SCHEME: Readonly<ExtraRule> = Object.freeze({
   id: "auth-scheme",
   keywords: ["bearer", "basic"],
   re: new RegExp(`\\b(?:bearer|basic) +(${AUTH_VALUE_CHAR}{16,512})(?!${AUTH_VALUE_CHAR})`, "i"),

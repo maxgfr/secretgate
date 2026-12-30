@@ -89,8 +89,8 @@ describe("candidatesOf — rule findings", () => {
     expect(pat!.entropy).toBeGreaterThan(4);
     expect(pat!.match).toEqual({ start: pat!.start, end: pat!.end });
     expect(url).toMatchObject({ rule: "url-credentials", line: 3 });
-    // The whole match is the URL; the value is the password, a capture group.
-    expect(text.slice(url!.match!.start, url!.match!.end)).toMatch(/^postgres:\/\/admin:.*prod"$/);
+    // The whole match is the URL up to its host; the value is the password, a capture group.
+    expect(text.slice(url!.match!.start, url!.match!.end)).toBe("postgres://admin:Xk9mQ2vL7pR4tY6h@");
     expect(url!.name).toBe("url");
     expect(url!.groups).toContainEqual([url!.start, url!.end]);
   });

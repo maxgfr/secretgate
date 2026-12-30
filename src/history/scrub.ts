@@ -199,7 +199,7 @@ const SLICE_OVERLAP = 4 * 1024;
 const SLICED_SLICE_BYTES = 8 * 1024;
 const SLICED_OVERLAP = 2 * 1024;
 /** The sliced runner's time between two yields to the event loop, and one detection call's first budget. */
-export const SLICE_MS = 10;
+const SLICE_MS = 10;
 const SLICED_UNIT_MS = 10;
 /**
  * A detection call that overruns its budget (a machine under load, a slow
@@ -249,7 +249,7 @@ const spent = (deadline: number | undefined): boolean => deadline !== undefined 
 
 // ── State ────────────────────────────────────────────────────────────────────
 
-export function scrubStatePath(): string {
+function scrubStatePath(): string {
   return join(defaultVaultHome(), "scrub-state.json");
 }
 
@@ -341,7 +341,7 @@ const vaultHashOf = (entries: ReadonlyArray<Pick<KnownValue, "placeholder" | "as
   );
 
 // The allowlist detection runs under, as a hash: its order and duplicates do not count.
-export function allowlistHash(allowlist: UserAllowlist | undefined): string {
+function allowlistHash(allowlist: UserAllowlist | undefined): string {
   const list = (v: string[] | undefined) => [...new Set(v ?? [])].sort();
   return hashOf(JSON.stringify([list(allowlist?.sha256), list(allowlist?.rules), list(allowlist?.paths)]));
 }

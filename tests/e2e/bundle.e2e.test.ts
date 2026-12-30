@@ -19,7 +19,7 @@ let env: NodeJS.ProcessEnv;
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "secretgate-e2e-"));
-  env = { ...process.env, HOME: home, SECRETGATE_HOME: join(home, ".secretgate") };
+  env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), SECRETGATE_HOME: join(home, ".secretgate") };
   // `init` wires the shell wrapper by default: into this HOME's rc, never a real ZDOTDIR's.
   delete env.ZDOTDIR;
 });

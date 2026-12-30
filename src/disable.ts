@@ -4,7 +4,7 @@ import { writeFileAtomic as writeAtomic } from "./fs-atomic.js";
 import { covers } from "./paths.js";
 import { defaultVaultHome } from "./vault/vault.js";
 
-// The off switch. secretgate is a fail-closed firewall, so "off" is deliberately
+// The off switch. secretgate masks unless told otherwise, so "off" is deliberately
 // narrow and loud: every scope is time-bounded unless the user asks otherwise,
 // the state lives ONLY under SECRETGATE_HOME (never inside a repository — a
 // kill switch a cloned repo could ship would be a supply-chain hole), and the

@@ -1,14 +1,14 @@
-import { readdirSync } from "node:fs";
+import { type Dirent, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { expandBraces as expandBraceText } from "./engine/allowlist.js";
-import { exists, expandHome, globStaticDir, isDirectory, repositoryRoot } from "./paths.js";
+import { exists, expandHome, globStaticDir, inTime, isContentCommand, isDirectory, listing, repositoryRoot, TREE_LIMIT, withPathCache } from "./paths.js";
 
 export { expandHome } from "./paths.js";
 
 // Best-effort static analysis of a shell command: which paths does it read,
 // write, list or search, and which parts cannot be known without running it.
-// Shared by the sensitive-path deny and the scope check so both see the same
+// Shared by the sensitive-path check and the scope check so both see the same
 // words. It is a tokenizer, not a shell: it understands quoting, escapes,
 // separators, redirections, heredocs, `cd`, globs, brace lists and sequences,
 // wrappers (`sudo -u x`, `env -C dir`), inline shells (`bash -c '…' a0 a1`)
@@ -61,6 +61,10 @@ export interface WalkSpec {
   include: string[];
   exclude: string[];
   excludeDir: string[];
+  /** `rg -g`, in order: .gitignore patterns taken from `base`, where `!` leaves
+   *  out, the last that matches wins, and one that takes a file or a directory
+   *  wins over hidden and .gitignore'd. */
+  globs?: Array<{ glob: string; base: string; nocase?: boolean }>;
   /** The walk does not print what it finds: it moves or links each file
    *  (`find … -exec mv {} DEST`). Where to, with `{}` standing for the file,
    *  absolute — or relative when the command runs in each file's own
@@ -145,27 +149,100 @@ interface TokenizeOptions {
 
 const SEP_CHARS = new Set([";", "&", "|", "(", ")", "\n"]);
 
+// A heredoc's `<<DELIM` or `<<-'DELIM'`, inside a substitution (group 1: `-`, group 2: the word as written).
+const HEREDOC = /<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\])+)/y;
+
+// Past the heredoc bodies that start at `at`. One whose delimiter never comes
+// is not skipped: what follows is read as commands, not hidden as data.
+function pastHeredocs(s: string, at: number, heredocs: Array<{ strip: boolean; delim: string }>): number {
+  let i = at;
+  for (const { strip, delim } of heredocs) {
+    for (let from = i; from < s.length; ) {
+      const nl = s.indexOf("\n", from);
+      const end = nl === -1 ? s.length : nl;
+      const start = strip ? from + /^\t*/.exec(s.slice(from, end))![0].length : from;
+      if (s.slice(start, end) === delim) {
+        i = nl === -1 ? end : end + 1;
+        break;
+      }
+      // `EOF)`: the shell takes it too.
+      if (s.startsWith(`${delim})`, start)) return start + delim.length;
+      from = nl === -1 ? s.length : nl + 1;
+    }
+  }
+  return i;
+}
+
 // Index just past the `)` that closes the construct opened at `start` (the
-// char after `$(`). Tracks nesting and quotes; returns s.length when unclosed.
+// char after `$(`). Tracks nesting, quotes, comments and heredoc bodies (an
+// apostrophe in `don't` there opens no quote); returns s.length when unclosed.
 function matchParen(s: string, start: number): number {
-  let depth = 1;
+  // What is open, innermost last. In arithmetic, `<<` shifts and `#` gives a base.
+  const open: Array<"paren" | "arithmetic" | "quote"> = [s[start] === "(" ? "arithmetic" : "paren"];
+  let heredocs: Array<{ strip: boolean; delim: string }> = [];
   let i = start;
   while (i < s.length) {
     const c = s[i];
+    const top = open[open.length - 1];
     if (c === "\\") i += 2;
+    else if (c === "`") i = matchBacktick(s, i + 1);
+    else if (c === '"') {
+      if (top === "quote") open.pop();
+      else open.push("quote");
+      i++;
+    } else if (c === "$" && s[i + 1] === "(") {
+      open.push(s[i + 2] === "(" ? "arithmetic" : "paren");
+      i += 2;
+    } else if (top === "quote") i++;
+    else if (c === "$" && s[i + 1] === "'") i = ansiC(s, i + 2).end;
     else if (c === "'") {
       const end = s.indexOf("'", i + 1);
       i = end === -1 ? s.length : end + 1;
-    } else if (c === '"') {
-      i++;
-      while (i < s.length && s[i] !== '"') i += s[i] === "\\" ? 2 : 1;
-      i++;
     } else if (c === "(") {
-      depth++;
+      open.push(top!);
       i++;
     } else if (c === ")") {
-      if (--depth === 0) return i + 1;
+      open.pop();
       i++;
+      if (open.length === 0) return i;
+    } else if (top === "arithmetic") i++;
+    else if (c === "#" && (i === start || /[\s;&|()]/.test(s[i - 1]!))) {
+      const nl = s.indexOf("\n", i);
+      i = nl === -1 ? s.length : nl;
+    } else if (c === "<" && s.startsWith("<<<", i)) i += 3;
+    else if (c === "<" && s[i + 1] === "<") {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(s);
+      if (m) heredocs.push({ strip: m[1] === "-", delim: m[2]!.replace(/['"\\]/g, "") });
+      i += m ? m[0].length : 2;
+    } else if (c === "\n" && heredocs.length > 0) {
+      i = pastHeredocs(s, i + 1, heredocs);
+      heredocs = [];
+    } else i++;
+  }
+  return s.length;
+}
+
+// Index just past the `}` that closes the `${` whose content starts at
+// `start`; s.length when unclosed. `quoted`: between double quotes, where an
+// apostrophe is a character like any other.
+function matchBrace(s: string, start: number, quoted: boolean): number {
+  let i = start;
+  let depth = 1;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "\\") i += 2;
+    else if (c === "'" && !quoted) {
+      const end = s.indexOf("'", i + 1);
+      i = end === -1 ? s.length : end + 1;
+    } else if (c === "`") i = matchBacktick(s, i + 1);
+    else if (c === "$" && s[i + 1] === "(") i = matchParen(s, i + 2);
+    else if (c === "$" && s[i + 1] === "{") {
+      depth++;
+      i += 2;
+    } else if (c === "}") {
+      i++;
+      if (--depth === 0) return i;
     } else i++;
   }
   return s.length;
@@ -307,6 +384,21 @@ function tokenize(command: string, opts: TokenizeOptions): ParseState {
     st.dynamic.push(`$${name}`);
     return DYN;
   };
+  // `${…}`: a plain name, or one with an operator. What its operator's word
+  // runs is analysed, and a default that is written out (`${FILE:-.env}`) is
+  // kept behind the unknown part, for the checks by name.
+  const expandParameter = (body: string): string => {
+    if (/^\w+$/.test(body)) return expandVar(body);
+    const m = /^(\w+)(:?[-=+])([\s\S]*)$/.exec(body);
+    const value = m && m[2] !== "+" && m[2] !== ":+" ? (m[1] === "HOME" ? homedir() : positional(m[1]!)) : undefined;
+    // A value that is known leaves its default unused: nothing in it runs.
+    if (value && !value.includes(DYN)) return value;
+    for (const text of innerSubstitutions(body)) substitution(text);
+    if (value) return value;
+    st.dynamic.push(`\${${body}}`);
+    const fallback = m?.[3]?.replace(/["']/g, "") ?? "";
+    return DYN + (/[$`\\]/.test(fallback) ? "" : fallback);
+  };
   // `$@` / `$*` of an inline script: one word per argument (`"$*"` joins them).
   const allArgs = (joined: boolean): void => {
     const args = opts.positional!.slice(1);
@@ -395,9 +487,9 @@ function tokenize(command: string, opts: TokenizeOptions): ParseState {
           word += DYN;
           i = end;
         } else if (d === "$" && command[i + 1] === "{") {
-          const end = command.indexOf("}", i);
-          word += expandVar(command.slice(i + 2, end === -1 ? command.length : end));
-          i = end === -1 ? command.length : end + 1;
+          const end = matchBrace(command, i + 2, true);
+          word += expandParameter(command.slice(i + 2, end - 1));
+          i = end;
         } else if (d === "$" && VAR_RE.test(command.slice(i + 1))) {
           const name = VAR_RE.exec(command.slice(i + 1))![0];
           word += expandVar(name);
@@ -433,10 +525,10 @@ function tokenize(command: string, opts: TokenizeOptions): ParseState {
       inWord = true;
       i = end;
     } else if (c === "$" && command[i + 1] === "{") {
-      const end = command.indexOf("}", i);
-      word += expandVar(command.slice(i + 2, end === -1 ? command.length : end));
+      const end = matchBrace(command, i + 2, false);
+      word += expandParameter(command.slice(i + 2, end - 1));
       inWord = true;
-      i = end === -1 ? command.length : end + 1;
+      i = end;
     } else if (c === "$" && VAR_RE.test(command.slice(i + 1))) {
       const name = VAR_RE.exec(command.slice(i + 1))![0];
       word += expandVar(name);
@@ -546,12 +638,35 @@ function segmentRegex(segment: string): RegExp {
 
 const GLOB_LIMIT = 2000;
 
-/** Expand a shell glob against the filesystem, bash-style (no dotglob:
- *  `*` never matches a leading `.`). `overflow` when too many matches. */
-function expandGlob(absPattern: string): { matches: string[]; overflow: boolean } {
+/** `dirs` and every directory below them, as `**` + `/` goes through them (zsh,
+ *  bash with globstar): not the hidden ones, no link followed. `partial` when
+ *  there is more than TREE_LIMIT entries to look at. */
+function directoriesBelow(dirs: readonly string[]): { dirs: string[]; partial: boolean } {
+  const out = [...dirs];
+  let seen = 0;
+  for (let i = 0; i < out.length; i++) {
+    for (const e of listing(out[i]!)) {
+      if (++seen > TREE_LIMIT) return { dirs: out, partial: true };
+      if (e.isDirectory() && !e.name.startsWith(".")) out.push(join(out[i]!, e.name));
+    }
+  }
+  return { dirs: out, partial: false };
+}
+
+/** Expand a shell glob against the filesystem (no dotglob: `*` never matches a
+ *  leading `.`). `overflow` when too many matches, `partial` when a `**` has
+ *  more below it than was looked at. */
+function expandGlob(absPattern: string): { matches: string[]; overflow: boolean; partial: boolean } {
   const parts = absPattern.split("/").filter((p, idx) => p !== "" || idx === 0);
   let frontier = [parts[0] === "" ? "/" : parts[0]!];
-  for (const part of parts.slice(1)) {
+  let partial = false;
+  for (const [at, part] of [...parts.entries()].slice(1)) {
+    if (part === "**" && at < parts.length - 1) {
+      const below = directoriesBelow(frontier);
+      frontier = [...new Set(below.dirs)];
+      partial ||= below.partial;
+      continue;
+    }
     const next: string[] = [];
     const isGlob = /[*?[]/.test(part);
     const re = isGlob ? segmentRegex(part.replaceAll("**", "*")) : undefined;
@@ -560,21 +675,15 @@ function expandGlob(absPattern: string): { matches: string[]; overflow: boolean 
         next.push(join(dir, part));
         continue;
       }
-      let entries: string[];
-      try {
-        entries = readdirSync(dir);
-      } catch {
-        continue;
-      }
-      for (const name of entries) {
+      for (const { name } of listing(dir)) {
         if (name.startsWith(".") && !part.startsWith(".")) continue;
         if (re.test(name)) next.push(join(dir, name));
-        if (next.length > GLOB_LIMIT) return { matches: [], overflow: true };
+        if (next.length > GLOB_LIMIT) return { matches: [], overflow: true, partial };
       }
     }
     frontier = next;
   }
-  return { matches: frontier.filter((p) => exists(p)), overflow: false };
+  return { matches: frontier.filter((p) => exists(p)), overflow: false, partial };
 }
 
 type Resolved = { type: "path"; path: string } | { type: "search"; path: string } | { type: "name"; name: string };
@@ -625,6 +734,8 @@ function resolveWord(w: ShellWord, cwd: string | undefined, out: ShellAnalysis):
       // Too many matches: treat as a search of the glob's static prefix.
       if (g.overflow) result.push({ type: "search", path: globStaticDir(abs) });
       else for (const m of g.matches) result.push({ type: "path", path: m });
+      // What was not looked at may hold what the last part names (`**/.env*`).
+      if (g.partial) nameOnly(basename(abs).replace(/[*?]/g, ""));
     } else result.push({ type: "path", path: abs });
   }
   return result;
@@ -891,6 +1002,27 @@ const COMMAND_SPECS: Record<string, OptionSpec> = {
       "--user",
     ],
   },
+  shuf: { valued: ["-i", "--input-range", "-n", "--head-count", "-o", "--output", "--random-source"], paths: ["--random-source"] },
+  sort: {
+    valued: [
+      "-o",
+      "--output",
+      "-k",
+      "--key",
+      "-t",
+      "--field-separator",
+      "-S",
+      "--buffer-size",
+      "-T",
+      "--temporary-directory",
+      "--parallel",
+      "--batch-size",
+      "--compress-program",
+      "--files0-from",
+      "--random-source",
+    ],
+    paths: ["--files0-from", "--random-source"],
+  },
   find: {},
 };
 // GNU `mv -t DIR SRC…` (and cp, ln, install): the destination comes first.
@@ -898,6 +1030,7 @@ for (const cmd of ["cp", "mv", "ln", "install"]) COMMAND_SPECS[cmd] = { valued: 
 COMMAND_SPECS.egrep = COMMAND_SPECS.grep!;
 COMMAND_SPECS.fgrep = COMMAND_SPECS.grep!;
 COMMAND_SPECS.gawk = COMMAND_SPECS.awk!;
+for (const cmd of ["zgrep", "zegrep", "zfgrep", "bzgrep", "xzgrep", "zstdgrep"]) COMMAND_SPECS[cmd] = COMMAND_SPECS.grep!;
 
 // ---------------------------------------------------------------- wrappers
 
@@ -948,9 +1081,20 @@ const WRAPPERS: Record<string, WrapperSpec> = {
   builtin: {},
   exec: { valued: ["-a"] },
   caffeinate: { valued: ["-t", "-w"] },
+  setsid: {},
+  unbuffer: {},
+  busybox: {},
+  arch: { valued: ["-e", "-d"] },
+  taskset: { positional: 1 },
 };
 
-const KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}"]);
+// GNU tools as Homebrew and the BSDs install them: `gcat` is `cat`, `gtimeout` is `timeout`.
+const GNU_PREFIXED =
+  /^g(?=(?:cat|head|tail|nl|tac|od|base32|base64|basenc|sed|awk|grep|egrep|fgrep|sort|uniq|cut|tr|comm|join|paste|fold|fmt|pr|expand|unexpand|split|csplit|shuf|ptx|tsort|strings|cp|mv|ln|install|dd|tar|timeout|env|nice|stdbuf|nohup|time|ls|stat|wc|realpath|readlink|touch|mkdir|rm|rmdir|tee|truncate|chmod|chown|chgrp|find|xargs|echo|printf)$)/;
+/** The command a word names, without its directory. */
+const commandName = (text: string): string => basename(text).replace(GNU_PREFIXED, "");
+
+const KEYWORDS = new Set(["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "coproc"]);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 interface Unwrapped {
@@ -969,9 +1113,11 @@ function unwrap(words: ShellWord[]): Unwrapped {
   let k = 0;
   let cwdWord: ShellWord | undefined;
   for (;;) {
-    while (k < words.length && (ASSIGNMENT.test(words[k]!.text) || KEYWORDS.has(words[k]!.text))) k++;
-    if (k >= words.length) return { index: k, cwdWord };
-    const name = basename(words[k]!.text);
+    // (`function f { cat x; }`: its name too.)
+    while (k < words.length && (ASSIGNMENT.test(words[k]!.text) || KEYWORDS.has(words[k]!.text) || words[k]!.text === "function"))
+      k += words[k]!.text === "function" ? 2 : 1;
+    if (k >= words.length) return { index: words.length, cwdWord };
+    const name = commandName(words[k]!.text);
     const self = secretgateArgs(
       words.map((w) => w.text),
       k,
@@ -1071,7 +1217,7 @@ const INTERPRETER_SPECS: Array<{ re: RegExp; inline: string[]; valued: string[];
 ];
 
 /** git subcommands that print file content (see analyzeGit for the flags). */
-export const GIT_CONTENT = new Set([
+const GIT_CONTENT = new Set([
   "diff",
   "show",
   "log",
@@ -1096,6 +1242,8 @@ export function isGitContentCommand(command: string): boolean {
 
 export interface AnalyzeOptions {
   cwd: string;
+  /** `$0`, `$1`, … of the script, when they are known. */
+  positional?: string[];
 }
 
 interface Context {
@@ -1117,7 +1265,8 @@ export function analyzeShell(command: string | string[], opts: AnalyzeOptions): 
     }
     return analyzeShell(command.map(quoteArg).join(" "), opts);
   }
-  analyzeInto(command, [opts.cwd], { out, aliases: new Map(), group: 0 }, 0);
+  // (Within one analysis, a directory is listed once.)
+  withPathCache(() => analyzeInto(command, [opts.cwd], { out, aliases: new Map(), group: 0 }, 0, opts.positional));
   out.dynamic = [...new Set(out.dynamic)];
   const seen = new Set<string>();
   out.refs = out.refs.filter((r) => {
@@ -1137,7 +1286,12 @@ function quoteArg(a: unknown): string {
  *  failed, `undefined` for one that cannot be resolved statically. */
 type Cwds = Array<string | undefined>;
 
-const uniqueCwds = (c: Cwds): Cwds => [...new Set(c)];
+/** Directories kept at most: each `cd x || true` may double them. Past it, the rest is one that is not known. */
+const CWDS_MAX = 32;
+function uniqueCwds(c: Cwds): Cwds {
+  const all = [...new Set(c)];
+  return all.length <= CWDS_MAX ? all : [...new Set([...all.slice(0, CWDS_MAX - 1), undefined])];
+}
 
 function analyzeInto(command: string, cwds: Cwds, ctx: Context, depth: number, positional?: string[]): void {
   if (depth > 8) {
@@ -1146,6 +1300,15 @@ function analyzeInto(command: string, cwds: Cwds, ctx: Context, depth: number, p
   }
   const st = tokenize(command, { cwd: cwds.length === 1 ? cwds[0] : undefined, positional });
   ctx.out.dynamic.push(...st.dynamic);
+
+  // By the command they belong to: a script may have thousands of both.
+  const substitutions = new Map<number, string[]>();
+  for (const { text, at } of st.substitutions) {
+    const of = st.commands[at] === undefined ? -1 : at;
+    const texts = substitutions.get(of);
+    if (texts) texts.push(text);
+    else substitutions.set(of, [text]);
+  }
 
   let cur = cwds;
   const stack: Cwds[] = [];
@@ -1171,7 +1334,9 @@ function analyzeInto(command: string, cwds: Cwds, ctx: Context, depth: number, p
     const refsBefore = ctx.out.refs.length;
     const commandsBefore = ctx.out.commands.length;
     // Its substitutions run first, in the same directory.
-    for (const s of st.substitutions) if (s.at === node.index) analyzeInto(s.text, cur, ctx, depth + 1);
+    // Now and then only: reading the clock for each would cost a long list of commands its own time.
+    if ((n & 255) === 0) inTime();
+    for (const text of substitutions.get(node.index) ?? []) analyzeInto(text, cur, ctx, depth + 1);
     const after = nodes[n + 1];
     const nextOp = after?.type === "op" ? after.op : undefined;
     const moved = analyzeCommand(st.commands[node.index]!, cur, ctx, depth);
@@ -1189,7 +1354,7 @@ function analyzeInto(command: string, cwds: Cwds, ctx: Context, depth: number, p
   }
   const refsBefore = ctx.out.refs.length;
   const commandsBefore = ctx.out.commands.length;
-  for (const s of st.substitutions) if (st.commands[s.at] === undefined) analyzeInto(s.text, cur, ctx, depth + 1);
+  for (const text of substitutions.get(-1) ?? []) analyzeInto(text, cur, ctx, depth + 1);
   for (let i = refsBefore; i < ctx.out.refs.length; i++) ctx.out.refs[i]!.group ??= ctx.group;
   for (let i = commandsBefore; i < ctx.out.commands.length; i++) ctx.out.commandGroups[i] ??= ctx.group;
 }
@@ -1219,13 +1384,15 @@ function cwdsAfter(word: ShellWord | undefined, cwds: Cwds, out: ShellAnalysis):
   );
 }
 
+const COMPUTED_INPUT = "redirection from a computed path";
+
 // Returns the cwds for the NEXT command when this one changes directory
 // (cd/pushd/popd), with whether the target certainly exists.
 function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: number): { cwds: Cwds; exists: boolean } | undefined {
   const out = ctx.out;
   const unwrapped = unwrap(sc.words);
   const k = unwrapped.index;
-  const cmd = k < sc.words.length ? basename(sc.words[k]!.text) : "";
+  const cmd = k < sc.words.length ? commandName(sc.words[k]!.text) : "";
   if (sc.words.length > 0) out.commands.push(sc.words.map((w) => w.text));
 
   const pushFrom =
@@ -1269,7 +1436,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   for (const r of sc.redirects) {
     if (r.op === "<<" || r.op === "<<-" || r.op === "<<<") continue;
     const target = r.target.text;
-    if (target.includes(DYN)) out.dynamic.push("redirection to a computed path");
+    if (target.includes(DYN)) out.dynamic.push(r.op.includes("<") ? COMPUTED_INPUT : "redirection to a computed path");
     if (/^\/dev\/(?:null|stdout|stderr|stdin|tty|zero|u?random|fd\/\d+)$/.test(target)) continue;
     push(r.target, r.op.includes("<") ? "read" : "write", {
       force: true,
@@ -1347,7 +1514,15 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   for (const { flag, word } of parsed.values) if (paths.has(flag) || (!known.has(flag) && !namesOnly)) push(word, "read", { fromOption: true });
 
   if (cmd === "xargs") {
-    // The command xargs runs gets its arguments from stdin: only its fixed ones are known.
+    // The command it runs: its fixed arguments are known, those it takes from
+    // stdin are not (in the place of `{}` with `-I {}`, else after the others).
+    const words = sc.words.slice(parsed.next);
+    if (words.length === 0) return undefined;
+    const mark = optionValues(parsed, "-I", "--replace")[0]?.text;
+    const argv = mark
+      ? words.map((w) => (w.text.includes(mark) ? { ...w, text: w.text.replaceAll(mark, DYN) } : w))
+      : [...words, { text: DYN, glob: false, brace: false }];
+    analyzeCommand({ words: argv, redirects: [], stdinLiteral: false }, cwds, ctx, depth + 1);
     return undefined;
   }
 
@@ -1357,7 +1532,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
   }
 
   // Searchers: the first positional of grep/rg/ag/ack is the pattern.
-  const searcher = /^(?:grep|egrep|fgrep|rg|ag|ack)$/.test(cmd);
+  const searcher = /^(?:(?:z|bz|xz|zstd)?grep|z?[ef]grep|rg|ag|ack)$/.test(cmd);
   const patternGiven = parsed.values.some((v) => /^(?:-e|--regexp|-f|--file)$/.test(v.flag)) || (cmd === "rg" && flags.includes("--files"));
   const targets = searcher && !patternGiven ? pos.slice(1) : pos;
   const recursive =
@@ -1374,7 +1549,12 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     (cmd === "tar" && (hasFlag(flags, ["c"], ["--create"]) || /^c/.test(pos[0]?.text ?? "")));
 
   if (recursive) {
-    const walk = contentWalk(cmd, flags, parsed);
+    const walk = contentWalk(
+      cmd,
+      flags,
+      parsed,
+      cwds.find((c) => c !== undefined),
+    );
     const from = cmd === "tar" ? cwdsAfter(optionValues(parsed, "-C", "--directory")[0], cwds, out) : cwds;
     const pushHere = from === cwds ? push : pushFrom(from);
     if (targets.length === 0) {
@@ -1412,6 +1592,12 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     for (const w of scriptGiven ? targets : targets.slice(1)) push(w, inPlace ? "write" : "read");
     return undefined;
   }
+  // Where they write (`-o FILE`); what `shuf -e` shuffles is its arguments themselves.
+  if (cmd === "sort" || cmd === "shuf") {
+    for (const w of optionValues(parsed, "-o", "--output")) push(w, "write");
+    if (cmd === "sort" || !hasFlag(flags, ["e"], ["--echo"])) for (const w of targets) push(w, "read");
+    return undefined;
+  }
   // dd names its files as operands: `if=` is read, `of=` is written.
   if (cmd === "dd") {
     for (const w of sc.words) {
@@ -1441,7 +1627,7 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
 
 // How a recursive command walks what it prints, or undefined when it prints
 // names or counts only (`grep -rl`, `rg --files`, `du`, `tree`).
-function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs): WalkSpec | undefined {
+function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs, cwd: string | undefined): WalkSpec | undefined {
   const base: WalkSpec = { hidden: true, ignore: false, include: [], exclude: [], excludeDir: [] };
   const texts = (...f: string[]): string[] => optionValues(parsed, ...f).map((w) => w.text);
   if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
@@ -1452,13 +1638,16 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs): WalkSpec
     if (hasFlag(flags, ["l", "c", "q"], ["--files", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--quiet"]))
       return undefined;
     const u = flags.reduce((n, f) => n + (/^-[A-Za-z]*u/.test(f) ? (f.match(/u/g) ?? []).length : 0), 0);
-    const globs = texts("-g", "--glob", "--iglob");
+    // ripgrep reads its filters from where it runs, whatever it searches, the `--iglob` ones last.
+    const globs = [
+      ...texts("-g", "--glob").map((glob) => ({ glob, base: cwd ?? "/", ...(flags.includes("--glob-case-insensitive") ? { nocase: true } : {}) })),
+      ...texts("--iglob").map((glob) => ({ glob, base: cwd ?? "/", nocase: true })),
+    ];
     return {
       ...base,
       hidden: u >= 2 || flags.includes("--hidden") || flags.includes("-."),
-      ignore: u === 0 && !flags.includes("--no-ignore"),
-      include: globs.filter((g) => !g.startsWith("!")),
-      exclude: globs.filter((g) => g.startsWith("!")).map((g) => g.slice(1)),
+      ignore: u === 0 && !flags.some((f) => /^--no-ignore(?:-vcs)?$/.test(f)),
+      ...(globs.length > 0 ? { globs } : {}),
     };
   }
   if (cmd === "ag" || cmd === "ack") {
@@ -1469,6 +1658,28 @@ function contentWalk(cmd: string, flags: string[], parsed: ParsedArgs): WalkSpec
   if (cmd === "tar") return { ...base, exclude: texts("--exclude") };
   if (cmd === "zip") return base;
   return undefined;
+}
+
+// Does the script of a `sh -c SCRIPT … {}` hold a command that prints or
+// copies the files found: one that is given a name (`cat "$1"`, `sed … < {}`),
+// not one that only filters names (`echo "$1" | sed …`). `inDir`: it runs in
+// each file's directory, where any name may be the file's.
+function shellReads(words: readonly ShellWord[], inDir: boolean): boolean {
+  const at = words.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w.text));
+  const script = words[at + 1]?.text;
+  if (at === -1 || script === undefined) return false;
+  const found = (text: string): boolean => text.includes(DYN) || text.includes("{}");
+  // $0, $1, …: the names, where `{}` stands.
+  const analysis = analyzeShell(script, { cwd: "/", positional: words.slice(at + 2).map((w) => w.text.replaceAll("{}", DYN)) });
+  if (analysis.dynamic.includes(COMPUTED_INPUT) || analysis.refs.some((r) => r.redirect && r.kind === "read" && found(r.raw))) return true;
+  return analysis.commands.some((argv) => {
+    const { index, script: inner } = unwrap(argv.map((text) => ({ text, glob: false, brace: false })));
+    if (inner !== undefined) return true;
+    if (argv[index] === undefined) return false;
+    const name = commandName(argv[index]);
+    if (name === "xargs" || name === "parallel") return true;
+    return isContentCommand(name) && !NON_PATH_ARGS.has(name) && (inDir || argv.slice(index + 1).some(found));
+  });
 }
 
 // `find ROOTS EXPR`: a search of its roots. With `-exec cat {} +` (a content
@@ -1507,14 +1718,15 @@ function analyzeFind(
       const argv = words.slice(start, j + 1).filter((w) => !w.text.includes("{}"));
       j++;
       if (argv.length === 0) continue;
-      const exec = basename(argv[0]!.text);
+      const { index, script } = unwrap(argv);
+      const exec = index < argv.length ? commandName(argv[index]!.text) : "";
       // Printing and copying read what find hands over. Moving or linking
       // does not: it only matters where the file ends up, exactly as for a
       // plain `mv` (a `.env` moved to `dist/` is still a `.env`).
       if (
-        /^(?:cat|head|tail|less|more|bat|grep|egrep|fgrep|rg|strings|xxd|od|hexdump|base64|nl|tac|sed|awk|gawk|cp|tar|zip|curl|jq|ditto|install|rsync|scp|dd)$/.test(
-          exec,
-        )
+        script !== undefined ||
+        (isContentCommand(exec) && !NON_PATH_ARGS.has(exec)) ||
+        (SHELLS.test(exec) && shellReads(words.slice(start, j), t === "-execdir" || t === "-okdir"))
       )
         readsContent = true;
       else if (exec === "mv" || exec === "ln") {

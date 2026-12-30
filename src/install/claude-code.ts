@@ -106,7 +106,7 @@ export function retiredRulesToRemove(deny: string[], owned: string[]): string[] 
 // secret another tool pulls in is still redacted by PostToolUse. Monitor by
 // name: a `Bash` matcher sees its command too (Claude Code 2.1.314), but as a
 // Bash call whose `updatedInput` has no effect, so nothing masked its events.
-export const PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|Monitor|mcp__.*";
+const PRE_TOOL_MATCHER = "Read|Grep|Glob|LS|Edit|Write|MultiEdit|NotebookEdit|NotebookRead|Bash|Monitor|mcp__.*";
 
 //
 // PostToolUse only fires for a call that SUCCEEDED. A failed one (a shell

@@ -50,7 +50,7 @@ export interface HookTrustEntry {
 }
 
 /** config.toml cannot be read or changed safely: nothing was written. */
-export class TomlEditError extends Error {
+class TomlEditError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "TomlEditError";
@@ -500,7 +500,7 @@ function appendBlock(content: string, eol: string, lines: string[]): string {
 }
 
 /** A TOML basic string: JSON's escapes, plus DEL, which TOML wants escaped too. */
-export function tomlString(s: string): string {
+function tomlString(s: string): string {
   return JSON.stringify(s).replaceAll("\x7f", "\\u007f");
 }
 
