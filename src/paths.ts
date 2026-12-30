@@ -431,7 +431,9 @@ export const VAULT_HIT = "secretgate vault";
 export function sensitiveShellRead(analysis: ShellAnalysis, allowlist: UserAllowlist | undefined, cwd: string): SensitiveShellRead | undefined {
   let first: SensitiveShellRead | undefined;
   for (const ref of analysis.refs) {
-    if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec" || ref.namesOnly) continue;
+    if (ref.kind === "write" || ref.kind === "list" || ref.kind === "exec") continue;
+    // Names or counts, unless something may go on to read what they name (`grep -l KEY .env | xargs cat`).
+    if (ref.namesOnly && analysis.dynamic.length === 0) continue;
     // `node --env-file=.env app.js` loads the file, it does not print it.
     if (ref.fromOption && INTERPRETER_CONTENT.test(ref.command)) continue;
     if (ALIASING.has(ref.command)) {

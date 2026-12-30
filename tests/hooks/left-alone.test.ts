@@ -149,6 +149,9 @@ describe("words that are not files to read", () => {
   it("a search that prints names or counts only", async () => {
     for (const cmd of ["grep", "zgrep", "bzgrep", "xzgrep", "rg"])
       for (const flag of ["-l", "-c", "-q"]) expect(await masked(`${cmd} ${flag} COLOR .env && echo done`), `${cmd} ${flag}`).toBe(false);
+    // The files it names are read next.
+    for (const command of ["grep -l COLOR .env | xargs cat", "cat $(grep -l COLOR .env)", 'rg -l COLOR .env | while read f; do cat "$f"; done'])
+      expect(await masked(command), command).toBe(true);
     // The value of an option is not a list of options.
     expect(await masked("grep -ecl .env")).toBe(true);
     expect(await masked("grep -ic COLOR .env")).toBe(false);
