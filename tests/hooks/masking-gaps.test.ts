@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { handleClaudeCode } from "../../src/hooks/claude-code.js";
 import { decisionsDir } from "../../src/hooks/tool-decisions.js";
 import { maskSensitiveText } from "../../src/redact.js";
-import { promptMentions, replaceMention } from "../../src/scope.js";
+import { promptMentions, replaceMentions } from "../../src/scope.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { medianCpuMs } from "../timing.js";
@@ -62,8 +62,8 @@ describe("an @mention among other marks", () => {
   it("a name that ends with such a mark is the file of that name", () => {
     writeFileSync(join(proj, "really?"), "");
     expect(promptMentions("open @really?", proj).map((m) => m.raw)).toEqual(["really?"]);
-    expect(replaceMention("open @really? now", "really?", "X", proj)).toBe("open X now");
-    expect(replaceMention("open @.env.local and @.env?", ".env", "X", proj)).toBe("open @.env.local and X?");
+    expect(replaceMentions("open @really? now", new Map([["really?", "X"]]), proj)).toBe("open X now");
+    expect(replaceMentions("open @.env.local and @.env?", new Map([[".env", "X"]]), proj)).toBe("open @.env.local and X?");
   });
 
   it("an address or a handle is still prose", async () => {

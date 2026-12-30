@@ -15,9 +15,6 @@ import type { JobResult, VerifierJob } from "./job.js";
 export type JobOutcome = { ok: true; result: JobResult; ms: number } | { ok: false; why: string; ms: number };
 export type JobRunner = (job: VerifierJob, hardMs: number) => JobOutcome;
 
-/** How to run this program as the verifier's child. */
-export { childInvocation };
-
 const isResult = (v: unknown): v is JobResult => {
   const r = v as JobResult | null;
   return (

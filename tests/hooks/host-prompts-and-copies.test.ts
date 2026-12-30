@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { wrapBashCommand } from "../../src/hooks/bash-mask.js";
 import { failClosed, handleClaudeCode, isHostGeneratedPrompt, isHostGeneratedPromptStart } from "../../src/hooks/claude-code.js";
+import { handleCodex } from "../../src/hooks/codex.js";
 import { Vault } from "../../src/vault/vault.js";
 import { FAKE } from "../fixtures/fake-tokens.js";
 import { setNestedCheck } from "../../src/run/signal.js";
@@ -293,7 +294,8 @@ describe("a failed call PostToolBatch reports", () => {
     const call = { tool_name: "Bash", tool_use_id: "m5", tool_input: { command: "cat .env missing" } };
     await handleClaudeCode("pre-tool-use", ev({ hook_event_name: "PreToolUse", ...call, permission_mode: "default" }));
     const out = JSON.parse((await batch({ ...call, tool_response: `Exit code 1\n${env}cat: missing: No such file or directory` })).stdout);
-    expect(out.systemMessage).toMatch(/masks its values in this session's transcript/);
+    // (The tests run with history scrubbing off, and the warning says so.)
+    expect(out.systemMessage).toMatch(/transcript keeps its values, as history scrubbing is off/);
     const values = new Vault().secrets().map((e) => e.secret);
     for (const v of ["db.internal", "Blu3Moon9xyz", "keyboardcat2024", "whsec_live_cat"]) expect(values).toContain(v);
     expect(values).not.toContain("Exit code 1");
@@ -860,5 +862,13 @@ describe("placeholders a shell command writes", () => {
     await submit(`deploy with ${FAKE.githubPat}`);
     const go = JSON.parse((await submit("go")).stdout).hookSpecificOutput.additionalContext as string;
     expect(go).toMatch(/with the Write or Edit tools only: a shell command .* writes the placeholder itself/);
+  });
+
+  it("on Codex, that apply_patch does", async () => {
+    const send = async (prompt: string) => JSON.parse((await handleCodex("user-prompt-submit", ev({ hook_event_name: "UserPromptSubmit", prompt }))).stdout);
+    expect((await send(`deploy with ${FAKE.githubPat}`)).reason).toMatch(/files with apply_patch/);
+    const go = (await send("go")).hookSpecificOutput.additionalContext as string;
+    expect(go).toMatch(/with the apply_patch tool only: a shell command/);
+    expect(go).not.toMatch(/Write or Edit/);
   });
 });

@@ -16,7 +16,6 @@ export async function handleCodex(event: string, rawStdin: string): Promise<Hook
     notices: false,
     blockFallback: true,
     suppressOriginalPrompt: false,
-    autoResendMultiline: true,
   });
   if (!r.stdout.trim()) return r;
   const output = JSON.parse(r.stdout) as Record<string, any>;
