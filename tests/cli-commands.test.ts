@@ -1184,6 +1184,17 @@ describe("where secretgate is wired, and taken out", () => {
     expect(wired(".claude")).toBe(false);
   });
 
+  it("uninstall cleans one profile when the settings of the other cannot be read, and says so", async () => {
+    vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+    expect(await run(["install", "--claude-code"], capture().io)).toBe(0);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, "work-profile"));
+    mkdirSync(join(home, "work-profile"), { recursive: true });
+    writeFileSync(settings("work-profile"), "{");
+    expect(await run(["uninstall", "--claude-code"], capture().io)).toBe(2);
+    expect(wired(".claude")).toBe(false);
+    expect(readFileSync(settings("work-profile"), "utf8")).toBe("{");
+  });
+
   it("uninstall --shell takes the block out of every rc file it was put in", async () => {
     const block = `# >>> secretgate shell >>>\neval "$(secretgate shell-init zsh)"\n# <<< secretgate shell <<<\n`;
     const rc = join(work, "work.zsh");

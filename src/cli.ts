@@ -159,8 +159,8 @@ touching any state. None stop placeholder restore or the project scope, and
 \`scan\`/\`pipe\` always run.
 
 Scope: a "scope" in .secretgate.json keeps the agent inside some directories of
-the project (reads, edits, searches, shell commands, @mentions). The nearest
-.secretgate.json from the working directory up to the repository root is used.
+the project (reads, edits, searches, shell commands, @mentions). Every
+.secretgate.json from the working directory up to the repository root applies.
 `;
 
 // Read stdin, but STOP once we exceed `cap` bytes — an unbounded read would OOM
@@ -576,7 +576,7 @@ async function cmdScope(args: string[], io: Io): Promise<number> {
     return 2;
   }
   if (cfg.scopes.length === 0) {
-    io.stdout("secretgate: no scope — the agent may read any file here (sensitive files excepted).\n");
+    io.stdout("secretgate: no scope — the agent may read any file here (the values in sensitive ones are masked).\n");
     io.stdout('Declare one in .secretgate.json: { "scope": { "allow": ["src/**"], "deny": [], "bash": "paths" } }\n');
     return 0;
   }
@@ -2012,16 +2012,16 @@ async function cmdUninstall(args: string[], io: Io): Promise<number> {
       failed = true;
     }
   };
-  if (flags.claudeCode)
-    attempt(() => {
-      if (flags.project && projectSettingsAliasesGlobal()) {
-        io.stdout("claude-code: note — the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
-      }
-      for (const [i, settingsPath] of claudeSettingsToClean(flags.project).entries()) {
+  if (flags.claudeCode) {
+    if (flags.project && projectSettingsAliasesGlobal()) {
+      io.stdout("claude-code: note — the current directory is your home directory, so --project resolves to the GLOBAL settings file.\n");
+    }
+    for (const [i, settingsPath] of claudeSettingsToClean(flags.project).entries())
+      attempt(() => {
         const r = uninstallClaudeCode({ settingsPath });
         if (i === 0 || r.changed) io.stdout(`claude-code: ${r.changed ? "unwired" : "nothing to remove"} (${r.path})\n`);
-      }
-    });
+      });
+  }
   if (flags.opencode)
     attempt(() => {
       const r = uninstallOpencode({ configDir: opencodeConfigDir() });
