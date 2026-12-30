@@ -1,9 +1,9 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { placeholderFor, PLACEHOLDER_RE } from "../../src/vault/placeholder.js";
-import { Vault } from "../../src/vault/vault.js";
+import { Vault, withLock } from "../../src/vault/vault.js";
 
 let home: string;
 
@@ -144,5 +144,26 @@ describe("Vault", () => {
     const listed = vault.list().find((e) => e.placeholder === placeholders[0]);
     expect(listed?.sources).toEqual(["x", "y"]);
     expect(vault.secretFor(placeholders[1]!)).toBe("s-two");
+  });
+});
+
+describe("the writers' lock", () => {
+  it("a writer that outlived its turn does not remove the lock another took meanwhile", () => {
+    const lock = join(home, "vault.json.lock");
+    withLock(lock, () => {
+      // The machine slept past the lock's age: another writer found it stale and took its place.
+      rmSync(lock);
+      writeFileSync(lock, "another's");
+    });
+    expect(readFileSync(lock, "utf8")).toBe("another's");
+  });
+
+  it("takes the place of a lock whose owner is gone, and leaves nothing behind", () => {
+    const lock = join(home, "vault.json.lock");
+    writeFileSync(lock, "");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    expect(withLock(lock, () => existsSync(lock))).toBe(true);
+    expect(readdirSync(home)).toEqual([]);
   });
 });

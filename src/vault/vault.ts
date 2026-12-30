@@ -1,6 +1,6 @@
-import { randomBytes, webcrypto } from "node:crypto";
+import { randomBytes, randomUUID, webcrypto } from "node:crypto";
 import { decrypt, encrypt } from "pqbox";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { writeFileAtomic } from "../fs-atomic.js";
@@ -75,7 +75,30 @@ const sleeper = new Int32Array(new SharedArrayBuffer(4));
 // to disk unrestored. An O_EXCL lock file serialises the cycle; a lock left
 // by a killed process is taken over once stale. On timeout it throws, and the
 // hook fails closed.
-function withLock<T>(lockPath: string, fn: () => T): T {
+// The file at `path` is the one described by `seen`, not another put there since.
+// (The time too: a file system gives a removed file's number to the next one.)
+function sameFile(path: string, seen: { ino: number; dev: number; mtimeMs: number }): boolean {
+  const now = statSync(path, { throwIfNoEntry: false });
+  return now !== undefined && now.ino === seen.ino && now.dev === seen.dev && now.mtimeMs === seen.mtimeMs;
+}
+
+// A lock whose owner is gone, removed. Several processes may find it stale at
+// once: each moves it aside first, and one that finds it moved another's fresh
+// lock puts that one back.
+function breakStaleLock(lockPath: string): void {
+  const seen = statSync(lockPath);
+  if (Date.now() - seen.mtimeMs <= LOCK_STALE_MS) return;
+  const aside = `${lockPath}.${randomUUID()}`;
+  renameSync(lockPath, aside);
+  try {
+    if (!sameFile(aside, seen)) linkSync(aside, lockPath);
+  } finally {
+    unlinkSync(aside);
+  }
+}
+
+/** Exported for tests: one writer at a time, across processes. */
+export function withLock<T>(lockPath: string, fn: () => T): T {
   const deadline = Date.now() + LOCK_WAIT_MS;
   let fd: number | undefined;
   while (fd === undefined) {
@@ -84,7 +107,7 @@ function withLock<T>(lockPath: string, fn: () => T): T {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath);
+        breakStaleLock(lockPath);
       } catch {
         // released or taken over in between: retry
       }
@@ -95,12 +118,13 @@ function withLock<T>(lockPath: string, fn: () => T): T {
   try {
     return fn();
   } finally {
-    closeSync(fd);
     try {
-      unlinkSync(lockPath);
+      // One that outlived its turn (a machine asleep) finds another's lock here.
+      if (sameFile(lockPath, fstatSync(fd))) unlinkSync(lockPath);
     } catch {
       // already gone
     }
+    closeSync(fd);
   }
 }
 
