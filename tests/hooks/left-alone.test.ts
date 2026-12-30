@@ -97,6 +97,19 @@ describe("words that are not files to read", () => {
     }
   });
 
+  it("the pattern of git grep, numbered lines or not", async () => {
+    for (const flag of ["", "-n ", "-in ", "-A 2 "]) expect(await masked(`git grep ${flag}'\\.env' README.md`), flag).toBe(false);
+    expect(await masked("git grep -n -e COLOR .env")).toBe(true);
+    expect(await masked("git grep -n COLOR .env")).toBe(true);
+    expect(await masked("git grep -n COLOR")).toBe(true);
+  });
+
+  it("two files compared without showing them", async () => {
+    for (const command of ["diff -q .env README.md", "diff --brief .env README.md", "cmp .env README.md", "cmp -s .env README.md"])
+      expect(await masked(command), command).toBe(false);
+    for (const command of ["diff .env README.md", "diff -u README.md .env", "cmp -l .env README.md"]) expect(await masked(command), command).toBe(true);
+  });
+
   it("what shuf is given to shuffle, and where it writes", async () => {
     expect(await masked("shuf -e .env README.md")).toBe(false);
     expect(await masked("shuf -o .env README.md && echo done")).toBe(false);

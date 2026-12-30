@@ -1592,6 +1592,11 @@ function analyzeCommand(sc: SimpleCommand, cwds: Cwds, ctx: Context, depth: numb
     for (const w of scriptGiven ? targets : targets.slice(1)) push(w, inPlace ? "write" : "read");
     return undefined;
   }
+  // Whether two files differ, and where: nothing of what they hold.
+  if ((cmd === "diff" && hasFlag(flags, ["q"], ["--brief"])) || (cmd === "cmp" && !hasFlag(flags, ["l", "b"], ["--verbose", "--print-bytes"]))) {
+    for (const w of targets) push(w, "list");
+    return undefined;
+  }
   // Where they write (`-o FILE`); what `shuf -e` shuffles is its arguments themselves.
   if (cmd === "sort" || cmd === "shuf") {
     for (const w of optionValues(parsed, "-o", "--output")) push(w, "write");
@@ -1941,9 +1946,16 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
   }
   const sub = words[j]?.text ?? "";
   const command = `git ${sub}`;
-  const parsed = parseArgs(words, j + 1, {
-    valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"],
-  });
+  // (`git grep -n PATTERN` numbers the lines, as grep does: no value.)
+  const parsed = parseArgs(
+    words,
+    j + 1,
+    sub === "grep"
+      ? GIT_GREP
+      : {
+          valued: ["-n", "--max-count", "--author", "--committer", "--grep", "--since", "--until", "--format", "--pretty", "-m", "-e", "-S", "-G"],
+        },
+  );
   const { pos, dashAt, flags } = parsed;
   const push = (w: ShellWord, kind: PathRefKind, from: Cwds, force = false, walk?: WalkSpec): void => {
     for (const cwd of from)
@@ -1997,7 +2009,9 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
   const candidates =
     dashAt !== -1
       ? pos.slice(dashAt)
-      : (sub === "grep" ? pos.slice(1) : pos).filter((w) => here.some((cwd) => exists(resolve(cwd ?? "/", expandHome(w.text)))));
+      : (sub === "grep" && !parsed.values.some((v) => v.flag === "-e" || v.flag === "-f") ? pos.slice(1) : pos).filter((w) =>
+          here.some((cwd) => exists(resolve(cwd ?? "/", expandHome(w.text)))),
+        );
   const pathspecs = candidates.filter((w) => !w.text.includes(DYN));
   // What it prints comes from the tracked files below a directory: walked
   // like `rg` (dot files too, what a .gitignore leaves out skipped).
@@ -2010,6 +2024,10 @@ function analyzeGit(words: ShellWord[], k: number, cwds: Cwds, ctx: Context): vo
   }
   for (const w of pathspecs) push(w, "search", here, true, GIT_WALK);
 }
+
+const GIT_GREP: OptionSpec = {
+  valued: ["-e", "-f", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "--max-depth", "--threads"],
+};
 
 const GIT_WALK: WalkSpec = { hidden: true, ignore: true, include: [], exclude: [], excludeDir: [] };
 
