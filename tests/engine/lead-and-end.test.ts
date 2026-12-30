@@ -29,6 +29,8 @@ describe("what only looks like credentials", () => {
       "https://localhost:8080?contact=mailto:dev@example.org",
       "http://localhost:3000?email=dev@example.org",
       "http://localhost:3000#dev@example.org",
+      "https://example.org?to=mailto:person@example.org",
+      "http://localhost:000080?email=dev@example.org",
     ])
       expect(secrets(text), text).toEqual([]);
     expect(secrets(url("8080", "h1").replace("8080", `${first}?x`))).toHaveLength(1);
@@ -42,9 +44,48 @@ describe("what only looks like credentials", () => {
     }
   });
 
+  it("the -u after a command that ended without a space, or at the end of its line", () => {
+    const next = "docker run -u app:developers img";
+    for (const start of ["localhost;", "localhost\n", "localhost\r\n", "localhost &&\t", `-H "it's fine" localhost && `])
+      expect(secrets(`curl ${start}${next}`), JSON.stringify(start)).toEqual([]);
+    for (const start of ["localhost \\\n  ", "localhost\n  ", "http://h1/a;b=1 ", "\\\nhttp://h1 ", "\nhttp://h1 "])
+      expect(secrets(`curl ${start}-u app:${first} h2`), JSON.stringify(start)).toHaveLength(1);
+  });
+
   it("a mark inside a quoted argument of curl's ends nothing", () => {
     for (const data of [`-d 'a; b'`, `-d "a; b | c"`, `-d \\"a; b\\"`, `-d "{\\"a\\":\\"x; y\\"}"`, `-H "it's; on"`, "http://h1/?a=1&b=2"])
       expect(secrets(`curl ${data} -u app:${first} http://h1`), data).toHaveLength(1);
+  });
+});
+
+describe("names that say what a value is", () => {
+  const uuid = "7f83b165-7ff1-4daf-a75e-44af131a0bc7";
+  // Passes the checksum of a card number, as one generated number in ten does.
+  const id = ["4109384", "712031400"].join("");
+
+  it("leaves a request's number, a generated id and a form's words alone", () => {
+    for (const text of [
+      `Idempotency-Key: ${uuid}`,
+      JSON.stringify({ idempotency_key: uuid }),
+      `{"event_id":${id}}`,
+      `eventId: ${id}`,
+      '{"password":"Contraseña"}',
+      '{"resetPassword":"ResetPasswordForm"}',
+      '{"autocompletePassword":"new-password"}',
+    ])
+      expect(secrets(text), text).toEqual([]);
+  });
+
+  it("not a value next to them, nor a card's own number", () => {
+    for (const text of [
+      `api_key: ${uuid}`,
+      `Idempotency-Key: ${first}${second}`,
+      `{"card_id":${id}}`,
+      `{"card":${id}}`,
+      `paid with ${id}`,
+      `{"resetPassword":"ResetPassword${first}"}`,
+    ])
+      expect(secrets(text), text).toHaveLength(1);
   });
 });
 

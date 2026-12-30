@@ -69,13 +69,27 @@ export function expandCopies(text: string, detected: readonly Finding[], seeds =
     else if (!lengths.includes(secret.length)) lengths.push(secret.length);
   }
   for (const lengths of prefixes.values()) lengths.sort((a, b) => b - a);
-  const word = (pos: number) => /[A-Za-z0-9_]/.test(text[pos] ?? "");
+  const word = (pos: number) => isWordChar(text[pos]);
+  // With few prefixes, the search goes from one place that has one to the next.
+  const places = prefixes.size <= 8 ? Array.from(prefixes.keys(), (prefix) => ({ prefix, at: -1 })) : undefined;
+  const nextPlace = (from: number): number => {
+    if (!places) return from;
+    let nearest = text.length;
+    for (const p of places) {
+      if (p.at < from) {
+        const found = text.indexOf(p.prefix, from);
+        p.at = found < 0 ? text.length : found;
+      }
+      nearest = Math.min(nearest, p.at);
+    }
+    return nearest;
+  };
   const added: Finding[] = [];
   let at = 0;
   let line = 0;
   let newline = text.indexOf("\n");
   for (const span of [...excluded, { start: text.length, end: text.length }]) {
-    for (; at + 6 <= span.start; at++) {
+    for (at = nextPlace(at); at + 6 <= span.start; at = nextPlace(at + 1)) {
       if (word(at - 1)) continue;
       budget();
       const lengths = prefixes.get(text.slice(at, at + 6));
@@ -1091,7 +1105,7 @@ export interface KnownValue {
 
 /** Distinct values looked for at most, longest first. */
 const KNOWN_VALUES_MAX = 4000;
-const VERSION = /^v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?$/i;
+const VERSION = /^v?\d+(?:\.\d+)+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/i;
 const REGION = /^(?:us|eu|ap|sa|ca|me|af|il|mx|cn|us-gov|asia|europe|northamerica|southamerica|australia)(?:-[a-z]+)+-?\d{1,2}[a-z]?$/;
 // A piece of a name, not of a key: words of letters that change case where a
 // word begins (`MyApp`, `HTTPServer`; not `qWeRtYuI`), none too many for the
@@ -1124,6 +1138,14 @@ function dashedName(v: string): boolean {
   const undated = v.length <= 64 ? v.replace(RELEASED, "") : v;
   return nameLike(undated) && (undated === v || MODEL.test(undated));
 }
+// A file of a project (`src/v2/main.ts`), as a stack trace names it.
+const SOURCE_FILE =
+  /^(?:[\w@.-]{1,64}\/){1,16}[\w.-]{1,64}\.(?:[cm]?[jt]sx?|vue|svelte|py|rb|go|rs|java|kt|swift|php|cs|[ch](?:pp)?|sh|sql|html|s?css|md|json|ya?ml|toml|xml|lock|log|txt)$/;
+const sourceFile = (v: string): boolean => {
+  if (!SOURCE_FILE.test(v)) return false;
+  const pieces = v.split(/[/_.@-]/).filter((p) => p !== "");
+  return pieces.every(wordy) && pieces.filter((p) => /^[A-Za-z]{2,}$/.test(p)).length * 2 >= pieces.length;
+};
 const ordinary = (v: string): boolean =>
   v.length < 6 ||
   v.length > 512 ||
@@ -1131,6 +1153,7 @@ const ordinary = (v: string): boolean =>
   !/[A-Za-z]/.test(v) ||
   VERSION.test(v) ||
   REGION.test(v) ||
+  sourceFile(v) ||
   /^(?:[.~]?\/|[a-z][\w+.-]*:\/\/[^@]*$)/i.test(v) ||
   v.includes(PLACEHOLDER_PREFIX);
 // Letters only: not an all-lowercase word.

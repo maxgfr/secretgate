@@ -183,6 +183,11 @@ function plainTexts(tokens: readonly GlobToken[]): string[] {
 // sensitive-file matching so `.ENV` / `ID_RSA` can't evade the deny on
 // case-insensitive filesystems (macOS/Windows).
 export function pathMatchesGlob(path: string, glob: string, caseInsensitive = false): boolean {
+  return globMatcher(glob, caseInsensitive)(path);
+}
+
+/** The same as a function of the path, for a caller that asks about many with one glob. */
+export function globMatcher(glob: string, caseInsensitive = false): (path: string) => boolean {
   const key = `${caseInsensitive ? "i" : "s"}${glob}`;
   let alternatives = GLOB_CACHE.get(key);
   if (!alternatives) {
@@ -198,8 +203,11 @@ export function pathMatchesGlob(path: string, glob: string, caseInsensitive = fa
     if (GLOB_CACHE.size > 512) GLOB_CACHE.clear();
     GLOB_CACHE.set(key, alternatives);
   }
-  const subject = caseInsensitive ? path.toLowerCase() : path;
-  return alternatives.some(({ tokens, texts }) => texts.every((text) => subject.includes(text)) && matchTokens(tokens, subject));
+  const compiled = alternatives;
+  return (path) => {
+    const subject = caseInsensitive ? path.toLowerCase() : path;
+    return compiled.some(({ tokens, texts }) => texts.every((text) => subject.includes(text)) && matchTokens(tokens, subject));
+  };
 }
 
 export function isAllowedPath(path: string | undefined, allowlist: UserAllowlist | undefined): boolean {
